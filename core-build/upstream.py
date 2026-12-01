@@ -100,10 +100,12 @@ def verify(directory, expected_tag):
             raise ValueError(f"Invalid checksum, size or file name: {abi}")
         if data[:6] != b"\x7fELF" + bytes([elf_class, 1]) or int.from_bytes(data[18:20], "little") != machine:
             raise ValueError(f"Wrong ELF architecture: {abi}")
-    if os.environ.get("REQUIRE_SIGNATURE") == "true" or (directory / "manifest.json.sig").exists():
+    signature_required = os.environ.get("REQUIRE_SIGNATURE") == "true" or (directory / "manifest.json.sig").exists()
+    if signature_required:
         subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(Path(__file__).with_name("core-update-public-key.pem")),
                         "-signature", str(directory / "manifest.json.sig"), str(manifest_path)], check=True)
-    print(f"Verified {expected_tag}: all ABI hashes, sizes, ELF architectures and required signature")
+    signature_status = "signature verified" if signature_required else "unsigned candidate; not publishable"
+    print(f"Verified {expected_tag}: all ABI hashes, sizes, ELF architectures; {signature_status}")
 
 
 if __name__ == "__main__":

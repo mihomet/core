@@ -60,8 +60,10 @@ class ArtifactVerifierTest(unittest.TestCase):
         (self.dist / "manifest.json").write_text(json.dumps(self.manifest))
 
     def test_complete_unsigned_candidate_is_allowed_only_for_smoke(self):
-        with patch.dict(os.environ, {"REQUIRE_SIGNATURE": "false"}):
+        with patch.dict(os.environ, {"REQUIRE_SIGNATURE": "false"}), patch("builtins.print") as output:
             verify(self.dist, self.manifest["version"])
+        self.assertIn("unsigned candidate; not publishable", output.call_args.args[0])
+        self.assertNotIn("signature verified", output.call_args.args[0])
 
     def test_corruption_is_rejected(self):
         with (self.dist / "libmihomo-arm64-v8a.so").open("ab") as handle:
