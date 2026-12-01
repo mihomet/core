@@ -51,22 +51,73 @@ API 26. A patch conflict fails the run; the workflow never edits or weakens the
 patch to force it through.
 
 Before publication it checks exact binary hashes, sizes and ELF architectures,
-then builds an isolated Mihomet smoke app at the immutable commit pinned in
-`build.yml` (currently 1.3.9 plus converter regression suites). The candidate
-binaries are injected only into that checkout. Geo databases and their upstream
+then builds two isolated Mihomet clients from the fixed `mihomet/mihomet`
+repository:
+
+- **Current stable:** `/releases/latest` must identify a non-draft, non-prerelease
+  `vX.Y.Z` release. As in the app's `release.yml`, its tag must be annotated and
+  GitHub must report a verified signature. The resolver also checks the exact tag
+  object/name and requires a direct commit target. Lightweight, malformed,
+  nested, unsigned or unverified tags fail closed; there is no branch fallback.
+- **Regression baseline:** the reviewed `cf09c6dd8ac7146ea7589ac2e1025d6ca1b29ebb`
+  (1.3.9 plus converter and core-compatibility regression suites) remains mandatory. The older stable
+  1.3.9 tag does not replace this coverage. Updating this pin requires a reviewed
+  source change in `core-build/client_release.py`, not a dispatch-supplied ref.
+
+Resolution happens once. Both checkouts use full commit SHAs, never moving tags
+or branches, and verify `HEAD` and `versionName` before injection. The candidate
+binaries are injected only into these checkouts. Geo databases and their upstream
 SHA-256 files are fetched through the GitHub release API with bounded retries;
 both databases must verify before Gradle starts.
-The app's instrumented integration suites run on Android API 26 and 35 (x86_64),
-including native core configuration and probe checks. These tests do not certify
-physical ARM devices or root/TProxy hardware.
+Each client runs its instrumented integration suites on Android API 26 and 35
+(x86_64): **all four matrix jobs must succeed**. The runner selects only an
+emulator, checks the actual API/ABI, and verifies that the APK embeds the exact
+candidate core hash and size. It parses raw per-test start/completion statuses,
+requires the final instrumentation success code and a matching nonzero summary,
+and rejects crashes, incomplete/duplicate events and test failures.
 
-Only after both device jobs succeed does the publish job load the existing
+Mandatory successful suites on each API are `ConfigGeneratorOnDeviceSmokeTest`
+(at least 3 tests), `CoreProbeInstrumentedTest` (2), and
+`XrayCoreValidationInstrumentedTest` (1). The regression client additionally
+requires `ConverterCoreValidationInstrumentedTest` (1) and
+`CoreCompatibilityInstrumentedTest` (4), its full **58-test run** and at least
+**57 successful tests** (one optional wire-test assumption skip is expected).
+The four compatibility tests cover the actual core API plus loopback, rejection
+of a wrong version, rejection of missing config, and current-session restart safety.
+The compatibility suite is mandatory only for the regression client; stable keeps
+its existing suite requirements. Optional opt-in wire tests can be skipped; a
+skipped mandatory test cannot pass the gate. The converter suite itself checks all 36
+panel/WireGuard/AWG/native fixtures as both converted and runtime configurations.
+These tests do not certify physical ARM devices, root/TProxy hardware, all
+protocol wire paths, or VPN/TUN traffic on a physical device.
+
+Only after all four device jobs succeed does the publish job load the existing
 `CORE_MANIFEST_KEY` secret, sign the manifest and verify it against the public key
 already trusted by the app. Encrypted PEM keys use the optional
 `CORE_MANIFEST_KEY_PASSWORD` secret. A missing password, missing key, or mismatched
 signing key fails publication with a diagnostic that does not reveal the password.
-The signed manifest records the upstream commit, build commit, patch SHA-256 and
-Android API. Releases include all `.so` files, `SHA256SUMS`, `manifest.json` and
+The candidate manifest records the upstream commit, build commit, patch SHA-256,
+Android API and both exact client identities under `source.testClients` (version,
+commit, fixed repository, and stable tag/object SHA). Each Android job uploads
+`core-smoke.log` and `core-smoke.json`, with the client identity, API/ABI,
+per-suite pass/skip counts, APK hashes, log hash, and candidate-manifest hash.
+Before loading the signing key, the publish job requires all four reports and
+logs, reparses every log and checks these bindings against the candidate. Missing,
+stale, relabelled or inconsistent evidence fails publication. It attaches the
+four reports under `compatibility.android` **before** signing, so the manifest
+signature also covers the recorded compatibility evidence. `candidateManifestSha256`
+uses canonical JSON (sorted keys, compact separators), excluding only the top-level
+`compatibility` field, so publication can recompute the candidate binding from the
+signed manifest without retaining a separate pre-attachment file.
+
+`core-build/compatibility.py` shares the matrix, suite policy and report validation
+between the runner, `attach` and `publish.py`. A direct `publish.py` invocation also
+rejects signed manifests without all four consistent reports, before any GitHub
+mutation. It checks totals against suite counts, mandatory passes, candidate/client
+identities, hash formats, and identical APK hashes across APIs for each client.
+Local publication needs the verified signed manifest and binaries, not raw device
+logs; raw-log verification remains mandatory in the workflow's pre-signing `attach`.
+Releases include all `.so` files, `SHA256SUMS`, `manifest.json` and
 `manifest.json.sig`. The manifest version equals the `core-vX.Y.Z-mihomet.N` tag;
 the executable's version omits only the leading `core-`, as expected by Mihomet.
 
@@ -88,3 +139,15 @@ Local release-planning and trust-boundary tests:
 python3 -m unittest discover -s core-build -p 'test_*.py' -v
 bash -n core-build/build-core.sh
 ```
+
+Read-only live client-resolution check (no build, signing or publication):
+
+```sh
+python3 core-build/client_release.py resolve
+```
+
+The Android gate deliberately fails if a future client removes or renames a
+mandatory suite; review and update the suite policy rather than silently reducing
+coverage. A future stable release is picked up automatically on the next core
+candidate build; an unchanged already-published core is not rebuilt by the
+scheduled no-op check.

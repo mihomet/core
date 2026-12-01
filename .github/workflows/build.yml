@@ -34,6 +34,9 @@ jobs:
       commit: ${{ steps.upstream.outputs.commit }}
       tag: ${{ steps.upstream.outputs.tag }}
       version: ${{ steps.upstream.outputs.version }}
+      clients: ${{ steps.clients.outputs.clients }}
+      stable_client_commit: ${{ steps.clients.outputs.stable_commit }}
+      regression_client_commit: ${{ steps.clients.outputs.regression_commit }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Test release resolution and artifact verifier
@@ -45,6 +48,12 @@ jobs:
           INPUT_UPSTREAM_TAG: ${{ inputs.upstream_tag }}
           INPUT_PUBLISH: ${{ inputs.publish }}
         run: python3 core-build/upstream.py resolve
+      - name: Resolve current verified stable client and retain regression pin
+        if: steps.upstream.outputs.build == 'true'
+        id: clients
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 core-build/client_release.py resolve
 
   build:
     needs: resolve
@@ -56,6 +65,7 @@ jobs:
       CORE_VERSION: ${{ needs.resolve.outputs.version }}
       CORE_RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
       ANDROID_API: '26'
+      TEST_CLIENTS: ${{ needs.resolve.outputs.clients }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Set up NDK
@@ -68,6 +78,8 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: ./core-build/build-core.sh
+      - name: Record exact stable and regression client provenance
+        run: python3 core-build/client_release.py record core-build/dist
       - name: Verify ABI hashes sizes architectures and release version
         run: python3 core-build/upstream.py verify core-build/dist "$CORE_RELEASE_TAG"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -82,12 +94,17 @@ jobs:
   smoke-apk:
     needs: [resolve, build]
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        client: [stable, regression]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: mihomet/mihomet
-          ref: a8677dfcef460085d8649fc0a29d8c2c5f840164 # v1.3.9 + converter regression suites
+          ref: ${{ matrix.client == 'stable' && needs.resolve.outputs.stable_client_commit || needs.resolve.outputs.regression_client_commit }}
+          persist-credentials: false
           path: smoke-app
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -99,7 +116,7 @@ jobs:
           distribution: temurin
           java-version: 21
       - name: Inject verified candidate only in the smoke checkout
-        run: python3 core-build/prepare-smoke-app.py core-build/dist smoke-app
+        run: python3 core-build/prepare-smoke-app.py core-build/dist smoke-app "${{ matrix.client }}"
       - name: Download and verify smoke Geo databases
         env:
           GH_TOKEN: ${{ github.token }}
@@ -109,9 +126,10 @@ jobs:
         run: ./gradlew assembleDebug assembleDebugAndroidTest --max-workers=2 --stacktrace
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: core-smoke-apks
+          name: core-smoke-apks-${{ matrix.client }}
           if-no-files-found: error
           path: |
+            core-build/dist/manifest.json
             smoke-app/app/build/outputs/apk/debug/app-x86_64-debug.apk
             smoke-app/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 
@@ -122,11 +140,12 @@ jobs:
       fail-fast: false
       matrix:
         api: [26, 35]
+        client: [stable, regression]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: core-smoke-apks
+          name: core-smoke-apks-${{ matrix.client }}
           path: smoke-apks
       - name: Enable KVM
         run: |
@@ -141,13 +160,16 @@ jobs:
           arch: x86_64
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: false
-          script: python3 core-build/run-smoke.py smoke-apks
+          script: python3 core-build/run-smoke.py run smoke-apks "${{ matrix.client }}" "${{ matrix.api }}"
       - name: Upload device output
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: core-smoke-api-${{ matrix.api }}
-          path: core-smoke.log
+          name: core-smoke-${{ matrix.client }}-api-${{ matrix.api }}
+          if-no-files-found: error
+          path: |
+            core-smoke.log
+            core-smoke.json
 
   publish:
     needs: [resolve, build, smoke-apk, smoke]
@@ -163,6 +185,12 @@ jobs:
         with:
           name: libmihomo-cores
           path: core-build/dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: core-smoke-*-api-*
+          path: smoke-evidence
+      - name: Require all stable and regression Android results before signing
+        run: python3 core-build/run-smoke.py attach core-build/dist smoke-evidence
       - name: Sign manifest after the Android checks
         env:
           CORE_MANIFEST_KEY_PEM: ${{ secrets.CORE_MANIFEST_KEY }}

@@ -4,3 +4,6 @@ __pycache__/
 smoke-app/
 smoke-apks/
 core-smoke.log
+
+core-smoke.json
+smoke-evidence/

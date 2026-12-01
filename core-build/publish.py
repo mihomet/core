@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 from upstream import api, verify
+from compatibility import validate_compatibility
 
 if __name__ == "__main__":
     tag = sys.argv[1]
@@ -15,6 +16,10 @@ if __name__ == "__main__":
     os.environ["REQUIRE_SIGNATURE"] = "true"
     dist = Path("core-build/dist")
     verify(dist, tag)
+    manifest = json.loads((dist / "manifest.json").read_text())
+    source = manifest["source"]
+    clients = validate_compatibility(manifest)
+    stable, regression = clients["stable"], clients["regression"]
     if api(f"repos/mihomet/core/releases/tags/{tag}", missing_ok=True):
         raise ValueError("Release already exists; refusing to replace signed artifacts")
     sha = os.environ["GITHUB_SHA"]
@@ -30,13 +35,15 @@ if __name__ == "__main__":
         obj = json.loads(subprocess.check_output(["gh", "api", "--method", "POST", "repos/mihomet/core/git/tags", "--input", "-"], input=data, text=True))
         data = json.dumps({"ref": f"refs/tags/{tag}", "sha": obj["sha"]})
         subprocess.run(["gh", "api", "--method", "POST", "repos/mihomet/core/git/refs", "--input", "-"], input=data, text=True, check=True)
-    manifest = json.loads((dist / "manifest.json").read_text())
-    source = manifest["source"]
     notes = Path(os.environ["RUNNER_TEMP"]) / "core-release-notes.md"
     notes.write_text(f"Patched upstream **{source['upstreamTag']}** (`{source['upstreamCommit']}`).\n\n"
         "Built for Android API 26, with arm64-v8a, armeabi-v7a and x86_64 artifacts. "
         "All ABI hashes, sizes and ELF architectures were verified. "
-        "The candidate passed the pinned Mihomet Android integration suites on API 26 and 35 (x86_64).\n\n"
+        "The candidate passed both Mihomet clients on API 26 and 35 (x86_64):\n\n"
+        f"- Verified stable **{stable['tag']}**: `{stable['commit']}` (annotated tag `{stable['tagObject']}`).\n"
+        f"- Reviewed regression **{regression['version']}**: `{regression['commit']}`.\n\n"
+        "The signed manifest includes the four test reports, mandatory-suite counts, "
+        "APK hashes and raw-log hashes. Full raw logs are retained as workflow artifacts.\n\n"
         "The RSA-signed manifest is verified against the public key trusted by Mihomet. "
         "The app checks it again before installation.\n\n"
         f"Build sources: https://github.com/mihomet/core/tree/{sha}\n\n"
