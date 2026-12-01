@@ -11,17 +11,26 @@ the sing-tun Android integration reads `/data/system/packages.xml`, which is
 unreadable to non-root apps ("Start TUN listening error: build android rules:
 read packages list: ... permission denied"). Mihomet handles per-app routing
 at the Android `VpnService.Builder` layer instead, so this repository ships
-cores with a narrow patch: when no `include-package`/`exclude-package` filters
+cores with a narrow TUN patch: when no `include-package`/`exclude-package` filters
 are configured and the package list cannot be read, TUN setup proceeds without
 the android rules. With root (or when filters ARE configured) the stock
 behavior is preserved.
 
+The patch also starts the controller only after the initial configuration has
+been applied, including its proxy map, listeners and providers. Older Mihomet
+clients use a successful `/version` response as readiness; upstream starts the
+controller earlier, so it can return 200 while `DIRECT` or a selector still
+returns 404. No startup sleep or controller endpoint is added. Slow provider
+initialization can therefore delay initial controller availability; logs remain
+available through the core process output. API-driven config reloads retain
+the upstream execution path.
+
 Patch idea credited to [Tropa](https://github.com/nvsbunny/tropa)
-(`tools/mihomo-android-nonroot.patch` @ v0.2.5), adapted for mihomo v1.19.33.
+(`tools/mihomo-android-nonroot.patch` @ v0.2.5), adapted for mihomo v1.19.33 (the TUN change). Controller startup ordering is a Mihomet fix.
 
 ## Layout
 
-- `core-patch/mihomo-android-nonroot.patch` — the patch (GPL-3.0)
+- `core-patch/mihomo-android-nonroot.patch` — non-root TUN and controller readiness patches (GPL-3.0)
 - `core-build/build-core.sh` — reproducible build: clones mihomo at the pinned
   tag, applies the patch, cross-compiles for arm64-v8a / armeabi-v7a / x86_64
   via the Android NDK (targeting android-26 — Mihomet's minSdk), prints sha256

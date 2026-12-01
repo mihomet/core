@@ -1,7 +1,7 @@
-# mihomo-android-nonroot.patch — Mihomet patched core (tag core-v1.19.33-mihomet.1)
+# mihomo-android-nonroot.patch — Mihomet Android integration patches
 #
-# Target:   MetaCubeX/mihomo v1.19.33, file listener/sing_tun/server.go.
-#           Applies with `git apply` (verified against the v1.19.33 tag).
+# Target:   MetaCubeX/mihomo v1.19.33 and v1.19.34.
+#           Non-root TUN support and initial controller readiness.
 #
 # Problem:  On stock, non-root Android the sing-tun package manager reads
 #           /data/system/packages.xml (sing-tun packages_android.go), which a
@@ -28,7 +28,13 @@
 # License:  mihomo is GPL-3.0, Tropa is GPL-3.0; this patch is therefore GPL-3.0
 #           and bundled with Mihomet (GPL-3.0). The complete corresponding source
 #           of the patched core (this patch + core-build/build-core.sh) is
-#           published at https://github.com/mihomet/mihomet.
+#           published at https://github.com/mihomet/core.
+#
+# Readiness: Start controllers only after executor.ApplyConfig has loaded proxies,
+#            listeners and providers. A successful /version must not precede
+#            the initial proxy map (older Mihomet clients use it for readiness).
+#            This also avoids exposing a partially configured controller.
+#            Controller settings/transports and API config reloads are unchanged.
 
 diff --git a/listener/sing_tun/server.go b/listener/sing_tun/server.go
 index 5415b25..fc31968 100644
@@ -53,3 +59,15 @@ index 5415b25..fc31968 100644
  	}
  	tunIf, err := tunNew(tunOptions)
  	if err != nil {
+
+diff --git a/hub/hub.go b/hub/hub.go
+--- a/hub/hub.go
++++ b/hub/hub.go
+@@ -55,4 +55,5 @@
+ func ApplyConfig(cfg *config.Config) {
+-	applyRoute(cfg)
+-	executor.ApplyConfig(cfg, true)
++	executor.ApplyConfig(cfg, true)
++	// Mihomet clients treat the controller as ready for proxy operations.
++	applyRoute(cfg)
+ }
