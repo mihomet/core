@@ -126,9 +126,10 @@ Releases include all `.so` files, `SHA256SUMS`, `manifest.json` and
 `manifest.json.sig`. The manifest version equals the `core-vX.Y.Z-mihomet.N` tag;
 the executable's version omits only the leading `core-`, as expected by Mihomet.
 
-The workflow creates an annotated source tag and an immutable release. It refuses
-to replace an existing or incomplete release, and a scheduled check never rolls
-back to an older upstream version. The app's production `mihomo-core.properties`
+The workflow creates an annotated source tag and a release. Its publisher refuses
+to replace an existing or incomplete release; this is publisher policy, not a
+GitHub-enforced immutability lock. A scheduled check never rolls back to an older
+upstream version. The app's production `mihomo-core.properties`
 pin is unchanged: users obtain a published candidate through the existing signed
 core-update flow; bundling it in an APK remains a separate verified version bump.
 
