@@ -51,7 +51,11 @@ API 26. A patch conflict fails the run; the workflow never edits or weakens the
 patch to force it through.
 
 Before publication it checks exact binary hashes, sizes and ELF architectures,
-then builds an isolated Mihomet **v1.3.8** smoke app with the candidate binaries.
+then builds an isolated Mihomet smoke app at the immutable commit pinned in
+`build.yml` (currently 1.3.9 plus converter regression suites). The candidate
+binaries are injected only into that checkout. Geo databases and their upstream
+SHA-256 files are fetched through the GitHub release API with bounded retries;
+both databases must verify before Gradle starts.
 The app's instrumented integration suites run on Android API 26 and 35 (x86_64),
 including native core configuration and probe checks. These tests do not certify
 physical ARM devices or root/TProxy hardware.

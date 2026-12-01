@@ -36,7 +36,7 @@ if __name__ == "__main__":
     notes.write_text(f"Patched upstream **{source['upstreamTag']}** (`{source['upstreamCommit']}`).\n\n"
         "Built for Android API 26, with arm64-v8a, armeabi-v7a and x86_64 artifacts. "
         "All ABI hashes, sizes and ELF architectures were verified. "
-        "The candidate passed the Mihomet v1.3.8 Android integration suites on API 26 and 35 (x86_64).\n\n"
+        "The candidate passed the pinned Mihomet Android integration suites on API 26 and 35 (x86_64).\n\n"
         "The RSA-signed manifest is verified against the public key trusted by Mihomet. "
         "The app checks it again before installation.\n\n"
         f"Build sources: https://github.com/mihomet/core/tree/{sha}\n\n"
