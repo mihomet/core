@@ -59,7 +59,7 @@ repository:
   GitHub must report a verified signature. The resolver also checks the exact tag
   object/name and requires a direct commit target. Lightweight, malformed,
   nested, unsigned or unverified tags fail closed; there is no branch fallback.
-- **Regression baseline:** the reviewed `cf09c6dd8ac7146ea7589ac2e1025d6ca1b29ebb`
+- **Regression baseline:** the reviewed `cb87134df9a795a24f6a596b0613a99e8afcfc9c`
   (1.3.9 plus converter and core-compatibility regression suites) remains mandatory. The older stable
   1.3.9 tag does not replace this coverage. Updating this pin requires a reviewed
   source change in `core-build/client_release.py`, not a dispatch-supplied ref.
@@ -82,6 +82,11 @@ Mandatory successful suites on each API are `ConfigGeneratorOnDeviceSmokeTest`
 requires `ConverterCoreValidationInstrumentedTest` (1) and
 `CoreCompatibilityInstrumentedTest` (4), its full **58-test run** and at least
 **57 successful tests** (one optional wire-test assumption skip is expected).
+The regression client waits for the initial proxy map before using group APIs:
+`/version` can already respond while groups are absent, yielding transient 404s.
+The same bounded readiness check is used for update candidates and root startup;
+missing or incompatible selectors still fail the compatibility check.
+
 The four compatibility tests cover the actual core API plus loopback, rejection
 of a wrong version, rejection of missing config, and current-session restart safety.
 The compatibility suite is mandatory only for the regression client; stable keeps
