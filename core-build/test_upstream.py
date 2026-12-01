@@ -137,5 +137,34 @@ class ManifestSignerTest(unittest.TestCase):
             self.assertNotIn("incorrect-test-passphrase", str(error.exception))
 
 
+    def test_missing_password_is_distinguished_from_incorrect_password_without_key_material(self):
+        for password, reason in (("", "missing CORE_MANIFEST_KEY_PASSWORD"),
+                                 ("incorrect-test-passphrase", "cannot unlock")):
+            with self.subTest(password=bool(password)), patch.dict(os.environ, {"CORE_MANIFEST_KEY_PASSWORD": password}):
+                with self.assertRaisesRegex(ValueError, reason) as error:
+                    sign_manifest(self.key, self.manifest, self.signature)
+            self.assertNotIn("incorrect-test-passphrase", str(error.exception))
+            self.assertNotIn("BEGIN ENCRYPTED", str(error.exception))
+
+    def test_malformed_secret_diagnostic_does_not_echo_its_value(self):
+        for value, reason in ((b"private-test-token-not-pem", "not a recognized PEM"),
+                              (b"-----BEGIN PRIVATE KEY-----\\nprivate-test-token\\n-----END PRIVATE KEY-----", "literal backslash-n"),
+                              (b"-----BEGIN ENCRYPTED PRIVATE KEY-----\\nprivate-test-token\\n-----END ENCRYPTED PRIVATE KEY-----", "literal backslash-n")):
+            self.key.write_bytes(value)
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason) as error:
+                sign_manifest(self.key, self.manifest, self.signature)
+            self.assertNotIn("private-test-token", str(error.exception))
+
+    def test_unencrypted_original_key_still_signs_without_a_password(self):
+        plain = self.directory / "plain-key.pem"
+        subprocess.run(["openssl", "pkey", "-in", str(self.key), "-passin", "env:TEST_KEY_PASSWORD",
+                        "-out", str(plain)], env=dict(os.environ, TEST_KEY_PASSWORD=self.password),
+                       check=True, capture_output=True)
+        with patch.dict(os.environ, {"CORE_MANIFEST_KEY_PASSWORD": ""}):
+            sign_manifest(plain, self.manifest, self.signature)
+        subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(self.public_key), "-signature",
+                        str(self.signature), str(self.manifest)], check=True, capture_output=True)
+
+
 if __name__ == "__main__":
     unittest.main()

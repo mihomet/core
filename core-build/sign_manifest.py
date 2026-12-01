@@ -13,10 +13,20 @@ def sign_manifest(key_path, manifest_path, signature_path):
     environment.setdefault("CORE_MANIFEST_KEY_PASSWORD", "")
     result = subprocess.run(command, capture_output=True, text=True, check=False, env=environment)
     if result.returncode:
-        raise ValueError(
-            "OpenSSL could not sign with CORE_MANIFEST_KEY. If the key is encrypted, "
-            "set the CORE_MANIFEST_KEY_PASSWORD GitHub secret to its existing passphrase."
-        )
+        key = key_path.read_bytes()
+        # Classify the input without printing key material or OpenSSL diagnostics.
+        if b"\\n" in key and key.count(b"\n") < 2:
+            reason = "CORE_MANIFEST_KEY contains literal backslash-n separators; supply the original multiline PEM."
+        elif b"-----BEGIN ENCRYPTED PRIVATE KEY-----" in key or b"Proc-Type: 4,ENCRYPTED" in key:
+            if not environment["CORE_MANIFEST_KEY_PASSWORD"]:
+                reason = "Encrypted CORE_MANIFEST_KEY requires the missing CORE_MANIFEST_KEY_PASSWORD secret."
+            else:
+                reason = "CORE_MANIFEST_KEY_PASSWORD cannot unlock CORE_MANIFEST_KEY, or the encrypted key is invalid."
+        elif not any(header in key for header in (b"-----BEGIN PRIVATE KEY-----", b"-----BEGIN RSA PRIVATE KEY-----")):
+            reason = "CORE_MANIFEST_KEY is not a recognized PEM private key; supply the original RSA PEM, not a path or encoded text."
+        else:
+            reason = "CORE_MANIFEST_KEY could not be used for signing; check the original RSA PEM and its format."
+        raise ValueError(reason + " The key must match the public key already trusted by Mihomet.")
 
 
 if __name__ == "__main__":

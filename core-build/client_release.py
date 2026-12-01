@@ -14,7 +14,7 @@ STABLE_TAG = r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 REGRESSION_CLIENT = {
     "repository": REPOSITORY,
     "version": "1.3.9",
-    "commit": "cb87134df9a795a24f6a596b0613a99e8afcfc9c",
+    "commit": "4c0f4ab8cad1d74e2eb83597261092ffe0101dfd",
 }
 
 

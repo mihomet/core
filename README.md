@@ -68,7 +68,7 @@ repository:
   GitHub must report a verified signature. The resolver also checks the exact tag
   object/name and requires a direct commit target. Lightweight, malformed,
   nested, unsigned or unverified tags fail closed; there is no branch fallback.
-- **Regression baseline:** the reviewed `cb87134df9a795a24f6a596b0613a99e8afcfc9c`
+- **Regression baseline:** the reviewed `4c0f4ab8cad1d74e2eb83597261092ffe0101dfd`
   (1.3.9 plus converter and core-compatibility regression suites) remains mandatory. The older stable
   1.3.9 tag does not replace this coverage. Updating this pin requires a reviewed
   source change in `core-build/client_release.py`, not a dispatch-supplied ref.
@@ -95,6 +95,9 @@ The regression client waits for the initial proxy map before using group APIs:
 `/version` can already respond while groups are absent, yielding transient 404s.
 The same bounded readiness check is used for update candidates and root startup;
 missing or incompatible selectors still fail the compatibility check.
+Cancellation closes both the listening socket and an accepted loopback socket,
+including the accept/cancel race, so a slow local peer cannot hold the client
+probe open beyond its cancellation deadline.
 
 The four compatibility tests cover the actual core API plus loopback, rejection
 of a wrong version, rejection of missing config, and current-session restart safety.
@@ -109,7 +112,12 @@ Only after all four device jobs succeed does the publish job load the existing
 `CORE_MANIFEST_KEY` secret, sign the manifest and verify it against the public key
 already trusted by the app. Encrypted PEM keys use the optional
 `CORE_MANIFEST_KEY_PASSWORD` secret. A missing password, missing key, or mismatched
-signing key fails publication with a diagnostic that does not reveal the password.
+signing key fails publication with a diagnostic that does not reveal key material
+or the password. `CORE_MANIFEST_KEY` must contain the original multiline RSA PEM,
+not a file path, base64 wrapper or text with literal backslash-n separators. The
+error distinguishes malformed input, a missing encrypted-key password and an
+incorrect password. Preserve the original key matching the public key already
+trusted by the app; generating another key would not repair this trust chain.
 The candidate manifest records the upstream commit, build commit, patch SHA-256,
 Android API and both exact client identities under `source.testClients` (version,
 commit, fixed repository, and stable tag/object SHA). Each Android job uploads
