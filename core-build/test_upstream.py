@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -150,12 +151,37 @@ class ManifestSignerTest(unittest.TestCase):
 
     def test_malformed_secret_diagnostic_does_not_echo_its_value(self):
         for value, reason in ((b"private-test-token-not-pem", "not a recognized PEM"),
-                              (b"-----BEGIN PRIVATE KEY-----\\nprivate-test-token\\n-----END PRIVATE KEY-----", "literal backslash-n"),
-                              (b"-----BEGIN ENCRYPTED PRIVATE KEY-----\\nprivate-test-token\\n-----END ENCRYPTED PRIVATE KEY-----", "literal backslash-n")):
+                              (b"-----BEGIN PRIVATE KEY-----\\nprivate-test-token\\n-----END PRIVATE KEY-----", "could not be used"),
+                              (b"-----BEGIN PUBLIC KEY-----\nprivate-test-token\n-----END PUBLIC KEY-----", "contains a public key"),
+                              (b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nprivate-test-token", "contains an OpenPGP key"),
+                              (b"-----BEGIN OPENSSH PRIVATE KEY-----\nprivate-test-token", "contains an OpenSSH key")):
             self.key.write_bytes(value)
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason) as error:
                 sign_manifest(self.key, self.manifest, self.signature)
             self.assertNotIn("private-test-token", str(error.exception))
+
+    def test_wrapped_original_keys_sign_without_changing_the_source_or_retaining_temporary_keys(self):
+        plain = self.directory / "plain-key.pem"
+        subprocess.run(["openssl", "pkey", "-in", str(self.key), "-passin", "env:TEST_KEY_PASSWORD",
+                        "-out", str(plain)], env=dict(os.environ, TEST_KEY_PASSWORD=self.password),
+                       check=True, capture_output=True)
+        for pem, password in ((plain.read_bytes(), ""), (self.key.read_bytes(), self.password)):
+            for format_name, value in (("base64", base64.b64encode(pem)),
+                                       ("base64-lines", base64.encodebytes(pem)),
+                                       ("escaped-lf", pem.replace(b"\n", b"\\n")),
+                                       ("escaped-crlf", pem.replace(b"\n", b"\\r\\n"))):
+                self.key.write_bytes(value)
+                original_run = subprocess.run
+                with self.subTest(encrypted=bool(password), format=format_name):
+                    with patch.dict(os.environ, {"CORE_MANIFEST_KEY_PASSWORD": password}):
+                        with patch("sign_manifest.subprocess.run", wraps=original_run) as run:
+                            sign_manifest(self.key, self.manifest, self.signature)
+                    command = run.call_args.args[0]
+                    self.assertFalse(Path(command[command.index("-sign") + 1]).exists())
+                    self.assertEqual(value, self.key.read_bytes())
+                    subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(self.public_key),
+                                    "-signature", str(self.signature), str(self.manifest)],
+                                   check=True, capture_output=True)
 
     def test_unencrypted_original_key_still_signs_without_a_password(self):
         plain = self.directory / "plain-key.pem"

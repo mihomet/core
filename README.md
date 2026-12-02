@@ -113,11 +113,15 @@ Only after all four device jobs succeed does the publish job load the existing
 already trusted by the app. Encrypted PEM keys use the optional
 `CORE_MANIFEST_KEY_PASSWORD` secret. A missing password, missing key, or mismatched
 signing key fails publication with a diagnostic that does not reveal key material
-or the password. `CORE_MANIFEST_KEY` must contain the original multiline RSA PEM,
-not a file path, base64 wrapper or text with literal backslash-n separators. The
-error distinguishes malformed input, a missing encrypted-key password and an
-incorrect password. Preserve the original key matching the public key already
-trusted by the app; generating another key would not repair this trust chain.
+or the password. `CORE_MANIFEST_KEY` accepts the original multiline RSA PEM,
+a single Base64 wrapper around that PEM, or PEM with literal backslash-n
+separators. Normalization happens only in a mode-0600 temporary file that is
+removed after signing; neither the original secret nor source key file is
+changed. The signature must still verify against the same trusted public key.
+The error distinguishes malformed input, public/OpenPGP/OpenSSH keys, a missing
+encrypted-key password and an incorrect password. Preserve the original key
+matching the public key already trusted by the app; generating another key would
+not repair this trust chain.
 The candidate manifest records the upstream commit, build commit, patch SHA-256,
 Android API and both exact client identities under `source.testClients` (version,
 commit, fixed repository, and stable tag/object SHA). Each Android job uploads
