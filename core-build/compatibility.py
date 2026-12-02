@@ -3,7 +3,7 @@ import hashlib
 import json
 import re
 
-from client_release import validate_clients
+from client_release import validate_core_update_trust
 
 MANDATORY_SUITES = {
     "org.mihomet.app.ConfigGeneratorOnDeviceSmokeTest": 3,
@@ -55,7 +55,7 @@ def require_suites(result, role):
 
 
 def validate_compatibility(manifest):
-    clients = validate_clients(manifest["source"]["testClients"])
+    clients = validate_core_update_trust(manifest)
     compatibility = manifest.get("compatibility")
     reports = compatibility.get("android") if isinstance(compatibility, dict) else None
     if not isinstance(reports, list) or len(reports) != len(ROLES) * len(APIS):

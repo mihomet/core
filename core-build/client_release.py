@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Resolve only a verified stable Mihomet tag; retain the reviewed regression client."""
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,9 +15,48 @@ REPOSITORY = "mihomet/mihomet"
 STABLE_TAG = r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 REGRESSION_CLIENT = {
     "repository": REPOSITORY,
-    "version": "1.3.9",
-    "commit": "4c0f4ab8cad1d74e2eb83597261092ffe0101dfd",
+    "version": "1.3.10-beta1",
+    "commit": "49334e43cbf448f7686949c3930b82a7298f8989",
 }
+
+
+MIN_APP_VERSION = "1.3.10-beta1"
+LEGACY_STABLE_CLIENT = {
+    "repository": REPOSITORY,
+    "version": "1.3.9",
+    "tag": "v1.3.9",
+    "commit": "d83b8e771e80c032a7e91430af0aeacb38f0c399",
+    "tagObject": "5b9aefde515a737ad1ca1e6ff384a80c919b211f",
+}
+LEGACY_PUBLIC_KEY_SHA256 = "7fe2440999bbd08b90f5d4e2bd90dc1c2090a5124c4f980d8fd2c28cb2d9a8a1"
+
+
+def public_key_sha256(encoded):
+    return hashlib.sha256(base64.b64decode(encoded, validate=True)).hexdigest()
+
+
+def core_update_trust(clients):
+    validate_clients(clients)
+    pem = Path(__file__).with_name("core-update-public-key.pem").read_text().strip().splitlines()
+    if len(pem) < 3 or pem[0] != "-----BEGIN PUBLIC KEY-----" or pem[-1] != "-----END PUBLIC KEY-----":
+        raise ValueError("Release signing key must be a public SPKI PEM")
+    return {
+        "publicKeySha256": public_key_sha256("".join(pem[1:-1])),
+        "runtimeOnlyClients": {"stable": LEGACY_PUBLIC_KEY_SHA256}
+        if clients["stable"] == LEGACY_STABLE_CLIENT else {},
+    }
+
+
+def validate_core_update_trust(manifest):
+    if manifest.get("minAppVersion") != MIN_APP_VERSION:
+        raise ValueError(f"Core manifest minAppVersion must equal {MIN_APP_VERSION}")
+    version = manifest.get("version")
+    if not isinstance(version, str) or not re.fullmatch(r"core-v[0-9]+\.[0-9]+\.[0-9]+-mihomet\.[0-9]+", version):
+        raise ValueError("Core manifest version must be a core-vX.Y.Z-mihomet.N release tag")
+    clients = validate_clients(manifest["source"]["testClients"])
+    if manifest["source"].get("coreUpdateTrust") != core_update_trust(clients):
+        raise ValueError("Core manifest trust policy must match the active signing key and exact legacy client")
+    return clients
 
 
 def require_sha(value):
@@ -79,9 +120,11 @@ def record_clients(directory, clients):
     validate_clients(clients)
     path = Path(directory) / "manifest.json"
     manifest = json.loads(path.read_text())
-    if "testClients" in manifest["source"] or "compatibility" in manifest:
+    if any(key in manifest["source"] for key in ("testClients", "coreUpdateTrust")) or "compatibility" in manifest:
         raise ValueError("Refusing to replace existing client provenance or compatibility evidence")
     manifest["source"]["testClients"] = clients
+    manifest["source"]["coreUpdateTrust"] = core_update_trust(clients)
+    validate_core_update_trust(manifest)
     path.write_text(json.dumps(manifest, indent=2) + "\n")
 
 
@@ -95,10 +138,12 @@ def main(args):
                 for role, client in clients.items():
                     output.write(f"{role}_commit={client['commit']}\n")
         print(json.dumps(clients, indent=2))
+    elif args == ["min-app-version"]:
+        print(MIN_APP_VERSION)
     elif len(args) == 2 and args[0] == "record":
         record_clients(args[1], json.loads(os.environ["TEST_CLIENTS"]))
     else:
-        raise SystemExit("Usage: client_release.py resolve | record DIST")
+        raise SystemExit("Usage: client_release.py resolve | record DIST | min-app-version")
 
 
 if __name__ == "__main__":

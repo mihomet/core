@@ -1,26 +1,34 @@
 #!/usr/bin/env python3
 """Use candidate binaries in an isolated app checkout, leaving production pins alone."""
-import base64
 import json
 from pathlib import Path
 import re
 import shutil
 import sys
 
-from client_release import check_checkout, validate_clients
+from client_release import check_checkout, public_key_sha256, validate_core_update_trust
 from upstream import verify
 
 
 def prepare(dist, app, role):
     manifest = json.loads((dist / "manifest.json").read_text())
+    clients = validate_core_update_trust(manifest)
     verify(dist, manifest["version"])
-    clients = validate_clients(manifest["source"]["testClients"])
+    if role not in clients:
+        raise ValueError("Unknown smoke client role")
     check_checkout(app, clients[role])
     constants = (app / "app/src/main/kotlin/org/mihomet/app/core/CoreConstants.kt").read_text()
-    key = re.search(r'CORE_UPDATE_PUBLIC_KEY_B64\s*=\s*"([^"]+)"', constants)
-    trusted = Path(__file__).with_name("core-update-public-key.pem").read_text()
-    if key is None or base64.b64decode(key[1], validate=True) != base64.b64decode("".join(trusted.splitlines()[1:-1])):
-        raise ValueError("Smoke app and release verifier must trust the same signing key")
+    keys = re.findall(r'CORE_UPDATE_PUBLIC_KEY_B64\s*=\s*"([^"]+)"', constants)
+    if len(keys) != 1:
+        raise ValueError("Smoke app must declare exactly one signing key")
+    try:
+        fingerprint = public_key_sha256(keys[0])
+    except ValueError as error:
+        raise ValueError("Smoke app signing key is not valid Base64 SPKI") from error
+    trust = manifest["source"]["coreUpdateTrust"]
+    expected = trust["runtimeOnlyClients"].get(role, trust["publicKeySha256"])
+    if fingerprint != expected:
+        raise ValueError("Smoke app signing key differs from the exact client trust policy")
     lines = ["# Isolated candidate for core smoke tests", f"version={manifest['version']}"]
     for abi, artifact in manifest["artifacts"].items():
         lines.extend([f"checksum.{abi}={artifact['sha256']}", f"size.{abi}={artifact['size']}"])

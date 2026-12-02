@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from test_client_release import clients
+from test_client_release import clients, invalid_trust_manifests
+from client_release import MIN_APP_VERSION, core_update_trust
 
 COMPATIBILITY_SUITE = "org.mihomet.app.CoreCompatibilityInstrumentedTest"
 CONVERTER_SUITE = "org.mihomet.app.ConverterCoreValidationInstrumentedTest"
@@ -155,7 +156,8 @@ class SmokeRunnerTest(unittest.TestCase):
         self.apks = self.root / "apks"
         self.apks.mkdir()
         self.binary = b"candidate core"
-        self.manifest = {"schema": 1, "version": "core-v1.19.34-mihomet.1", "source": {"testClients": clients()},
+        self.manifest = {"schema": 1, "version": "core-v1.19.34-mihomet.1", "minAppVersion": MIN_APP_VERSION,
+                         "source": {"testClients": clients(), "coreUpdateTrust": core_update_trust(clients())},
                          "artifacts": {"x86_64": {"sha256": smoke.digest(self.binary), "size": len(self.binary)}}}
         (self.apks / "manifest.json").write_text(json.dumps(self.manifest))
         with zipfile.ZipFile(self.apks / "app-x86_64-debug.apk", "w") as apk:
@@ -219,6 +221,16 @@ class SmokeRunnerTest(unittest.TestCase):
                 self.assertFalse(Path("core-smoke.json").exists())
                 self.assertTrue(Path("core-smoke.log").read_text())
 
+    def test_runner_rejects_invalid_trust_before_any_adb_call(self):
+        self.manifest["source"]["coreUpdateTrust"]["runtimeOnlyClients"]["regression"] = "0" * 64
+        (self.apks / "manifest.json").write_text(json.dumps(self.manifest))
+        with patch.object(smoke.subprocess, "check_output") as adb, patch.object(smoke.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "trust policy"):
+                smoke.run(self.apks, "regression", 26)
+        adb.assert_not_called()
+        run.assert_not_called()
+        self.assertFalse(Path("core-smoke.json").exists())
+
     def test_only_supported_roles_apis_and_exactly_one_apk_are_allowed(self):
         for role, api in (("other", 26), ("stable", 34)):
             with self.assertRaises(ValueError):
@@ -237,7 +249,8 @@ class EvidenceGateTest(unittest.TestCase):
         self.dist = self.root / "dist"
         self.dist.mkdir()
         self.manifest_path = self.dist / "manifest.json"
-        self.manifest = {"schema": 1, "version": "core-v1.19.34-mihomet.1", "source": {"testClients": clients()}, "artifacts": {}}
+        self.manifest = {"schema": 1, "version": "core-v1.19.34-mihomet.1", "minAppVersion": MIN_APP_VERSION,
+                         "source": {"testClients": clients(), "coreUpdateTrust": core_update_trust(clients())}, "artifacts": {}}
         self.manifest_path.write_text(json.dumps(self.manifest))
         self.evidence_root = self.root / "evidence"
         self.evidence_root.mkdir()
@@ -301,6 +314,32 @@ class EvidenceGateTest(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 smoke.attach(self.dist, self.evidence_root)
             self.assertEqual(original_manifest, self.manifest_path.read_bytes())
+
+    def test_invalid_migration_policy_is_rejected_even_with_rebound_reports(self):
+        for manifest in invalid_trust_manifests(self.manifest):
+            self.manifest_path.write_text(json.dumps(manifest))
+            before = self.manifest_path.read_bytes()
+            for role in smoke.ROLES:
+                for api in smoke.APIS:
+                    path = self.evidence_root / f"core-smoke-{role}-api-{api}" / "core-smoke.json"
+                    report = json.loads(path.read_text())
+                    report["candidateManifestSha256"] = smoke.candidate_digest(manifest)
+                    report["client"] = manifest["source"]["testClients"][role]
+                    path.write_text(json.dumps(report))
+            with self.subTest(manifest=manifest), self.assertRaises(ValueError):
+                smoke.attach(self.dist, self.evidence_root)
+            self.assertEqual(before, self.manifest_path.read_bytes())
+
+    def test_migration_policy_is_bound_to_the_original_candidate_reports(self):
+        changed = copy.deepcopy(self.manifest)
+        changed["source"]["testClients"]["stable"]["commit"] = "a" * 40
+        changed["source"]["coreUpdateTrust"] = core_update_trust(changed["source"]["testClients"])
+        self.assertNotEqual(smoke.candidate_digest(self.manifest), smoke.candidate_digest(changed))
+        self.manifest_path.write_text(json.dumps(changed))
+        before = self.manifest_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "candidate/client/ABI"):
+            smoke.attach(self.dist, self.evidence_root)
+        self.assertEqual(before, self.manifest_path.read_bytes())
 
     def test_rehashing_a_fake_ok_log_is_not_evidence(self):
         output = "OK (58 tests)\nINSTRUMENTATION_CODE: -1\n"

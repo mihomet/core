@@ -8,7 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_client_release import clients
+from test_client_release import clients, invalid_trust_manifests
+from client_release import MIN_APP_VERSION, core_update_trust
 from test_smoke import smoke, transcript
 
 PUBLISH = Path(__file__).with_name("publish.py")
@@ -23,8 +24,10 @@ class PublishProvenanceTest(unittest.TestCase):
         self.dist = self.root / "core-build/dist"
         self.dist.mkdir(parents=True)
         self.manifest = {
+            "version": TAG, "minAppVersion": MIN_APP_VERSION,
             "source": {"upstreamTag": "v1.19.34", "upstreamCommit": "a" * 40,
-                       "patchSha256": "b" * 64, "testClients": clients()},
+                       "patchSha256": "b" * 64, "testClients": clients(),
+                       "coreUpdateTrust": core_update_trust(clients())},
             "artifacts": {abi: {} for abi in ("arm64-v8a", "armeabi-v7a", "x86_64")},
         }
         reports = []
@@ -65,6 +68,10 @@ class PublishProvenanceTest(unittest.TestCase):
             self.assertIn(client["commit"], notes)
             self.assertIn(client["version"], notes)
         self.assertIn(clients()["stable"]["tagObject"], notes)
+        self.assertIn(f"version **{MIN_APP_VERSION}** or newer", notes)
+        self.assertIn("requires a new Mihomet APK", notes)
+        self.assertIn("runtime-tested", notes)
+        self.assertIn("not install-compatible", notes)
         command = run.call_args.args[0]
         self.assertEqual(["gh", "release", "create", TAG], command[:4])
         self.assertIn("--verify-tag", command)
@@ -121,6 +128,14 @@ class PublishProvenanceTest(unittest.TestCase):
         manifest = copy.deepcopy(self.manifest)
         manifest["source"]["patchSha256"] = "0" * 64
         self.assert_rejected_before_github(manifest)
+
+    def test_invalid_migration_policy_or_minimum_fails_before_github_even_with_rebound_reports(self):
+        for manifest in invalid_trust_manifests(self.manifest):
+            for report in manifest["compatibility"]["android"]:
+                report["candidateManifestSha256"] = smoke.candidate_digest(manifest)
+                report["client"] = manifest["source"]["testClients"][report["clientRole"]]
+            with self.subTest(manifest=manifest):
+                self.assert_rejected_before_github(manifest)
 
     def test_signed_summary_cannot_inflate_suite_counts_or_skip_compatibility_tests(self):
         def disguise_missing_compatibility_pass(result):

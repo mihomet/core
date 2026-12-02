@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # core-build/build-core.sh — build the Mihomet patched mihomo core for Android.
 #
-# Builds upstream mihomo v1.19.33 + core-patch/mihomo-android-nonroot.patch
+# Builds upstream mihomo v1.19.34 + core-patch/mihomo-android-nonroot.patch
 # (non-root TUN fix, see the patch header) as three GOOS=android binaries:
 #
 #   arm64-v8a   -> GOARCH=arm64              -> dist/libmihomo-arm64-v8a.so
@@ -9,7 +9,7 @@
 #   x86_64      -> GOARCH=amd64              -> dist/libmihomo-x86_64.so
 #
 # Build configuration mirrors the official MetaCubeX release workflow
-# (.github/workflows/build.yml @ v1.19.33): android targets are cgo builds
+# (.github/workflows/build.yml @ v1.19.34): android targets are cgo builds
 # linked with the Android NDK clang (android/amd64 has no internal-linker
 # support, so CGO_ENABLED=0 cannot produce it), with -tags with_gvisor (the
 # gVisor TUN stack, same tag as the official Makefile GOBUILD), -trimpath and
@@ -28,10 +28,10 @@
 set -euo pipefail
 
 UPSTREAM_REPO="https://github.com/MetaCubeX/mihomo.git"
-UPSTREAM_VERSION="${UPSTREAM_VERSION:-v1.19.33}"                # upstream tag to build from
+UPSTREAM_VERSION="${UPSTREAM_VERSION:-v1.19.34}"                # upstream tag to build from
 # Version stamp baked into constant.Version; overridable via env. The stamp
 # must match the GitHub release tag the built artifacts are published under.
-CORE_VERSION="${CORE_VERSION:-v1.19.33-mihomet.3}"
+CORE_VERSION="${CORE_VERSION:-v1.19.34-mihomet.1}"
 GO_IMAGE="${GO_IMAGE:-golang:1.26}"
 RELEASE_TAG="${CORE_RELEASE_TAG:-core-$CORE_VERSION}"
 ANDROID_API="${ANDROID_API:-26}"           # minSdk of the app: binaries must run on Android 8+
@@ -153,7 +153,7 @@ ls -l libmihomo-*.so | sed 's/^/[mihomet-core]   /'
 # Set CORE_MANIFEST_KEY to the RSA private key PEM (repo-external secret, e.g.
 # /secure/path/core-update-priv.pem matching the app's CORE_UPDATE_PUBLIC_KEY_B64)
 # to also produce manifest.json.sig; the manifest itself is always generated.
-MIN_APP_VERSION="${CORE_MIN_APP_VERSION:-1.2.1}"
+MIN_APP_VERSION="${CORE_MIN_APP_VERSION:-$(python3 "$SCRIPT_DIR/client_release.py" min-app-version)}"
 python3 - "$RELEASE_TAG" "$MIN_APP_VERSION" "$UPSTREAM_VERSION" "$UPSTREAM_SHA" "$PATCH_FILE" "$REPO_ROOT" > manifest.json <<'PYEOF'
 import json, sys, hashlib, pathlib, subprocess
 version, min_app, upstream_tag, upstream_sha, patch_file, repository = sys.argv[1:]

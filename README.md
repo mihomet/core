@@ -38,6 +38,7 @@ Patch idea credited to [Tropa](https://github.com/nvsbunny/tropa)
 ## Reproduce
 
 ```sh
+# Defaults: upstream v1.19.34, core-v1.19.34-mihomet.1, Android API 26.
 ANDROID_NDK_HOME=/path/to/ndk ./core-build/build-core.sh
 # artifacts + SHA256SUMS in core-build/dist/
 ```
@@ -68,10 +69,13 @@ repository:
   GitHub must report a verified signature. The resolver also checks the exact tag
   object/name and requires a direct commit target. Lightweight, malformed,
   nested, unsigned or unverified tags fail closed; there is no branch fallback.
-- **Regression baseline:** the reviewed `4c0f4ab8cad1d74e2eb83597261092ffe0101dfd`
-  (1.3.9 plus converter and core-compatibility regression suites) remains mandatory. The older stable
-  1.3.9 tag does not replace this coverage. Updating this pin requires a reviewed
-  source change in `core-build/client_release.py`, not a dispatch-supplied ref.
+- **Regression baseline:** reviewed Mihomet `1.3.10-beta1` at immutable commit
+  `49334e43cbf448f7686949c3930b82a7298f8989`, pinned by `REGRESSION_CLIENT` in
+  `core-build/client_release.py`, remains mandatory with its converter and
+  core-compatibility regression suites. The older stable 1.3.9 tag does not replace
+  this coverage. Updating this pin requires a reviewed source change, not a
+  dispatch-supplied ref. Regression must trust the active manifest key; this pin
+  contains the new public key used by the key rotation.
 
 Resolution happens once. Both checkouts use full commit SHAs, never moving tags
 or branches, and verify `HEAD` and `versionName` before injection. The candidate
@@ -108,20 +112,43 @@ panel/WireGuard/AWG/native fixtures as both converted and runtime configurations
 These tests do not certify physical ARM devices, root/TProxy hardware, all
 protocol wire paths, or VPN/TUN traffic on a physical device.
 
-Only after all four device jobs succeed does the publish job load the existing
-`CORE_MANIFEST_KEY` secret, sign the manifest and verify it against the public key
-already trusted by the app. Encrypted PEM keys use the optional
+The manifest-key rotation requires Mihomet **1.3.10-beta1** or newer with the
+new public key. `MIN_APP_VERSION` in `core-build/client_release.py` is the single
+minimum-version policy. `build-core.sh` reads that default through the
+`min-app-version` command; `CORE_MIN_APP_VERSION` can override generation, but
+`record`, smoke preparation/runner, evidence attachment and publication reject
+any value different from the policy. General unsigned artifact verification
+remains available independently of publication policy.
+
+Before smoke preparation, `record` adds `source.coreUpdateTrust` to the candidate:
+`publicKeySha256` is the SHA-256 of the active release public key's DER SPKI, and
+`runtimeOnlyClients` is normally empty. Its only exception is `stable` with the
+historical key fingerprint
+`7fe2440999bbd08b90f5d4e2bd90dc1c2090a5124c4f980d8fd2c28cb2d9a8a1`,
+strictly for `mihomet/mihomet` version `1.3.9`, tag `v1.3.9`, commit
+`d83b8e771e80c032a7e91430af0aeacb38f0c399` and annotated tag object
+`5b9aefde515a737ad1ca1e6ff384a80c919b211f`. The full identity must match. Smoke
+preparation still checks the real checkout, version and decoded client key before
+changing any pins or binaries; it never rewrites the client's key. Regression and
+all other stable identities must use the active key. Missing or altered trust
+metadata, a wrong minimum/version, or any other identity/key mismatch fails closed.
+
+This exception certifies **runtime compatibility only**, using candidate binaries
+bundled in the isolated smoke APK. The shipped stable v1.3.9 APK is **not
+install-compatible** with the new manifest signature: users must first install a
+new APK that trusts the new key. Existing APK pins and old releases are unchanged.
+The trust metadata is included before the candidate digest is computed and is
+covered by the final manifest signature; it does not enable a runtime signature
+bypass or an old-key fallback.
+
+Only after all four device jobs succeed does the publish job load
+`CORE_MANIFEST_KEY`, sign the final manifest and verify it against the active
+`core-build/core-update-public-key.pem`. Encrypted PEM keys use the optional
 `CORE_MANIFEST_KEY_PASSWORD` secret. A missing password, missing key, or mismatched
-signing key fails publication with a diagnostic that does not reveal key material
-or the password. `CORE_MANIFEST_KEY` accepts the original multiline RSA PEM,
-a single Base64 wrapper around that PEM, or PEM with literal backslash-n
-separators. Normalized material is piped directly to OpenSSL, without creating
-another key file; neither the original secret nor source key file is changed.
-The signature must still verify against the same trusted public key.
-The error distinguishes malformed input, public/OpenPGP/OpenSSH keys, a missing
-encrypted-key password and an incorrect password. Preserve the original key
-matching the public key already trusted by the app; generating another key would
-not repair this trust chain.
+signing key fails publication with a diagnostic that reveals neither key material
+nor the password. The secret accepts multiline RSA PEM, a single Base64 wrapper,
+or PEM with literal backslash-n separators. Normalized material is piped directly
+to OpenSSL. Publication and app runtime signature verification remain mandatory.
 The candidate manifest records the upstream commit, build commit, patch SHA-256,
 Android API and both exact client identities under `source.testClients` (version,
 commit, fixed repository, and stable tag/object SHA). Each Android job uploads

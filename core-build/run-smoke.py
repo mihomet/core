@@ -9,7 +9,7 @@ import subprocess
 import sys
 import zipfile
 
-from client_release import validate_clients
+from client_release import validate_core_update_trust
 
 from compatibility import (APIS, ROLES, MANDATORY_SUITES, REGRESSION_SUITES,
                            candidate_digest, digest, require_suites, validate_compatibility)
@@ -70,7 +70,7 @@ def run(root, role, expected_api):
     Path("core-smoke.log").write_text("Android instrumentation has not completed.\n")
     manifest_data = single_file(root, "manifest.json").read_bytes()
     manifest = json.loads(manifest_data)
-    client = validate_clients(manifest["source"]["testClients"])[role]
+    client = validate_core_update_trust(manifest)[role]
     app = single_file(root, "app-x86_64-debug.apk")
     tests = single_file(root, "app-debug-androidTest.apk")
     with zipfile.ZipFile(app) as apk:
