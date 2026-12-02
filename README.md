@@ -115,9 +115,9 @@ already trusted by the app. Encrypted PEM keys use the optional
 signing key fails publication with a diagnostic that does not reveal key material
 or the password. `CORE_MANIFEST_KEY` accepts the original multiline RSA PEM,
 a single Base64 wrapper around that PEM, or PEM with literal backslash-n
-separators. Normalization happens only in a mode-0600 temporary file that is
-removed after signing; neither the original secret nor source key file is
-changed. The signature must still verify against the same trusted public key.
+separators. Normalized material is piped directly to OpenSSL, without creating
+another key file; neither the original secret nor source key file is changed.
+The signature must still verify against the same trusted public key.
 The error distinguishes malformed input, public/OpenPGP/OpenSSH keys, a missing
 encrypted-key password and an incorrect password. Preserve the original key
 matching the public key already trusted by the app; generating another key would

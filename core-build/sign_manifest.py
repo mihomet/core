@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 
 
 def sign_manifest(key_path, manifest_path, signature_path):
@@ -24,13 +23,10 @@ def sign_manifest(key_path, manifest_path, signature_path):
         key = key.replace(b"\\r\\n", b"\n").replace(b"\\n", b"\n")
     environment = os.environ.copy()
     environment.setdefault("CORE_MANIFEST_KEY_PASSWORD", "")
-    # Keep normalized private material in a mode-0600 temporary file, never logs or artifacts.
-    with tempfile.NamedTemporaryFile(prefix="mihomet-manifest-key-") as normalized:
-        normalized.write(key)
-        normalized.flush()
-        command = ["openssl", "dgst", "-sha256", "-passin", "env:CORE_MANIFEST_KEY_PASSWORD"]
-        command.extend(["-sign", normalized.name, "-out", str(signature_path), str(manifest_path)])
-        result = subprocess.run(command, capture_output=True, text=True, check=False, env=environment)
+    # Pipe normalized material directly to OpenSSL; cancellation cannot leave another key file.
+    command = ["openssl", "dgst", "-sha256", "-passin", "env:CORE_MANIFEST_KEY_PASSWORD"]
+    command.extend(["-sign", "/dev/stdin", "-out", str(signature_path), str(manifest_path)])
+    result = subprocess.run(command, input=key, capture_output=True, check=False, env=environment)
     if result.returncode:
         # Classify the input without printing key material or OpenSSL diagnostics.
         if b"-----BEGIN ENCRYPTED PRIVATE KEY-----" in key or b"Proc-Type: 4,ENCRYPTED" in key:

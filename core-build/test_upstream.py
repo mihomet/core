@@ -160,7 +160,7 @@ class ManifestSignerTest(unittest.TestCase):
                 sign_manifest(self.key, self.manifest, self.signature)
             self.assertNotIn("private-test-token", str(error.exception))
 
-    def test_wrapped_original_keys_sign_without_changing_the_source_or_retaining_temporary_keys(self):
+    def test_wrapped_original_keys_sign_through_stdin_without_changing_the_source(self):
         plain = self.directory / "plain-key.pem"
         subprocess.run(["openssl", "pkey", "-in", str(self.key), "-passin", "env:TEST_KEY_PASSWORD",
                         "-out", str(plain)], env=dict(os.environ, TEST_KEY_PASSWORD=self.password),
@@ -177,7 +177,9 @@ class ManifestSignerTest(unittest.TestCase):
                         with patch("sign_manifest.subprocess.run", wraps=original_run) as run:
                             sign_manifest(self.key, self.manifest, self.signature)
                     command = run.call_args.args[0]
-                    self.assertFalse(Path(command[command.index("-sign") + 1]).exists())
+                    self.assertEqual("/dev/stdin", command[command.index("-sign") + 1])
+                    self.assertEqual(hashlib.sha256(pem.strip()).hexdigest(),
+                                     hashlib.sha256(run.call_args.kwargs["input"].strip()).hexdigest())
                     self.assertEqual(value, self.key.read_bytes())
                     subprocess.run(["openssl", "dgst", "-sha256", "-verify", str(self.public_key),
                                     "-signature", str(self.signature), str(self.manifest)],
