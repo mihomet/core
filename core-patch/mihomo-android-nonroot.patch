@@ -7523,3 +7523,301 @@ index f313a11..69e6ab4 100644
  	// Close after publishing, outside configMux: cancellation can finish dials
  	// that need the tunnel lock. Retained provider instances keep their checks.
  	for _, old := range previous {
+diff --git a/tunnel/dns_dialer.go b/tunnel/dns_dialer.go
+index fa576d9..47ff7dd 100644
+--- a/tunnel/dns_dialer.go
++++ b/tunnel/dns_dialer.go
+@@ -84,7 +84,7 @@ func (d *DNSDialer) DialContext(ctx context.Context, network, addr string) (net.
+ 			return dialer.DialContext(ctx, network, addr, opts...)
+ 		}
+ 
+-		if containsLeastLoadDNS(proxyAdapter, 0) {
++		if containsLeastLoadDNS(proxyAdapter) {
+ 			proxyAdapter, _, err = prepareLeastLoadDNS(proxyAdapter, metadata, 0)
+ 			if err != nil {
+ 				return nil, err
+diff --git a/tunnel/leastload_dns.go b/tunnel/leastload_dns.go
+index 35e8425..c34c76d 100644
+--- a/tunnel/leastload_dns.go
++++ b/tunnel/leastload_dns.go
+@@ -62,28 +62,31 @@ func (p *leastLoadDNSRoute) ListenPacketContext(ctx context.Context, m *C.Metada
+ 	return c, err
+ }
+ 
+-func containsLeastLoadDNS(proxy C.ProxyAdapter, depth int) bool {
+-	return visitLeastLoadDNS(proxy, depth, map[C.ProxyAdapter]bool{})
+-}
+-func visitLeastLoadDNS(proxy C.ProxyAdapter, depth int, visited map[C.ProxyAdapter]bool) bool {
+-	if depth > 64 {
+-		return false
+-	}
+-	underlying := proxy
+-	if wrapped, ok := proxy.(interface{ Adapter() C.ProxyAdapter }); ok {
+-		underlying = wrapped.Adapter()
+-	}
+-	if visited[underlying] {
+-		return false
+-	}
+-	visited[underlying] = true
+-	if native, ok := underlying.(interface{ UsesLeastLoad() bool }); ok && native.UsesLeastLoad() {
+-		return true
++// Discovery must inspect every reachable adapter; a depth cutoff here would
++// bypass route preparation instead of returning its explicit admission error.
++func containsLeastLoadDNS(proxy C.ProxyAdapter) bool {
++	visited := map[C.ProxyAdapter]bool{}
++	var pending []C.ProxyAdapter
++	add := func(proxy C.ProxyAdapter) {
++		if wrapped, ok := proxy.(interface{ Adapter() C.ProxyAdapter }); ok {
++			proxy = wrapped.Adapter()
++		}
++		if !visited[proxy] {
++			visited[proxy] = true
++			pending = append(pending, proxy)
++		}
+ 	}
+-	if group, ok := underlying.(interface{ Proxies() []C.Proxy }); ok {
+-		for _, member := range group.Proxies() {
+-			if visitLeastLoadDNS(member, depth+1, visited) {
+-				return true
++	add(proxy)
++	for len(pending) > 0 {
++		last := len(pending) - 1
++		current := pending[last]
++		pending = pending[:last]
++		if native, ok := current.(interface{ UsesLeastLoad() bool }); ok && native.UsesLeastLoad() {
++			return true
++		}
++		if group, ok := current.(interface{ Proxies() []C.Proxy }); ok {
++			for _, member := range group.Proxies() {
++				add(member)
+ 			}
+ 		}
+ 	}
+diff --git a/tunnel/leastload_dns_depth_test.go b/tunnel/leastload_dns_depth_test.go
+new file mode 100644
+index 0000000..053e584
+--- /dev/null
++++ b/tunnel/leastload_dns_depth_test.go
+@@ -0,0 +1,129 @@
++package tunnel_test
++
++import (
++	"context"
++	"fmt"
++	"net/netip"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/adapter/outboundgroup"
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++	"github.com/metacubex/mihomo/tunnel"
++)
++
++type runtimeDNSMixedProxy struct {
++	C.Proxy
++	l3     bool
++	probes atomic.Int32
++	got    []C.Metadata
++}
++
++func (p *runtimeDNSMixedProxy) IsL3Protocol(*C.Metadata) bool { return p.l3 }
++func (p *runtimeDNSMixedProxy) URLTestRaw(context.Context, string, utils.IntRanges[uint16]) (time.Duration, error) {
++	p.probes.Add(1)
++	return time.Millisecond, nil
++}
++func (p *runtimeDNSMixedProxy) DialContext(_ context.Context, m *C.Metadata) (C.Conn, error) {
++	p.got = append(p.got, *m)
++	return nil, fmt.Errorf("controlled mixed DNS dial")
++}
++
++// Reproduces the coordinator's actual DNSDialer/ParseProxyGroup mixed-pool
++// acceptance test; homogeneous L3 fallback cannot expose the discovery cutoff.
++func TestLeastLoadRuntimeDNSMixedPoolDepthBoundary(t *testing.T) {
++	for _, parents := range []int{0, 63, 64, 65, 66} {
++		t.Run(fmt.Sprintf("parents=%d", parents), func(t *testing.T) {
++			l3 := &runtimeDNSMixedProxy{Proxy: adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "l3"})), l3: true}
++			l7 := &runtimeDNSMixedProxy{Proxy: adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "l7"}))}
++			proxies := map[string]C.Proxy{"l3": l3, "l7": l7, "COMPATIBLE": adapter.NewProxy(outbound.NewCompatible())}
++			providers := map[string]P.ProxyProvider{}
++			mapping := runtimeNativeMap("native", "http://probe.invalid")
++			mapping["proxies"] = []string{"l3", "l7"}
++			group, err := outboundgroup.ParseProxyGroup(mapping, proxies, providers, nil, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			groups := []C.ProxyAdapter{group}
++			t.Cleanup(func() {
++				for _, g := range groups {
++					_ = g.Close()
++				}
++				for _, owner := range providers {
++					_ = owner.(interface{ Close() error }).Close()
++				}
++			})
++			for _, owner := range providers {
++				if err := owner.Initial(); err != nil {
++					t.Fatal(err)
++				}
++			}
++			// Observe both members through real runtime selection, so a not-yet
++			// published sample cannot turn the fixture into a homogeneous pool.
++			native := group.(*outboundgroup.LoadBalance)
++			seen := map[C.Proxy]bool{}
++			deadline := time.Now().Add(3 * time.Second)
++			for len(seen) < 2 {
++				if selected, enabled, err := native.SelectLeastLoad(); err == nil && enabled {
++					seen[selected] = true
++				}
++				if time.Now().After(deadline) {
++					t.Fatal("both synthetic raw observations did not become eligible")
++				}
++				time.Sleep(time.Millisecond)
++			}
++			if !seen[l3] || !seen[l7] || l3.probes.Load() == 0 || l7.probes.Load() == 0 || group.IsL3Protocol(&C.Metadata{}) {
++				t.Fatal("fixture must have a mixed eligible L3/L7 pool")
++			}
++			proxies["native"] = adapter.NewProxy(group)
++			var target C.ProxyAdapter = group
++			child := "native"
++			for i := 0; i < parents; i++ {
++				name := fmt.Sprintf("parent%d", i)
++				g, err := outboundgroup.ParseProxyGroup(map[string]any{"name": name, "type": "select", "proxies": []string{child}}, proxies, providers, nil, nil)
++				if err != nil {
++					t.Fatal(err)
++				}
++				groups = append(groups, g)
++				proxies[name] = adapter.NewProxy(g)
++				target, child = g, name
++			}
++			r := &runtimeDNSResolver{}
++			for range 64 {
++				conn, err := tunnel.NewDNSDialer(r, target, "").DialContext(context.Background(), "tcp", "dns.example.invalid:443")
++				if conn != nil || err == nil {
++					t.Fatal("expected a controlled dial failure or explicit depth rejection")
++				}
++				if parents >= 64 && !strings.Contains(err.Error(), "DNS group chain exceeds 64") {
++					t.Fatalf("deep mixed route skipped explicit admission rejection: %v", err)
++				}
++			}
++			t.Logf("parents=%d L3_dials=%d L7_dials=%d resolver_lookups=%d", parents, len(l3.got), len(l7.got), r.calls)
++			if parents >= 64 {
++				if len(l3.got)+len(l7.got) != 0 || r.calls != 0 {
++					t.Fatal("depth rejection must precede leaf dial and resolver lookup")
++				}
++				return
++			}
++			if len(l3.got) == 0 || len(l7.got) == 0 || len(l3.got)+len(l7.got) != 64 || r.calls != len(l3.got) {
++				t.Fatal("in-bound mixed selection did not exercise both resolver contracts")
++			}
++			for _, m := range l3.got {
++				if m.Host != "" || m.DstIP != netip.MustParseAddr("192.0.2.123") {
++					t.Fatalf("selected L3 route bypassed supplied resolver: %+v", m)
++				}
++			}
++			for _, m := range l7.got {
++				if m.Host != "dns.example.invalid" || m.Resolved() {
++					t.Fatalf("selected L7 route lost its domain contract: %+v", m)
++				}
++			}
++		})
++	}
++}
+diff --git a/tunnel/leastload_dns_graph_test.go b/tunnel/leastload_dns_graph_test.go
+new file mode 100644
+index 0000000..b57fb35
+--- /dev/null
++++ b/tunnel/leastload_dns_graph_test.go
+@@ -0,0 +1,87 @@
++package tunnel
++
++import (
++	"fmt"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type runtimeDNSGraph struct {
++	C.Proxy
++	members            []C.Proxy
++	native             bool
++	checks, expansions int
++}
++
++func (g *runtimeDNSGraph) Adapter() C.ProxyAdapter { return g }
++func (g *runtimeDNSGraph) UsesLeastLoad() bool {
++	g.checks++
++	return g.native
++}
++func (g *runtimeDNSGraph) Proxies() []C.Proxy {
++	g.expansions++
++	return g.members
++}
++
++type runtimeDNSGraphWrapper struct{ C.Proxy }
++
++func (p *runtimeDNSGraphWrapper) Adapter() C.ProxyAdapter { return p.Proxy }
++func wrapRuntimeDNSGraph(g *runtimeDNSGraph) C.Proxy      { return &runtimeDNSGraphWrapper{g} }
++
++func TestLeastLoadRuntimeDNSDiscoverySharedDAG(t *testing.T) {
++	const vertices = 128
++	groups := make([]*runtimeDNSGraph, vertices)
++	for i := range groups {
++		groups[i] = &runtimeDNSGraph{}
++	}
++	for i, g := range groups {
++		if i+1 < vertices {
++			// Distinct Proxy wrappers must still count as one adapter vertex.
++			g.members = append(g.members, wrapRuntimeDNSGraph(groups[i+1]), wrapRuntimeDNSGraph(groups[i+1]))
++		}
++		if i+2 < vertices {
++			g.members = append(g.members, wrapRuntimeDNSGraph(groups[i+2]))
++		}
++	}
++	if containsLeastLoadDNS(groups[0]) {
++		t.Fatal("legacy-only DAG contains no native group")
++	}
++	for i, g := range groups {
++		if g.checks != 1 || g.expansions != 1 {
++			t.Fatalf("vertex %d visited %d/expanded %d times", i, g.checks, g.expansions)
++		}
++		g.checks, g.expansions = 0, 0
++	}
++	groups[vertices-1].native = true
++	if !containsLeastLoadDNS(wrapRuntimeDNSGraph(groups[0])) {
++		t.Fatal("deep shared DAG hid its native group")
++	}
++	for i, g := range groups {
++		if g.checks > 1 || g.expansions > 1 {
++			t.Fatalf("native search revisited vertex %d", i)
++		}
++	}
++	if groups[vertices-1].checks != 1 || groups[vertices-1].expansions != 0 {
++		t.Fatal("native detection must not expand the native group")
++	}
++}
++
++func TestLeastLoadRuntimeDNSDiscoveryCycles(t *testing.T) {
++	for _, native := range []bool{false, true} {
++		t.Run(fmt.Sprintf("native=%v", native), func(t *testing.T) {
++			a, b, c := &runtimeDNSGraph{}, &runtimeDNSGraph{}, &runtimeDNSGraph{native: native}
++			a.members = []C.Proxy{wrapRuntimeDNSGraph(c), wrapRuntimeDNSGraph(b), wrapRuntimeDNSGraph(a)}
++			b.members = []C.Proxy{wrapRuntimeDNSGraph(c), wrapRuntimeDNSGraph(a)}
++			c.members = []C.Proxy{wrapRuntimeDNSGraph(b)}
++			if got := containsLeastLoadDNS(a); got != native {
++				t.Fatalf("cycle search native=%v, want %v", got, native)
++			}
++			for i, g := range []*runtimeDNSGraph{a, b, c} {
++				if g.checks != 1 || g.expansions > 1 {
++					t.Fatalf("cycle vertex %d visited %d/expanded %d times", i, g.checks, g.expansions)
++				}
++			}
++		})
++	}
++}

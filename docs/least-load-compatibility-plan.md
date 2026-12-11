@@ -214,9 +214,22 @@ agree, including nested groups and legacy parent advancement.
 All affected ordinary packages, focused race, vet and pinned Xray math
 reference passed. Final DNS changes additionally passed focused ordinary,
 repeated race and vet on clean final-patch archives. The prior 192,906-byte
-patch remains byte-for-byte; 50 unique patched paths match the final source.
+patch remained byte-for-byte; the initial stage-3 candidate reproduced all
+50 unique patched paths against its tested source.
 The [runtime verification record](least-load-runtime-verification.md) records
 the native schema, limits, exact commands/results, final hash and test scope.
+An independent acceptance followup found that discovery's old depth cutoff
+could hide a native mixed L3/L7 pool behind 65 legacy parents and bypass DNS
+pinning. Discovery now iteratively visits actual adapter vertices without that
+cutoff; shared DAGs and cycles remain bounded by distinct reachable vertices.
+Route preparation retains its explicit depth-64 error before leaf dial. Real
+DNSDialer/parsed-group mixed-pool boundary and shared-DAG/cycle regressions,
+plus the original independent acceptance tests, are recorded in the runtime
+verification record. The DNS followup passed targeted ordinary, race count=5
+and vet, including the four independent acceptance tests. It reproduces all 52 unique patched
+paths from a fresh canonical apply. The previous candidate and accepted
+stage-2 patch remain exact unchanged prefixes.
+
 Steps 4–5 remain open: capability negotiation, exact imported Xray contract,
 converter/client integration, full-core/API26/ABI/VPN/TProxy and release gates.
 
