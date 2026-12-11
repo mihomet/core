@@ -2,8 +2,9 @@
 
 Status: the pure model, opt-in observer and native least-load runtime are
 implemented and verified locally in the candidate patch. The runtime uses an
-explicit bounded-burst native policy; imported-Xray measurement equivalence,
-capability negotiation and application integration remain gated below. No app
+explicit bounded-burst native policy. Executable capability discovery is
+implemented below; imported-Xray measurement equivalence and application
+integration remain gated. No app
 converter, subscription, core pin or release changes belong to this stage.
 
 ## Pinned reference and evidence
@@ -232,6 +233,34 @@ stage-2 patch remain exact unchanged prefixes.
 
 Steps 4–5 remain open: capability negotiation, exact imported Xray contract,
 converter/client integration, full-core/API26/ABI/VPN/TProxy and release gates.
+
+## Step 4 checkpoint (2026-12-12)
+
+A schema-1 executable capability report is available through early
+`-capabilities` JSON and the existing authenticated `/version`, from one
+registry. Separate revision-1 IDs advertise native bounded-burst least-load
+and accepted REALITY ML-DSA-65 verification. Strict top-level
+`required-capabilities` validates unknown/repeated/malformed requirements
+before config resource construction and full reload. Legacy omission stays
+valid; a requirement cannot relax native policy or REALITY parser limits.
+
+Actual binaries built from pinned old, accepted runtime parent and new source
+share an identical synthetic version. The old/parent silently accept unknown
+YAML requirements and cannot produce capability discovery; selected-binary
+preflight rejects them. The new executable passes early CLI, real authenticated
+REST, parsed native runtime, strict/raw malformed-node cases, the 27-row
+old/parent/new matrix and replacement sequence. Ordinary, race count=3 and vet
+pass; all 60 canonical patched paths reproduce exactly with accepted prefixes
+unchanged. See [the capability contract](core-capabilities.md) for exact IDs,
+revisions, limits, commands/results, binary hashes and the required future
+client behavior for bundled/root-updated/replaced executables.
+
+This core stage does not implement client preflight. A signed manifest, version
+string, ignored marker or another process's REST response cannot stand in for
+checking the executable actually selected before passing a profile. Full
+imported Xray basic/burst measurement/cadence/saturation/transport semantics,
+app integration, complete upstream/API26/ABI/client/VPN/TProxy and release
+remain separate required gates.
 
 ## Acceptance tests
 

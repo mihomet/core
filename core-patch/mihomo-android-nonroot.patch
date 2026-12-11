@@ -7821,3 +7821,788 @@ index 0000000..b57fb35
 +		})
 +	}
 +}
+diff --git a/config/capabilities.go b/config/capabilities.go
+new file mode 100644
+index 0000000..9f64cd0
+--- /dev/null
++++ b/config/capabilities.go
+@@ -0,0 +1,71 @@
++package config
++
++import (
++	"strconv"
++
++	C "github.com/metacubex/mihomo/constant"
++	"go.yaml.in/yaml/v3"
++)
++
++// Keep the raw node so nulls, quoted numbers, aliases and duplicate/unknown
++// entry fields cannot disappear through YAML's ordinary type coercions.
++func validateRequiredCapabilities(node *yaml.Node) error {
++	fail := func(index int, reason string) error {
++		return &C.CapabilityRequirementError{Index: index, Reason: reason}
++	}
++	if node != nil && node.IsZero() { // Absent in legacy configurations.
++		return nil
++	}
++	if node == nil || node.Kind != yaml.SequenceNode || node.Tag != "!!seq" || node.Alias != nil || node.Value != "" {
++		return fail(-1, "expected a sequence")
++	}
++	if len(node.Content) > C.MaxRequiredCapabilities {
++		return fail(-1, "at most 32 requirements are supported")
++	}
++	required := make([]C.Capability, 0, len(node.Content))
++	for i, entry := range node.Content {
++		if entry == nil || entry.Kind != yaml.MappingNode || entry.Tag != "!!map" || entry.Alias != nil || entry.Value != "" {
++			return fail(i, "expected an id/revision mapping")
++		}
++		if len(entry.Content) != 4 {
++			return fail(i, "exactly id and revision fields are required")
++		}
++		var requirement C.Capability
++		seen := map[string]bool{}
++		for j := 0; j < len(entry.Content); j += 2 {
++			key, value := entry.Content[j], entry.Content[j+1]
++			if !capabilityScalar(key, "!!str") || (key.Value != "id" && key.Value != "revision") {
++				return fail(i, "unknown requirement field")
++			}
++			if seen[key.Value] {
++				return fail(i, "duplicate requirement field")
++			}
++			seen[key.Value] = true
++			switch key.Value {
++			case "id":
++				if !capabilityScalar(value, "!!str") {
++					return fail(i, "id must be a string")
++				}
++				requirement.ID = value.Value
++			case "revision":
++				if !capabilityScalar(value, "!!int") {
++					return fail(i, "revision must be a positive uint32")
++				}
++				revision, err := strconv.ParseUint(value.Value, 10, 32)
++				if err != nil || revision == 0 || strconv.FormatUint(revision, 10) != value.Value {
++					return fail(i, "revision must be a positive decimal uint32")
++				}
++				requirement.Revision = uint32(revision)
++			}
++		}
++		if !seen["id"] || !seen["revision"] {
++			return fail(i, "id and revision are required")
++		}
++		required = append(required, requirement)
++	}
++	return C.RequireCapabilities(required)
++}
++
++func capabilityScalar(node *yaml.Node, tag string) bool {
++	return node != nil && node.Kind == yaml.ScalarNode && node.Tag == tag && len(node.Content) == 0 && node.Alias == nil
++}
+diff --git a/config/capabilities_runtime_test.go b/config/capabilities_runtime_test.go
+new file mode 100644
+index 0000000..61b92a0
+--- /dev/null
++++ b/config/capabilities_runtime_test.go
+@@ -0,0 +1,204 @@
++package config_test
++
++import (
++	"context"
++	"encoding/base64"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/config"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/hub"
++	"github.com/metacubex/mihomo/hub/executor"
++)
++
++func closeCapabilitiesConfig(cfg *config.Config) {
++	for _, p := range cfg.Proxies {
++		_ = p.Close()
++	}
++	for _, p := range cfg.Providers {
++		if closer, ok := p.(interface{ Close() error }); ok {
++			_ = closer.Close()
++		}
++	}
++}
++
++func TestCapabilitiesParsedNativeRuntime(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
++	t.Cleanup(server.Close)
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = listener.Close() })
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		c, err := listener.Accept()
++		if err == nil {
++			defer c.Close()
++			_, _ = io.Copy(c, c)
++		}
++	}()
++	t.Cleanup(func() { _ = listener.Close(); <-done })
++	data := fmt.Sprintf(`required-capabilities: [{id: %s, revision: 1}]
++profile: {store-selected: false}
++dns: {enable: false}
++proxy-groups:
++  - name: native
++    type: load-balance
++    strategy: least-load
++    proxies: [DIRECT]
++    least-load:
++      expected: 1
++      observer:
++        cadence: bounded-burst
++        url: %s
++        interval: 10s
++        sampling: 1
++        timeout: 1s
++rules: ["MATCH,native"]
++`, C.CapabilityNativeLeastLoad, server.URL)
++	cfg, err := executor.ParseWithBytes([]byte(data))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer closeCapabilitiesConfig(cfg)
++	group := cfg.Proxies["native"]
++	if _, err := group.DialContext(context.Background(), &C.Metadata{}); err == nil || !strings.Contains(err.Error(), "no eligible observations") {
++		t.Fatalf("required capability bypassed unobserved admission: %v", err)
++	}
++	for _, p := range cfg.Providers {
++		if err := p.Initial(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	deadline := time.Now().Add(5 * time.Second)
++	for {
++		selected := group.Unwrap(nil, true)
++		if selected != nil && selected.Type() != C.Reject {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("advertised native capability never observed a member")
++		}
++		time.Sleep(time.Millisecond)
++	}
++	addr := listener.Addr().(*net.TCPAddr)
++	m := &C.Metadata{NetWork: C.TCP, DstIP: addr.AddrPort().Addr(), DstPort: uint16(addr.Port)}
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	conn, err := group.DialContext(ctx, m)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
++	_, err = conn.Write([]byte("capability"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	got := make([]byte, 10)
++	if _, err := io.ReadFull(conn, got); err != nil || string(got) != "capability" {
++		t.Fatalf("runtime echo=%q: %v", got, err)
++	}
++	if conn.Chains()[len(conn.Chains())-1] != "native" {
++		t.Fatal("native route was bypassed")
++	}
++}
++
++func TestCapabilitiesRequiredDoesNotOverrideNativeLimits(t *testing.T) {
++	for _, policy := range []string{"cadence: xray-exact", "cadence: bounded-burst, method: GET", "cadence: bounded-burst, unified-delay: true", "cadence: bounded-burst, sampling: 0"} {
++		data := fmt.Sprintf(`required-capabilities: [{id: %s, revision: 1}]
++proxy-groups:
++  - name: native
++    type: load-balance
++    strategy: least-load
++    least-load:
++      observer: {url: http://127.0.0.1:9, interval: 10s, timeout: 1s, sampling: 1, %s}
++`, C.CapabilityNativeLeastLoad, policy)
++		// Use a replacement for the sampling case, without duplicate YAML keys.
++		data = strings.ReplaceAll(data, "sampling: 1, cadence: bounded-burst, sampling: 0", "sampling: 0, cadence: bounded-burst")
++		cfg, err := executor.ParseWithBytes([]byte(data))
++		if err == nil {
++			closeCapabilitiesConfig(cfg)
++			t.Fatalf("capability bypassed policy %q", policy)
++		}
++	}
++}
++
++func TestCapabilitiesRequiredRealityParser(t *testing.T) {
++	pub := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
++	// The accepted REALITY suite verifies this key's constructor and real Xray
++	// handshake behavior. Here only requirement-to-parser wiring changes.
++	key := base64.RawURLEncoding.EncodeToString(make([]byte, 1952))
++	for _, tc := range []struct {
++		name, network, key string
++		good               bool
++	}{
++		{"tcp", "tcp", key, true}, {"bad_key", "tcp", "invalid", false}, {"unsupported_ws", "ws", key, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			data := fmt.Sprintf(`required-capabilities: [{id: %s, revision: 1}]
++proxies:
++  - {name: reality, type: vless, server: example.invalid, port: 443, uuid: b831381d-6324-4d53-ad4f-8cda48b30811, tls: true, network: %s, client-fingerprint: chrome, reality-opts: {public-key: %s, mldsa65-verify: %s}}
++`, C.CapabilityRealityMLDSA65, tc.network, pub, tc.key)
++			cfg, err := executor.ParseWithBytes([]byte(data))
++			if err == nil {
++				defer closeCapabilitiesConfig(cfg)
++			}
++			if tc.good {
++				if err != nil {
++					t.Fatal(err)
++				}
++			} else if err == nil {
++				t.Fatal("advertised requirement bypassed REALITY parser constraint")
++			}
++		})
++	}
++}
++
++func TestCapabilitiesRequiredStopsBeforeApply(t *testing.T) {
++	var requests atomic.Int32
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); w.WriteHeader(204) }))
++	defer server.Close()
++	port, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	addr := port.Addr().String()
++	_ = port.Close()
++	data := fmt.Sprintf(`required-capabilities: [{id: unavailable.feature, revision: 1}]
++external-controller: %s
++proxy-providers:
++  owner:
++    type: inline
++    payload: [{name: primary, type: socks5, server: 127.0.0.1, port: 9}]
++proxy-groups:
++  - name: native
++    type: load-balance
++    strategy: least-load
++    use: [owner]
++    least-load:
++      observer: {cadence: bounded-burst, url: %s, interval: 10s, sampling: 1, timeout: 1s}
++`, addr, server.URL)
++	if err := hub.Parse([]byte(data)); err == nil || !strings.Contains(err.Error(), "required-capabilities") {
++		executor.Shutdown()
++		t.Fatalf("invalid requirement reached ApplyConfig: %v", err)
++	}
++	rebound, err := net.Listen("tcp", addr)
++	if err != nil {
++		t.Fatal("controller listener started before requirement validation:", err)
++	}
++	_ = rebound.Close()
++	if requests.Load() != 0 {
++		t.Fatal("observer requested work before requirement validation")
++	}
++}
+diff --git a/config/capabilities_test.go b/config/capabilities_test.go
+new file mode 100644
+index 0000000..89e5428
+--- /dev/null
++++ b/config/capabilities_test.go
+@@ -0,0 +1,128 @@
++package config
++
++import (
++	"errors"
++	"fmt"
++	"strings"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++	"go.yaml.in/yaml/v3"
++)
++
++func TestCapabilitiesRequiredYAML(t *testing.T) {
++	id := C.CapabilityNativeLeastLoad
++	for _, tc := range []struct {
++		name, field string
++		valid       bool
++	}{
++		{"absent", "", true},
++		{"empty", "required-capabilities: []", true},
++		{"native", fmt.Sprintf("required-capabilities: [{id: %s, revision: 1}]", id), true},
++		{"all", fmt.Sprintf("required-capabilities: [{id: %s, revision: 1}, {id: %s, revision: 1}]", id, C.CapabilityRealityMLDSA65), true},
++		{"merge_supported", fmt.Sprintf("defaults: &defaults {required-capabilities: [{id: %s, revision: 1}]}\n<<: *defaults", id), true},
++		{"merge_unknown", "defaults: &defaults {required-capabilities: [{id: private.unknown, revision: 1}]}\n<<: *defaults", false},
++		{"null", "required-capabilities: null", false},
++		{"scalar", "required-capabilities: PRIVATE-INPUT", false},
++		{"map", "required-capabilities: {id: private.input, revision: 1}", false},
++		{"entry_null", "required-capabilities: [null]", false},
++		{"entry_scalar", "required-capabilities: [PRIVATE-INPUT]", false},
++		{"entry_list", "required-capabilities: [[]]", false},
++		{"unknown", "required-capabilities: [{id: private.input, revision: 1}]", false},
++		{"future", fmt.Sprintf("required-capabilities: [{id: %s, revision: 2}]", id), false},
++		{"missing_id", "required-capabilities: [{revision: 1}]", false},
++		{"missing_revision", fmt.Sprintf("required-capabilities: [{id: %s}]", id), false},
++		{"null_id", "required-capabilities: [{id: null, revision: 1}]", false},
++		{"bool_id", "required-capabilities: [{id: true, revision: 1}]", false},
++		{"unknown_field", fmt.Sprintf("required-capabilities: [{id: %s, revision: 1, PRIVATE-INPUT: secret}]", id), false},
++		{"repeated_field", fmt.Sprintf("required-capabilities: [{id: %s, id: PRIVATE-INPUT, revision: 1}]", id), false},
++		{"repeated_id", fmt.Sprintf("required-capabilities: [{id: %s, revision: 1}, {id: %s, revision: 1}]", id, id), false},
++		{"id_alias", fmt.Sprintf("name: &name %s\nrequired-capabilities: [{id: *name, revision: 1}]", id), false},
++		{"entry_alias", fmt.Sprintf("requirement: &req {id: %s, revision: 1}\nrequired-capabilities: [*req]", id), false},
++		{"value_alias", "empty: &empty []\nrequired-capabilities: *empty", false},
++		{"entry_merge", fmt.Sprintf("requirement: &req {id: %s, revision: 1}\nrequired-capabilities: [{<<: *req}]", id), false},
++		{"tag", "required-capabilities: !private []", false},
++		{"long_id", fmt.Sprintf("required-capabilities: [{id: %s, revision: 1}]", strings.Repeat("a", 97)), false},
++		{"limit", "required-capabilities: [" + strings.Repeat("{id: private.input, revision: 1},", 33) + "]", false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			raw, err := UnmarshalRawConfig([]byte(tc.field + "\ndns: {enable: false}\n"))
++			if tc.valid {
++				if err != nil {
++					t.Fatal(err)
++				}
++				cfg, err := ParseRawConfig(raw)
++				if err != nil {
++					t.Fatal(err)
++				}
++				closeProxyResources(cfg.Proxies, cfg.Providers)
++				return
++			}
++			var typed *C.CapabilityRequirementError
++			if !errors.As(err, &typed) {
++				t.Fatalf("not a contextual requirement error: %v", err)
++			}
++			if strings.Contains(err.Error(), "PRIVATE-INPUT") || strings.Contains(err.Error(), "private.input") {
++				t.Fatal("requirement value leaked:", err)
++			}
++		})
++	}
++	for _, revision := range []string{"null", "true", "\"1\"", "1.0", ".nan", ".inf", "-1", "0", "4294967296", "0x1", "01", "+1", "1_0"} {
++		t.Run("revision="+revision, func(t *testing.T) {
++			_, err := UnmarshalRawConfig([]byte(fmt.Sprintf("required-capabilities: [{id: %s, revision: %s}]", id, revision)))
++			var typed *C.CapabilityRequirementError
++			if !errors.As(err, &typed) {
++				t.Fatalf("coerced invalid revision %q: %v", revision, err)
++			}
++		})
++	}
++	_, err := UnmarshalRawConfig([]byte("required-capabilities: []\nrequired-capabilities: []"))
++	if err == nil {
++		t.Fatal("duplicate top-level requirement key accepted")
++	}
++}
++
++func TestCapabilitiesRequiredBeforeRawResources(t *testing.T) {
++	raw := DefaultRawConfig()
++	// If general/provider/listener parsing runs first, these unrelated errors
++	// replace the required-capabilities error. No resource constructor is needed.
++	raw.ExternalUIName = "../invalid"
++	raw.ProxyProvider = map[string]map[string]any{"owned": {"type": "invalid-provider"}}
++	raw.ProxyGroup = []map[string]any{nativeGraphGroup("native", "")}
++	raw.Listeners = []map[string]any{{"type": "invalid-listener"}}
++	if err := yaml.Unmarshal([]byte("[{id: unavailable.native, revision: 1}]"), &raw.RequiredCapabilities); err != nil {
++		t.Fatal(err)
++	}
++	cfg, err := ParseRawConfig(raw)
++	var typed *C.CapabilityRequirementError
++	if cfg != nil || !errors.As(err, &typed) {
++		t.Fatalf("late requirement validation: %v", err)
++	}
++}
++
++func TestCapabilitiesMalformedProgrammaticNodes(t *testing.T) {
++	id := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: C.CapabilityNativeLeastLoad}
++	key := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "id"}
++	revision := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "revision"}
++	one := &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!int", Value: "1"}
++	for name, node := range map[string]yaml.Node{
++		"odd":                    {Kind: yaml.SequenceNode, Tag: "!!seq", Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map", Content: []*yaml.Node{key}}}},
++		"nil_entry":              {Kind: yaml.SequenceNode, Tag: "!!seq", Content: []*yaml.Node{nil}},
++		"nil_key":                {Kind: yaml.SequenceNode, Tag: "!!seq", Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map", Content: []*yaml.Node{nil, id, revision, one}}}},
++		"nil_id":                 {Kind: yaml.SequenceNode, Tag: "!!seq", Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map", Content: []*yaml.Node{key, nil, revision, one}}}},
++		"nil_revision":           {Kind: yaml.SequenceNode, Tag: "!!seq", Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map", Content: []*yaml.Node{key, id, revision, nil}}}},
++		"scalar_children":        {Kind: yaml.SequenceNode, Tag: "!!seq", Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map", Content: []*yaml.Node{key, {Kind: yaml.ScalarNode, Tag: "!!str", Value: C.CapabilityNativeLeastLoad, Content: []*yaml.Node{nil}}, revision, one}}}},
++		"zero_kind_with_content": {Content: []*yaml.Node{nil}},
++		"oversized_mapping":      {Kind: yaml.SequenceNode, Tag: "!!seq", Content: []*yaml.Node{{Kind: yaml.MappingNode, Tag: "!!map", Content: make([]*yaml.Node, 1000)}}},
++	} {
++		t.Run(name, func(t *testing.T) {
++			raw := DefaultRawConfig()
++			raw.RequiredCapabilities = node
++			cfg, err := ParseRawConfig(raw)
++			var typed *C.CapabilityRequirementError
++			if cfg != nil || !errors.As(err, &typed) {
++				t.Fatalf("malformed node did not fail with typed error: %v", err)
++			}
++		})
++	}
++}
+diff --git a/config/config.go b/config/config.go
+index 7ecbf23..076080b 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -41,6 +41,7 @@ import (
+ 	RW "github.com/metacubex/mihomo/rules/wrapper"
+ 	T "github.com/metacubex/mihomo/tunnel"
+ 
++	yamlv3 "go.yaml.in/yaml/v3"
+ 	"golang.org/x/exp/slices"
+ )
+ 
+@@ -402,6 +403,7 @@ type RawTLS struct {
+ }
+ 
+ type RawConfig struct {
++	RequiredCapabilities          yamlv3.Node             `yaml:"required-capabilities" json:"-"`
+ 	Port                          int                     `yaml:"port" json:"port"`
+ 	SocksPort                     int                     `yaml:"socks-port" json:"socks-port"`
+ 	RedirPort                     int                     `yaml:"redir-port" json:"redir-port"`
+@@ -619,10 +621,16 @@ func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
+ 		return nil, err
+ 	}
+ 
++	if err := validateRequiredCapabilities(&rawCfg.RequiredCapabilities); err != nil {
++		return nil, err
++	}
+ 	return rawCfg, nil
+ }
+ 
+ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
++	if err := validateRequiredCapabilities(&rawCfg.RequiredCapabilities); err != nil {
++		return nil, err
++	}
+ 	config := &Config{}
+ 	parsed := false
+ 	defer func() {
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+new file mode 100644
+index 0000000..4fce7c5
+--- /dev/null
++++ b/constant/capabilities.go
+@@ -0,0 +1,102 @@
++package constant
++
++import "fmt"
++
++const (
++	CapabilityNativeLeastLoad = "mihomet.least-load.native-bounded-burst"
++	CapabilityRealityMLDSA65  = "mihomet.reality.mldsa65-verify"
++	MaxRequiredCapabilities   = 32
++)
++
++// A revision identifies an exact contract, not an upstream version or an
++// unrestricted transport/import compatibility claim.
++type Capability struct {
++	ID       string `json:"id"`
++	Revision uint32 `json:"revision"`
++}
++
++type CapabilityReport struct {
++	Meta           bool         `json:"meta"`
++	Version        string       `json:"version"`
++	SchemaVersion  uint32       `json:"schemaVersion"`
++	Implementation string       `json:"implementation"`
++	Capabilities   []Capability `json:"capabilities"`
++}
++
++// CoreCapabilities is shared by the early executable CLI, authenticated
++// /version and requirement validation. Every caller owns its result slice.
++func CoreCapabilities() CapabilityReport {
++	return CapabilityReport{Meta, Version, 1, "mihomet-core", []Capability{
++		{CapabilityNativeLeastLoad, 1},
++		{CapabilityRealityMLDSA65, 1},
++	}}
++}
++
++// Requirement errors contain only an index and a fixed reason, never input
++// values that could carry profile secrets.
++type CapabilityRequirementError struct {
++	Index  int
++	Reason string
++}
++
++func (e *CapabilityRequirementError) Error() string {
++	if e.Index < 0 {
++		return "required-capabilities: " + e.Reason
++	}
++	return fmt.Sprintf("required-capabilities[%d]: %s", e.Index, e.Reason)
++}
++
++func RequireCapabilities(required []Capability) error {
++	if len(required) > MaxRequiredCapabilities {
++		return &CapabilityRequirementError{-1, "at most 32 requirements are supported"}
++	}
++	seen := make(map[string]bool, len(required))
++	supported := CoreCapabilities().Capabilities
++	for i, requirement := range required {
++		if !validCapabilityID(requirement.ID) {
++			return &CapabilityRequirementError{i, "invalid capability id"}
++		}
++		if requirement.Revision == 0 {
++			return &CapabilityRequirementError{i, "revision must be a positive uint32"}
++		}
++		if seen[requirement.ID] {
++			return &CapabilityRequirementError{i, "duplicate capability id"}
++		}
++		seen[requirement.ID] = true
++		found := false
++		for _, capability := range supported {
++			if capability.ID != requirement.ID {
++				continue
++			}
++			if capability.Revision != requirement.Revision {
++				return &CapabilityRequirementError{i, "unsupported contract revision"}
++			}
++			found = true
++			break
++		}
++		if !found {
++			return &CapabilityRequirementError{i, "unsupported capability"}
++		}
++	}
++	return nil
++}
++
++func validCapabilityID(id string) bool {
++	if len(id) == 0 || len(id) > 96 || id[0] < 'a' || id[0] > 'z' {
++		return false
++	}
++	separator := false
++	for _, c := range id {
++		if c == '.' || c == '-' {
++			if separator {
++				return false
++			}
++			separator = true
++		} else if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
++			separator = false
++		} else {
++			return false
++		}
++	}
++	return !separator
++}
+diff --git a/constant/capabilities_test.go b/constant/capabilities_test.go
+new file mode 100644
+index 0000000..f2cd233
+--- /dev/null
++++ b/constant/capabilities_test.go
+@@ -0,0 +1,61 @@
++package constant
++
++import (
++	"encoding/json"
++	"errors"
++	"sync"
++	"testing"
++)
++
++func TestCoreCapabilitiesRequirements(t *testing.T) {
++	if err := RequireCapabilities(CoreCapabilities().Capabilities); err != nil {
++		t.Fatal(err)
++	}
++	for _, tc := range []struct {
++		name     string
++		required []Capability
++	}{
++		{"unknown", []Capability{{"xray.leastload.exact", 1}}},
++		{"future", []Capability{{CapabilityNativeLeastLoad, 2}}},
++		{"zero", []Capability{{CapabilityRealityMLDSA65, 0}}},
++		{"duplicate", []Capability{{CapabilityNativeLeastLoad, 1}, {CapabilityNativeLeastLoad, 1}}},
++		{"malformed", []Capability{{"PRIVATE-INPUT\nsecret", 1}}},
++		{"empty", []Capability{{"", 1}}},
++		{"too_many", make([]Capability, MaxRequiredCapabilities+1)},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var typed *CapabilityRequirementError
++			if err := RequireCapabilities(tc.required); !errors.As(err, &typed) {
++				t.Fatalf("requirement did not fail with a typed error: %v", err)
++			}
++		})
++	}
++}
++
++func TestCoreCapabilitiesOwnedReportsConcurrent(t *testing.T) {
++	var wg sync.WaitGroup
++	for range 8 {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for range 100 {
++				report := CoreCapabilities()
++				if report.SchemaVersion != 1 || report.Implementation != "mihomet-core" || report.Version != Version || report.Meta != Meta {
++					t.Error("version identity contract changed")
++				}
++				if err := RequireCapabilities(report.Capabilities); err != nil {
++					t.Error(err)
++				}
++				if _, err := json.Marshal(report); err != nil {
++					t.Error(err)
++				}
++				report.Capabilities[0].ID = "caller-owned"
++				report.Capabilities[0].Revision = 99
++			}
++		}()
++	}
++	wg.Wait()
++	if err := RequireCapabilities(CoreCapabilities().Capabilities); err != nil {
++		t.Fatal("caller mutation corrupted the advertised registry:", err)
++	}
++}
+diff --git a/hub/route/capabilities_test.go b/hub/route/capabilities_test.go
+new file mode 100644
+index 0000000..3912046
+--- /dev/null
++++ b/hub/route/capabilities_test.go
+@@ -0,0 +1,94 @@
++package route
++
++import (
++	"bytes"
++	"encoding/json"
++	"reflect"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++func TestCapabilitiesVersionAuthentication(t *testing.T) {
++	r := router(false, "synthetic-controller-secret", "", Cors{})
++	for _, authorization := range []string{"", "Bearer wrong", "Basic synthetic-controller-secret", "Bearer synthetic-controller-secret"} {
++		t.Run(authorization, func(t *testing.T) {
++			req := httptest.NewRequest(http.MethodGet, "/version", nil)
++			if authorization != "" {
++				req.Header.Set("Authorization", authorization)
++			}
++			response := httptest.NewRecorder()
++			r.ServeHTTP(response, req)
++			if authorization != "Bearer synthetic-controller-secret" {
++				if response.Code != http.StatusUnauthorized {
++					t.Fatalf("unauthorized status %d", response.Code)
++				}
++				if strings.Contains(response.Body.String(), "capabilities") {
++					t.Fatal("unauthenticated discovery leaked")
++				}
++				return
++			}
++			if response.Code != http.StatusOK {
++				t.Fatal(response.Code)
++			}
++			var got C.CapabilityReport
++			if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil {
++				t.Fatal(err)
++			}
++			if !reflect.DeepEqual(got, C.CoreCapabilities()) {
++				t.Fatalf("REST diverged from executable source: %+v", got)
++			}
++			var legacy struct {
++				Meta    bool   `json:"meta"`
++				Version string `json:"version"`
++			}
++			if err := json.Unmarshal(response.Body.Bytes(), &legacy); err != nil || legacy.Version != C.Version || legacy.Meta != C.Meta {
++				t.Fatalf("legacy version decoder broke: %+v %v", legacy, err)
++			}
++		})
++	}
++}
++
++func TestCapabilitiesVersionConcurrent(t *testing.T) {
++	r := router(false, "synthetic-secret", "", Cors{})
++	var wg sync.WaitGroup
++	for range 8 {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for range 50 {
++				req := httptest.NewRequest(http.MethodGet, "/version", nil)
++				req.Header.Set("Authorization", "Bearer synthetic-secret")
++				response := httptest.NewRecorder()
++				r.ServeHTTP(response, req)
++				if response.Code != http.StatusOK {
++					t.Error(response.Code)
++				}
++			}
++		}()
++	}
++	wg.Wait()
++}
++
++func TestCapabilitiesAuthenticatedConfigUpdateRejectsRequirement(t *testing.T) {
++	r := router(false, "synthetic-secret", "", Cors{})
++	payload := `required-capabilities: [{id: private.canary9821, revision: 1}]
++proxy-providers: {bad: {type: invalid}}
++`
++	body, err := json.Marshal(map[string]string{"payload": payload})
++	if err != nil {
++		t.Fatal(err)
++	}
++	req := httptest.NewRequest(http.MethodPut, "/configs", bytes.NewReader(body))
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Authorization", "Bearer synthetic-secret")
++	response := httptest.NewRecorder()
++	r.ServeHTTP(response, req)
++	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "required-capabilities") || strings.Contains(response.Body.String(), "private.canary9821") {
++		t.Fatalf("reload requirement was ignored, late or exposed raw input: %d %s", response.Code, response.Body.String())
++	}
++}
+diff --git a/hub/route/server.go b/hub/route/server.go
+index 6d37d48..c4c0402 100644
+--- a/hub/route/server.go
++++ b/hub/route/server.go
+@@ -570,5 +570,5 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ func version(w http.ResponseWriter, r *http.Request) {
+-	render.JSON(w, r, render.M{"meta": C.Meta, "version": C.Version})
++	render.JSON(w, r, C.CoreCapabilities())
+ }
+diff --git a/main.go b/main.go
+index 972caf8..f9a0bbc 100644
+--- a/main.go
++++ b/main.go
+@@ -3,6 +3,7 @@ package main
+ import (
+ 	"context"
+ 	"encoding/base64"
++	"encoding/json"
+ 	"flag"
+ 	"fmt"
+ 	"io"
+@@ -32,6 +33,7 @@ import (
+ )
+ 
+ var (
++	capabilities                  bool
+ 	version                       bool
+ 	testConfig                    bool
+ 	geodataMode                   bool
+@@ -73,11 +75,20 @@ func init() {
+ 	flag.StringVar(&postDown, "post-down", os.Getenv("CLASH_POST_DOWN"), "set post-down script")
+ 	flag.BoolVar(&geodataMode, "m", false, "set geodata mode")
+ 	flag.BoolVar(&version, "v", false, "show current version of mihomo")
++	flag.BoolVar(&capabilities, "capabilities", false, "show core capabilities as JSON and exit")
+ 	flag.BoolVar(&testConfig, "t", false, "test configuration and exit")
+ 	flag.Parse()
+ }
+ 
+ func main() {
++	if capabilities {
++		if err := json.NewEncoder(os.Stdout).Encode(C.CoreCapabilities()); err != nil {
++			fmt.Fprintln(os.Stderr, "cannot write core capabilities")
++			os.Exit(1)
++		}
++		return
++	}
++
+ 	// Defensive programming: panic when code mistakenly calls net.DefaultResolver
+ 	net.DefaultResolver.PreferGo = true
+ 	net.DefaultResolver.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
