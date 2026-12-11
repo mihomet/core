@@ -5078,3 +5078,2448 @@ index 86dbc14..f313a11 100644
  }
  
  func UpdateListeners(newListeners map[string]C.InboundListener) {
+diff --git a/adapter/outboundgroup/groupbase.go b/adapter/outboundgroup/groupbase.go
+index eed45e0..a9b17be 100644
+--- a/adapter/outboundgroup/groupbase.go
++++ b/adapter/outboundgroup/groupbase.go
+@@ -34,6 +34,7 @@ type GroupBase struct {
+ 	testTimeout       int
+ 	maxFailedTimes    int
+ 	emptyFallback     C.Proxy
++	preserveEmpty     bool
+ 
+ 	// for GetProxies
+ 	getProxiesMutex  sync.Mutex
+@@ -53,6 +54,7 @@ type GroupBaseOption struct {
+ 	MaxFailedTimes int
+ 	EmptyFallback  C.Proxy
+ 	Providers      []P.ProxyProvider
++	PreserveEmpty  bool
+ }
+ 
+ func NewGroupBase(opt GroupBaseOption) *GroupBase {
+@@ -89,6 +91,7 @@ func NewGroupBase(opt GroupBaseOption) *GroupBase {
+ 		testTimeout:       opt.TestTimeout,
+ 		maxFailedTimes:    opt.MaxFailedTimes,
+ 		emptyFallback:     opt.EmptyFallback,
++		preserveEmpty:     opt.PreserveEmpty,
+ 	}
+ 
+ 	if gb.testTimeout == 0 {
+@@ -144,7 +147,7 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
+ 		}
+ 	} else {
+ 		for _, pd := range gb.providers {
+-			if pd.VehicleType() == P.Compatible { // compatible provider unneeded filter
++			if pd.VehicleType() == P.Compatible && !gb.preserveEmpty { // Legacy compatible providers do not filter.
+ 				proxies = append(proxies, pd.Proxies()...)
+ 				continue
+ 			}
+@@ -223,7 +226,7 @@ func (gb *GroupBase) GetProxies(touch bool) []C.Proxy {
+ 		proxies = newProxies
+ 	}
+ 
+-	if len(proxies) == 0 {
++	if len(proxies) == 0 && !gb.preserveEmpty {
+ 		return []C.Proxy{gb.EmptyFallback()}
+ 	}
+ 
+diff --git a/adapter/outboundgroup/leastload_config.go b/adapter/outboundgroup/leastload_config.go
+new file mode 100644
+index 0000000..f4ebee8
+--- /dev/null
++++ b/adapter/outboundgroup/leastload_config.go
+@@ -0,0 +1,237 @@
++package outboundgroup
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"reflect"
++	"strings"
++	"time"
++
++	"github.com/dlclark/regexp2"
++	"github.com/metacubex/mihomo/adapter/provider"
++	"github.com/metacubex/mihomo/common/utils"
++)
++
++type leastLoadDuration time.Duration
++
++func (d *leastLoadDuration) UnmarshalJSON(data []byte) error {
++	var text string
++	if err := json.Unmarshal(data, &text); err != nil {
++		return fmt.Errorf("least-load: duration must be a string: %w", err)
++	}
++	value, err := time.ParseDuration(text)
++	if err != nil {
++		return err
++	}
++	*d = leastLoadDuration(value)
++	return nil
++}
++
++type leastLoadNativeConfig struct {
++	Costs []struct {
++		Match  string  `json:"match"`
++		Regexp bool    `json:"regexp"`
++		Value  float32 `json:"value"`
++	} `json:"costs"`
++	Expected     int32               `json:"expected"`
++	Baselines    []leastLoadDuration `json:"baselines"`
++	MaxRTT       leastLoadDuration   `json:"max-rtt"`
++	FailureRatio float32             `json:"failure-ratio"`
++	Observer     struct {
++		Cadence        string            `json:"cadence"`
++		URL            string            `json:"url"`
++		Interval       leastLoadDuration `json:"interval"`
++		Sampling       int               `json:"sampling"`
++		Timeout        leastLoadDuration `json:"timeout"`
++		Method         string            `json:"method"`
++		ExpectedStatus string            `json:"expected-status"`
++		Lazy           bool              `json:"lazy"`
++		UnifiedDelay   bool              `json:"unified-delay"`
++		Connectivity   string            `json:"connectivity"`
++	} `json:"observer"`
++	model    leastLoadModel
++	policy   provider.LeastLoadPolicy
++	fallback string
++}
++
++// Reject nulls before JSON decoding, which would otherwise silently use defaults.
++func leastLoadRejectNull(value any) error {
++	if value == nil {
++		return fmt.Errorf("least-load: null is not a value")
++	}
++	v := reflect.ValueOf(value)
++	switch v.Kind() {
++	case reflect.Map:
++		if v.IsNil() {
++			return fmt.Errorf("least-load: null map")
++		}
++		for _, key := range v.MapKeys() {
++			if key.Kind() != reflect.String {
++				return fmt.Errorf("least-load: keys must be strings")
++			}
++			if err := leastLoadRejectNull(v.MapIndex(key).Interface()); err != nil {
++				return err
++			}
++		}
++	case reflect.Slice:
++		if v.IsNil() {
++			return fmt.Errorf("least-load: null list")
++		}
++		for i := 0; i < v.Len(); i++ {
++			if err := leastLoadRejectNull(v.Index(i).Interface()); err != nil {
++				return err
++			}
++		}
++	}
++	return nil
++}
++
++func parseLeastLoadConfig(mapping map[string]any) (*leastLoadNativeConfig, error) {
++	strategy, _ := mapping["strategy"].(string)
++	if strategy != "least-load" {
++		for _, key := range []string{"least-load", "fallback"} {
++			if _, ok := mapping[key]; ok {
++				return nil, fmt.Errorf("%s requires load-balance strategy least-load", key)
++			}
++		}
++		return nil, nil
++	}
++	if mapping["type"] != "load-balance" {
++		return nil, fmt.Errorf("least-load requires type load-balance")
++	}
++	// Only this new strategy is strict; old strategies retain their decoder contract.
++	fields := strings.Fields("name type strategy proxies use include-all include-all-proxies include-all-providers filter exclude-filter exclude-type hidden icon disable-udp least-load fallback")
++	allowed := make(map[string]bool, len(fields))
++	for _, key := range fields {
++		allowed[key] = true
++	}
++	for key, value := range mapping {
++		if !allowed[key] {
++			return nil, fmt.Errorf("least-load: unknown or irrelevant field %q", key)
++		}
++		if err := leastLoadRejectNull(value); err != nil {
++			return nil, fmt.Errorf("%s: %w", key, err)
++		}
++	}
++	raw, ok := mapping["least-load"].(map[string]any)
++	if !ok {
++		return nil, fmt.Errorf("least-load: settings map required")
++	}
++	// JSON would turn an integral float (1.0) into an integer token. Check the
++	// source types before encoding, including values supplied through the Go API.
++	if value, ok := raw["expected"]; ok {
++		if err := leastLoadInteger(value); err != nil {
++			return nil, fmt.Errorf("least-load: expected: %w", err)
++		}
++	}
++	if observer, ok := raw["observer"].(map[string]any); ok {
++		if value, ok := observer["sampling"]; ok {
++			if err := leastLoadInteger(value); err != nil {
++				return nil, fmt.Errorf("least-load: sampling: %w", err)
++			}
++		}
++	}
++	data, err := json.Marshal(raw)
++	if err != nil {
++		return nil, err
++	}
++	cfg := &leastLoadNativeConfig{}
++	decoder := json.NewDecoder(bytes.NewReader(data))
++	decoder.DisallowUnknownFields()
++	if err = decoder.Decode(cfg); err != nil {
++		return nil, fmt.Errorf("least-load: %w", err)
++	}
++	if len(cfg.Costs) > 64 || len(cfg.Baselines) > 64 {
++		return nil, fmt.Errorf("least-load: at most 64 costs/baselines")
++	}
++	settings := leastLoadSettings{expected: cfg.Expected, maxRTT: time.Duration(cfg.MaxRTT), tolerance: cfg.FailureRatio}
++	for _, c := range cfg.Costs {
++		if len(c.Match) > 2048 {
++			return nil, fmt.Errorf("least-load: cost match too long")
++		}
++		settings.costs = append(settings.costs, leastLoadCostRule{c.Match, c.Regexp, c.Value})
++	}
++	for _, d := range cfg.Baselines {
++		settings.baselines = append(settings.baselines, time.Duration(d))
++	}
++	cfg.model, err = newLeastLoadModel(settings)
++	if err != nil {
++		return nil, err
++	}
++	status, err := utils.NewUnsignedRanges[uint16](cfg.Observer.ExpectedStatus)
++	if err != nil {
++		return nil, err
++	}
++	cfg.policy = provider.LeastLoadPolicy{Cadence: cfg.Observer.Cadence, URL: cfg.Observer.URL, Method: cfg.Observer.Method,
++		Interval: time.Duration(cfg.Observer.Interval), Sampling: cfg.Observer.Sampling, Timeout: time.Duration(cfg.Observer.Timeout),
++		ExpectedStatus: status, Lazy: cfg.Observer.Lazy, UnifiedDelay: cfg.Observer.UnifiedDelay, Connectivity: cfg.Observer.Connectivity}
++	if err = provider.ValidateLeastLoadPolicy(cfg.policy); err != nil {
++		return nil, err
++	}
++	if value, ok := mapping["fallback"]; ok {
++		cfg.fallback, ok = value.(string)
++		if !ok || cfg.fallback == "" {
++			return nil, fmt.Errorf("least-load: fallback must be a nonempty name")
++		}
++	}
++	// Validate common values before the legacy decoder can coerce them.
++	for key, value := range mapping {
++		switch key {
++		case "name", "type", "strategy", "filter", "exclude-filter", "exclude-type", "icon":
++			if _, ok := value.(string); !ok {
++				return nil, fmt.Errorf("least-load: %s must be a string", key)
++			}
++		case "hidden", "include-all", "include-all-proxies", "include-all-providers", "disable-udp":
++			b, ok := value.(bool)
++			if !ok {
++				return nil, fmt.Errorf("least-load: %s must be a bool", key)
++			}
++			// A false SupportUDP makes the tunnel skip a matched rule and try DIRECT.
++			if key == "disable-udp" && b {
++				return nil, fmt.Errorf("least-load: disable-udp would permit rule fallthrough")
++			}
++		case "proxies", "use":
++			v := reflect.ValueOf(value)
++			if v.Kind() != reflect.Slice {
++				return nil, fmt.Errorf("least-load: %s must be a list", key)
++			}
++			seen := map[string]bool{}
++			for i := 0; i < v.Len(); i++ {
++				name, ok := v.Index(i).Interface().(string)
++				if !ok || name == "" || seen[name] {
++					return nil, fmt.Errorf("least-load: invalid or duplicate %s name", key)
++				}
++				seen[name] = true
++			}
++		}
++	}
++	for _, key := range []string{"filter", "exclude-filter"} {
++		value, _ := mapping[key].(string)
++		for _, pattern := range strings.Split(value, "`") {
++			if _, err := regexp2.Compile(pattern, regexp2.None); err != nil {
++				return nil, fmt.Errorf("least-load: %s: %w", key, err)
++			}
++		}
++	}
++	return cfg, nil
++}
++
++// ValidateLeastLoadConfig validates the native schema without registering work.
++// It also supplies the graph edge used by every DAG phase.
++func ValidateLeastLoadConfig(mapping map[string]any) (string, error) {
++	cfg, err := parseLeastLoadConfig(mapping)
++	if cfg == nil || err != nil {
++		return "", err
++	}
++	return cfg.fallback, nil
++}
++
++func leastLoadInteger(value any) error {
++	switch reflect.ValueOf(value).Kind() {
++	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
++		return nil
++	default:
++		return fmt.Errorf("expected an integer")
++	}
++}
+diff --git a/adapter/outboundgroup/leastload_runtime.go b/adapter/outboundgroup/leastload_runtime.go
+new file mode 100644
+index 0000000..d6dd662
+--- /dev/null
++++ b/adapter/outboundgroup/leastload_runtime.go
+@@ -0,0 +1,263 @@
++package outboundgroup
++
++import (
++	"context"
++	"fmt"
++	"math/rand"
++	"sync"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/adapter/provider"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++const (
++	LeastLoadConfigMaxGroups      = 32
++	LeastLoadConfigMaxProviders   = 16
++	LeastLoadConfigMaxLeases      = 64
++	LeastLoadConfigMaxSampleSlots = 65536
++)
++
++// Reserve worst-case provider growth, not just today's node count. Charging
++// duplicate policies conservatively keeps refresh bounded without truncation.
++type LeastLoadBudget struct {
++	mu                    sync.Mutex
++	groups, leases, slots int
++	providers             map[P.ProxyProvider]int
++}
++
++func NewLeastLoadBudget() *LeastLoadBudget {
++	return &LeastLoadBudget{providers: map[P.ProxyProvider]int{}}
++}
++func (b *LeastLoadBudget) reserve(providers []P.ProxyProvider, sampling int) (func(), error) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if len(providers) > LeastLoadConfigMaxProviders {
++		return nil, fmt.Errorf("least-load: provider budget exceeded")
++	}
++	unique := map[P.ProxyProvider]bool{}
++	extra := 0
++	for _, p := range providers {
++		if unique[p] {
++			return nil, fmt.Errorf("least-load: duplicate provider")
++		}
++		unique[p] = true
++		if b.providers[p] == 0 {
++			extra++
++		}
++	}
++	slots := len(providers) * provider.LeastLoadMaxNodes * sampling
++	if b.groups+1 > LeastLoadConfigMaxGroups || b.leases+len(providers) > LeastLoadConfigMaxLeases || len(b.providers)+extra > LeastLoadConfigMaxProviders || b.slots+slots > LeastLoadConfigMaxSampleSlots {
++		return nil, fmt.Errorf("least-load: per-config observation budget exceeded")
++	}
++	b.groups++
++	b.leases += len(providers)
++	b.slots += slots
++	for _, p := range providers {
++		b.providers[p]++
++	}
++	return func() {
++		b.mu.Lock()
++		defer b.mu.Unlock()
++		b.groups--
++		b.leases -= len(providers)
++		b.slots -= slots
++		for _, p := range providers {
++			b.providers[p]--
++			if b.providers[p] == 0 {
++				delete(b.providers, p)
++			}
++		}
++	}, nil
++}
++
++type leastLoadRuntime struct {
++	mu        sync.RWMutex
++	once      sync.Once
++	closed    bool
++	model     leastLoadModel
++	observers []*provider.LeastLoadObserver
++	fallback  C.Proxy
++	release   func()
++	roll      func(int) int
++}
++
++func (lb *LoadBalance) enableLeastLoad(cfg *leastLoadNativeConfig, budget *LeastLoadBudget, fallback C.Proxy) error {
++	if cfg == nil || budget == nil {
++		return fmt.Errorf("least-load: validated native settings and budget required")
++	}
++	names := map[string]C.Proxy{}
++	for _, p := range lb.GetProxies(false) {
++		if p == fallback {
++			return fmt.Errorf("least-load: fallback also a candidate")
++		}
++		if old, ok := names[p.Name()]; ok && old != p {
++			return fmt.Errorf("least-load: duplicate candidate name %q", p.Name())
++		}
++		names[p.Name()] = p
++	}
++	release, err := budget.reserve(lb.providers, cfg.policy.Sampling)
++	if err != nil {
++		return err
++	}
++	state := &leastLoadRuntime{model: cfg.model, fallback: fallback, release: release, roll: rand.Intn}
++	lb.least = state
++	for _, owner := range lb.providers {
++		observer, err := provider.RegisterLeastLoadObserver(owner, cfg.policy)
++		if err != nil {
++			_ = lb.Close()
++			return err
++		}
++		state.observers = append(state.observers, observer)
++	}
++	return nil
++}
++func (lb *LoadBalance) Close() error {
++	if lb.least == nil {
++		return nil
++	}
++	s := lb.least
++	s.once.Do(func() {
++		s.mu.Lock()
++		s.closed = true
++		s.mu.Unlock()
++		for _, observer := range s.observers {
++			_ = observer.Close()
++		}
++		s.release()
++	})
++	return nil
++}
++
++func (lb *LoadBalance) leastLoadProxy(touch bool) (C.Proxy, error) {
++	s := lb.least
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	if s.closed {
++		return nil, fmt.Errorf("least-load %s: group closed", lb.Name())
++	}
++	proxy, err := lb.leastLoadPool(touch)
++	if err == nil && len(proxy) > 0 {
++		return proxy[s.roll(len(proxy))], nil
++	}
++	if s.fallback != nil {
++		return s.fallback, nil
++	}
++	if err != nil {
++		return nil, fmt.Errorf("least-load %s: %w", lb.Name(), err)
++	}
++	return nil, fmt.Errorf("least-load %s: no eligible observations", lb.Name())
++}
++func (lb *LoadBalance) leastLoadPool(touch bool) ([]C.Proxy, error) {
++	s := lb.least
++	versions := make([]uint32, len(lb.providers))
++	for i, owner := range lb.providers {
++		versions[i] = owner.Version()
++	}
++	members := lb.GetProxies(false) // No legacy Touch/health checks from selection.
++	byName := make(map[string]C.Proxy, len(members))
++	tags := make([]string, 0, len(members))
++	for _, p := range members {
++		if previous, ok := byName[p.Name()]; ok {
++			if previous != p {
++				return nil, fmt.Errorf("duplicate candidate name %q", p.Name())
++			}
++			continue
++		}
++		if p == s.fallback {
++			return nil, fmt.Errorf("fallback is also a candidate")
++		}
++		byName[p.Name()] = p
++		tags = append(tags, p.Name())
++	}
++	var accepted []provider.LeastLoadSnapshot
++	seen := map[string]bool{}
++	for _, observer := range s.observers {
++		if touch {
++			observer.Touch()
++		}
++		snapshots, err := observer.Snapshot()
++		if err != nil {
++			return nil, err
++		}
++		for _, snapshot := range snapshots {
++			if byName[snapshot.Proxy.Name()] != snapshot.Proxy {
++				continue
++			}
++			if seen[snapshot.Proxy.Name()] {
++				continue
++			}
++			seen[snapshot.Proxy.Name()] = true
++			accepted = append(accepted, snapshot)
++		}
++	}
++	for i, owner := range lb.providers {
++		if owner.Version() != versions[i] {
++			return nil, fmt.Errorf("provider membership changed during observation")
++		}
++	}
++	nodes, err := s.model.pool(tags, leastLoadObservations(accepted))
++	if err != nil {
++		return nil, err
++	}
++	result := make([]C.Proxy, 0, len(nodes))
++	for _, node := range nodes {
++		result = append(result, byName[node.tag])
++	}
++	return result, nil
++}
++
++// Unwrap has no error result. A leaf that returns the actual error preserves
++// fail-closed behavior for callers that directly unwrap before dialing.
++type leastLoadFailure struct {
++	*outbound.Base
++	err error
++}
++
++func (p *leastLoadFailure) DialContext(context.Context, *C.Metadata) (C.Conn, error) {
++	return nil, p.err
++}
++func (p *leastLoadFailure) ListenPacketContext(context.Context, *C.Metadata) (C.PacketConn, error) {
++	return nil, p.err
++}
++func leastLoadErrorProxy(name string, err error) C.Proxy {
++	return adapter.NewProxy(&leastLoadFailure{outbound.NewBase(outbound.BaseOption{Name: name, Type: C.Reject, UDP: true}), err})
++}
++
++// CloseLeastLoad lets the tunnel retire leases without an import cycle.
++func (lb *LoadBalance) CloseLeastLoad() error { return lb.Close() }
++
++// SelectLeastLoad prepares one route for DNS's resolver/L3 preflight. Legacy
++// strategies return enabled=false and retain their normal admission behavior.
++func (lb *LoadBalance) SelectLeastLoad() (C.Proxy, bool, error) {
++	if lb.least == nil {
++		return nil, false, nil
++	}
++	proxy, err := lb.leastLoadProxy(true)
++	return proxy, true, err
++}
++
++func (lb *LoadBalance) UsesLeastLoad() bool { return lb.least != nil }
++
++// Without a pinned admission, this bool can guarantee L3 only when every
++// eligible route is L3. DNS pins the exact route for heterogeneous pools.
++func (lb *LoadBalance) leastLoadL3(metadata *C.Metadata) bool {
++	s := lb.least
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	if s.closed {
++		return false
++	}
++	pool, err := lb.leastLoadPool(false)
++	if err != nil || len(pool) == 0 {
++		return s.fallback != nil && s.fallback.IsL3Protocol(metadata)
++	}
++	for _, proxy := range pool {
++		if !proxy.IsL3Protocol(metadata) {
++			return false
++		}
++	}
++	return true
++}
+diff --git a/adapter/outboundgroup/leastload_runtime_test.go b/adapter/outboundgroup/leastload_runtime_test.go
+new file mode 100644
+index 0000000..d2e0f1e
+--- /dev/null
++++ b/adapter/outboundgroup/leastload_runtime_test.go
+@@ -0,0 +1,684 @@
++package outboundgroup
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"math"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/adapter/provider"
++	"github.com/metacubex/mihomo/common/utils"
++	"github.com/metacubex/mihomo/component/resolver"
++	"github.com/metacubex/mihomo/component/resource"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++	"github.com/metacubex/mihomo/tunnel"
++	"net/netip"
++)
++
++type runtimeProxy struct {
++	C.Proxy
++	rtt              atomic.Int64
++	fail             atomic.Bool
++	probes, tcp, udp atomic.Int32
++	legacy           atomic.Int32
++}
++
++func testRuntimeProxy(name string, rtt time.Duration) *runtimeProxy {
++	p := &runtimeProxy{Proxy: adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: name}))}
++	p.rtt.Store(int64(rtt))
++	return p
++}
++func (p *runtimeProxy) URLTestRaw(ctx context.Context, _ string, _ utils.IntRanges[uint16]) (time.Duration, error) {
++	p.probes.Add(1)
++	if p.fail.Load() {
++		return 0, fmt.Errorf("probe failure")
++	}
++	return time.Duration(p.rtt.Load()), nil
++}
++func (p *runtimeProxy) URLTest(context.Context, string, utils.IntRanges[uint16]) (uint16, error) {
++	p.legacy.Add(1)
++	return 1, nil
++}
++func (p *runtimeProxy) DialContext(ctx context.Context, m *C.Metadata) (C.Conn, error) {
++	p.tcp.Add(1)
++	return outbound.NewReject().DialContext(ctx, m)
++}
++func (p *runtimeProxy) ListenPacketContext(ctx context.Context, m *C.Metadata) (C.PacketConn, error) {
++	p.udp.Add(1)
++	return outbound.NewReject().ListenPacketContext(ctx, m)
++}
++func runtimeMapping(name string) map[string]any {
++	return map[string]any{"name": name, "type": "load-balance", "strategy": "least-load", "least-load": map[string]any{"expected": 99, "observer": map[string]any{"cadence": "bounded-burst", "url": "http://probe.invalid", "method": "HEAD", "interval": "10s", "sampling": 1, "timeout": "5s"}}}
++}
++func runtimeGroup(t *testing.T, mapping map[string]any, nodes ...*runtimeProxy) *LoadBalance {
++	t.Helper()
++	proxies := map[string]C.Proxy{"COMPATIBLE": adapter.NewProxy(outbound.NewCompatible())}
++	names := make([]string, 0)
++	for _, p := range nodes {
++		proxies[p.Name()] = p
++		names = append(names, p.Name())
++	}
++	mapping["proxies"] = names
++	group, err := ParseProxyGroup(mapping, proxies, map[string]P.ProxyProvider{}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	lb := group.(*LoadBalance)
++	t.Cleanup(func() {
++		_ = lb.Close()
++		for _, p := range lb.Providers() {
++			_ = p.(interface{ Close() error }).Close()
++		}
++	})
++	for _, p := range lb.Providers() {
++		if err := p.Initial(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	return lb
++}
++func waitRuntime(t *testing.T, fn func() bool) {
++	t.Helper()
++	deadline := time.NewTimer(5 * time.Second)
++	defer deadline.Stop()
++	poll := time.NewTicker(time.Millisecond)
++	defer poll.Stop()
++	for !fn() {
++		select {
++		case <-poll.C:
++		case <-deadline.C:
++			t.Fatal("runtime did not settle")
++		}
++	}
++}
++func runtimePool(lb *LoadBalance) ([]C.Proxy, error) {
++	lb.least.mu.RLock()
++	defer lb.least.mu.RUnlock()
++	return lb.leastLoadPool(false)
++}
++
++func TestLeastLoadRuntimeParsedUniformTCPUDPAndJSON(t *testing.T) {
++	nodes := []*runtimeProxy{testRuntimeProxy("東京-α", time.Millisecond), testRuntimeProxy("node-0.5", 2*time.Millisecond), testRuntimeProxy("arbitrary", 3*time.Millisecond)}
++	mapping := runtimeMapping("native")
++	mapping["hidden"] = true
++	mapping["icon"] = "icon://native"
++	lb := runtimeGroup(t, mapping, nodes...)
++	waitRuntime(t, func() bool { pool, err := runtimePool(lb); return err == nil && len(pool) == 3 })
++	m := &C.Metadata{}
++	// Use the production RNG and actual TCP/UDP admission methods. Wide statistical
++	// bounds make this a contract check without depending on a particular seed.
++	for i := 0; i < 6000; i++ {
++		c, err := lb.DialContext(context.Background(), m)
++		if err != nil {
++			t.Fatal(err)
++		}
++		_ = c.Close()
++		pc, err := lb.ListenPacketContext(context.Background(), m)
++		if err != nil {
++			t.Fatal(err)
++		}
++		_ = pc.Close()
++	}
++	for _, p := range nodes {
++		if p.tcp.Load() < 1600 || p.tcp.Load() > 2400 || p.udp.Load() < 1600 || p.udp.Load() > 2400 {
++			t.Fatalf("nonuniform node %s: tcp=%d udp=%d", p.Name(), p.tcp.Load(), p.udp.Load())
++		}
++	}
++	encoded, err := lb.MarshalJSON()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var info map[string]any
++	_ = json.Unmarshal(encoded, &info)
++	if info["emptyFallback"] != "" || info["type"] != "LoadBalance" || info["hidden"] != true || info["icon"] != "icon://native" || len(info["all"].([]any)) != 3 {
++		t.Fatalf("REST contract: %s", encoded)
++	}
++	if lb.Unwrap(m, false) != nil {
++		t.Fatal("metadata inspection made an extra random routing choice")
++	}
++}
++func TestLeastLoadRuntimeParsedModelModesAndCosts(t *testing.T) {
++	cases := []struct {
++		name   string
++		fields map[string]any
++		want   []string
++	}{
++		{"expected", map[string]any{"expected": 1}, []string{"fast"}},
++		{"oversize", map[string]any{"expected": 100, "baselines": []any{"1ns"}}, []string{"fast", "slow"}},
++		{"speed_empty", map[string]any{"expected": 0, "baselines": []any{"1ns"}}, nil},
++		{"speed_expand", map[string]any{"expected": 0, "baselines": []any{"6ms"}}, []string{"fast", "slow"}},
++		{"hybrid_expand", map[string]any{"expected": 1, "baselines": []any{"6ms"}}, []string{"fast", "slow"}},
++		{"hybrid_minimum", map[string]any{"expected": 2, "baselines": []any{"1ns"}}, []string{"fast", "slow"}},
++		{"fractional_first_match", map[string]any{"expected": 1, "costs": []any{map[string]any{"match": "slow", "value": 0.01}, map[string]any{"match": "slow", "value": 100}}}, []string{"slow"}},
++		{"max_rtt_equality", map[string]any{"max-rtt": "10ms"}, []string{"fast"}},
++	}
++	for _, c := range cases {
++		t.Run(c.name, func(t *testing.T) {
++			mapping := runtimeMapping(c.name)
++			settings := mapping["least-load"].(map[string]any)
++			for k, v := range c.fields {
++				settings[k] = v
++			}
++			lb := runtimeGroup(t, mapping, testRuntimeProxy("fast", 2*time.Millisecond), testRuntimeProxy("slow", 10*time.Millisecond))
++			waitRuntime(t, func() bool {
++				for _, o := range lb.least.observers {
++					snapshots, err := o.Snapshot()
++					if err != nil {
++						return false
++					}
++					for _, s := range snapshots {
++						if s.Statistics.All == 0 {
++							return false
++						}
++					}
++				}
++				return true
++			})
++			pool, err := runtimePool(lb)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if len(pool) != len(c.want) {
++				t.Fatalf("pool=%v want=%v", pool, c.want)
++			}
++			for i, p := range pool {
++				if p.Name() != c.want[i] {
++					t.Fatalf("pool[%d]=%s want=%s", i, p.Name(), c.want[i])
++				}
++			}
++		})
++	}
++	mapping := runtimeMapping("auto-zero")
++	mapping["least-load"].(map[string]any)["expected"] = 1
++	mapping["least-load"].(map[string]any)["costs"] = []any{map[string]any{"match": "cost[0-9.]+", "regexp": true, "value": 0}}
++	lb := runtimeGroup(t, mapping, testRuntimeProxy("z-cost0", 10*time.Millisecond), testRuntimeProxy("a-cost0.5", time.Millisecond))
++	waitRuntime(t, func() bool {
++		pool, err := runtimePool(lb)
++		return err == nil && len(pool) == 1 && pool[0].Name() == "z-cost0"
++	})
++}
++func TestLeastLoadRuntimeEmptyAndErrorsNeverDialPrimary(t *testing.T) {
++	p := testRuntimeProxy("primary", time.Millisecond)
++	p.fail.Store(true)
++	lb := runtimeGroup(t, runtimeMapping("dead"), p)
++	waitRuntime(t, func() bool { return p.probes.Load() > 0 })
++	for _, target := range []*LoadBalance{lb, runtimeGroup(t, runtimeMapping("zero"))} {
++		if c, err := target.DialContext(context.Background(), &C.Metadata{}); err == nil || c != nil {
++			t.Fatal("empty pool dialed")
++		}
++		if pc, err := target.ListenPacketContext(context.Background(), &C.Metadata{}); err == nil || pc != nil {
++			t.Fatal("empty pool admitted UDP")
++		}
++		unwrapped := target.Unwrap(nil, true)
++		if unwrapped == nil {
++			t.Fatal("error cannot become nil proxy")
++		}
++		if _, err := unwrapped.DialContext(context.Background(), nil); err == nil {
++			t.Fatal("error proxy bypassed")
++		}
++	}
++	if p.tcp.Load() != 0 || p.udp.Load() != 0 {
++		t.Fatal("primary dialed without successful observation")
++	}
++	_ = lb.Close()
++	if _, err := lb.DialContext(context.Background(), nil); err == nil {
++		t.Fatal("closed group dialed")
++	}
++}
++func TestLeastLoadRuntimeStrictParserBeforeRegistration(t *testing.T) {
++	mutations := []func(map[string]any){
++		func(m map[string]any) { m["hash-key"] = "in-user" }, func(m map[string]any) { m["tolerance"] = 10 }, func(m map[string]any) { m["url"] = "http://legacy.invalid" }, func(m map[string]any) { m["disable-udp"] = true }, func(m map[string]any) { m["hidden"] = "true" }, func(m map[string]any) { m["filter"] = "[" }, func(m map[string]any) { m["unknown"] = true }, func(m map[string]any) { m["proxies"] = []any{1} }, func(m map[string]any) { m["use"] = nil },
++		func(m map[string]any) { m["least-load"].(map[string]any)["expected"] = 1.2 }, func(m map[string]any) { m["least-load"].(map[string]any)["expected"] = float64(1 << 40) }, func(m map[string]any) { m["least-load"].(map[string]any)["failure-ratio"] = math.NaN() }, func(m map[string]any) { m["least-load"].(map[string]any)["max-rtt"] = 10 }, func(m map[string]any) { m["least-load"].(map[string]any)["baselines"] = []any{nil} }, func(m map[string]any) {
++			m["least-load"].(map[string]any)["costs"] = []any{map[string]any{"match": "[", "regexp": true}}
++		}, func(m map[string]any) {
++			m["least-load"].(map[string]any)["costs"] = []any{map[string]any{"match": "x", "value": 1e50}}
++		},
++		func(m map[string]any) {
++			m["least-load"].(map[string]any)["observer"].(map[string]any)["method"] = "GET"
++		}, func(m map[string]any) {
++			m["least-load"].(map[string]any)["observer"].(map[string]any)["unified-delay"] = true
++		}, func(m map[string]any) {
++			m["least-load"].(map[string]any)["observer"].(map[string]any)["connectivity"] = "http://direct.invalid"
++		}, func(m map[string]any) {
++			m["least-load"].(map[string]any)["observer"].(map[string]any)["interval"] = "999999999999999999h"
++		},
++	}
++	for i, mutate := range mutations {
++		m := runtimeMapping(fmt.Sprint(i))
++		m["proxies"] = []string{"node"}
++		mutate(m)
++		providers := map[string]P.ProxyProvider{}
++		budget := NewLeastLoadBudget()
++		if group, err := ParseProxyGroup(m, map[string]C.Proxy{"node": testRuntimeProxy("node", time.Millisecond), "COMPATIBLE": adapter.NewProxy(outbound.NewCompatible())}, providers, nil, nil, budget); err == nil {
++			_ = group.Close()
++			t.Errorf("malformed config %d accepted", i)
++		}
++		if len(providers) != 0 || budget.groups != 0 || budget.leases != 0 || budget.slots != 0 {
++			t.Fatalf("malformed config %d registered work", i)
++		}
++	}
++}
++func TestLeastLoadRuntimeSelectionCloseRace(t *testing.T) {
++	lb := runtimeGroup(t, runtimeMapping("race"), testRuntimeProxy("a", time.Millisecond), testRuntimeProxy("b", 2*time.Millisecond))
++	var wg sync.WaitGroup
++	for lane := 0; lane < 4; lane++ {
++		wg.Add(1)
++		go func(lane int) {
++			defer wg.Done()
++			for i := 0; i < 100; i++ {
++				if lane == 0 && i == 50 {
++					_ = lb.Close()
++				}
++				if lane == 1 {
++					_, _ = lb.MarshalJSON()
++				}
++				if c, err := lb.DialContext(context.Background(), &C.Metadata{}); err == nil {
++					_ = c.Close()
++				}
++			}
++		}(lane)
++	}
++	wg.Wait()
++	_ = lb.Close()
++	if _, err := lb.DialContext(context.Background(), nil); err == nil {
++		t.Fatal("post-close dial")
++	}
++}
++
++func runtimeInline(t *testing.T, name string, proxies []C.Proxy) *provider.InlineProvider {
++	t.Helper()
++	hc := provider.NewHealthCheck(proxies, "", 5000, 0, false, nil)
++	p, err := provider.NewInlineProvider(name, nil, func([]byte) ([]C.Proxy, error) { return proxies, nil }, hc)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = p.Close() })
++	return p
++}
++func TestLeastLoadRuntimeBudgetPartialRegistrationAndRelease(t *testing.T) {
++	p := testRuntimeProxy("node", time.Millisecond)
++	owner := runtimeInline(t, "owner", []C.Proxy{p})
++	budget := NewLeastLoadBudget()
++	proxies := map[string]C.Proxy{"COMPATIBLE": adapter.NewProxy(outbound.NewCompatible())}
++	providers := map[string]P.ProxyProvider{"owner": owner}
++	var groups []*LoadBalance
++	for i := 0; i < 4; i++ {
++		m := runtimeMapping(fmt.Sprint(i))
++		m["use"] = []string{"owner"}
++		m["least-load"].(map[string]any)["observer"].(map[string]any)["sampling"] = 64
++		group, err := ParseProxyGroup(m, proxies, providers, nil, nil, budget)
++		if err != nil {
++			t.Fatal(err)
++		}
++		groups = append(groups, group.(*LoadBalance))
++	}
++	t.Cleanup(func() {
++		for _, g := range groups {
++			_ = g.Close()
++		}
++	})
++	m := runtimeMapping("excess")
++	m["use"] = []string{"owner"}
++	m["least-load"].(map[string]any)["observer"].(map[string]any)["sampling"] = 64
++	if group, err := ParseProxyGroup(m, proxies, providers, nil, nil, budget); err == nil {
++		_ = group.Close()
++		t.Fatal("per-config sample reservation ignored")
++	}
++	_ = groups[0].Close()
++	group, err := ParseProxyGroup(m, proxies, providers, nil, nil, budget)
++	if err != nil {
++		t.Fatalf("close did not release budget: %v", err)
++	}
++	groups = append(groups, group.(*LoadBalance))
++	for _, g := range groups {
++		_ = g.Close()
++	}
++	if budget.groups != 0 || budget.leases != 0 || budget.slots != 0 || len(budget.providers) != 0 {
++		t.Fatal("budget leaked")
++	}
++	// The second provider cannot measure raw RTT; the first lease must roll back.
++	unsupported := runtimeInline(t, "legacy-only", []C.Proxy{&runtimeLegacyOnly{Proxy: p}})
++	providers["unsupported"] = unsupported
++	m = runtimeMapping("partial")
++	m["use"] = []string{"owner", "unsupported"}
++	if group, err := ParseProxyGroup(m, proxies, providers, nil, nil, budget); err == nil {
++		_ = group.Close()
++		t.Fatal("unsupported provider silently approximated")
++	}
++	if budget.groups != 0 || budget.leases != 0 {
++		t.Fatal("partial registration retained budget")
++	}
++	if err := owner.Initial(); err != nil {
++		t.Fatal(err)
++	}
++	if p.probes.Load() != 0 {
++		t.Fatal("rolled-back lease continued probing")
++	}
++}
++
++type runtimeLegacyOnly struct{ C.Proxy }
++
++func TestLeastLoadRuntimeProviderFilterRefreshFallbackAndRecovery(t *testing.T) {
++	first := testRuntimeProxy("keep", time.Millisecond)
++	second := testRuntimeProxy("keep", 2*time.Millisecond)
++	excluded := testRuntimeProxy("excluded", time.Nanosecond)
++	backup := testRuntimeProxy("backup", time.Second)
++	current := []C.Proxy{first, excluded}
++	path := t.TempDir() + "/provider.yaml"
++	hc := provider.NewHealthCheck(nil, "", 5000, 0, false, nil)
++	owner, err := provider.NewProxySetProvider("refresh", 0, nil, func([]byte) ([]C.Proxy, error) { return append([]C.Proxy(nil), current...), nil }, resource.NewHTTPVehicle("http://provider.invalid", path, "", nil, time.Second, 1<<20), hc)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = owner.Close() })
++	if _, _, err = owner.SideUpdate([]byte("first")); err != nil {
++		t.Fatal(err)
++	}
++	m := runtimeMapping("filtered")
++	m["use"] = []string{"refresh"}
++	m["filter"] = "^keep$"
++	m["fallback"] = "backup"
++	group, err := ParseProxyGroup(m, map[string]C.Proxy{"COMPATIBLE": adapter.NewProxy(outbound.NewCompatible()), "backup": backup}, map[string]P.ProxyProvider{"refresh": owner}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	lb := group.(*LoadBalance)
++	t.Cleanup(func() { _ = lb.Close() })
++	if err = owner.Initial(); err != nil {
++		t.Fatal(err)
++	}
++	waitRuntime(t, func() bool { pool, e := runtimePool(lb); return e == nil && len(pool) == 1 && pool[0] == first })
++	c, err := lb.DialContext(context.Background(), &C.Metadata{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = c.Close()
++	current = []C.Proxy{excluded}
++	if _, _, err = owner.SideUpdate([]byte("removed")); err != nil {
++		t.Fatal(err)
++	}
++	if len(lb.Proxies()) != 0 {
++		t.Fatal("filtered empty provider substituted COMPATIBLE")
++	}
++	c, err = lb.DialContext(context.Background(), &C.Metadata{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = c.Close()
++	if excluded.tcp.Load() != 0 || backup.tcp.Load() != 1 {
++		t.Fatal("empty filter bypassed configured fallback")
++	}
++	current = []C.Proxy{second, excluded}
++	if _, _, err = owner.SideUpdate([]byte("replacement")); err != nil {
++		t.Fatal(err)
++	}
++	waitRuntime(t, func() bool { pool, e := runtimePool(lb); return e == nil && len(pool) == 1 && pool[0] == second })
++	c, err = lb.DialContext(context.Background(), &C.Metadata{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = c.Close()
++	if first.tcp.Load() != 1 || second.tcp.Load() != 1 {
++		t.Fatal("same-name generation mixed")
++	}
++	_ = owner.Close() // Snapshot errors use only the explicit fallback.
++	pc, err := lb.ListenPacketContext(context.Background(), &C.Metadata{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = pc.Close()
++	if backup.udp.Load() != 1 {
++		t.Fatal("observation error bypassed fallback")
++	}
++}
++
++func TestLeastLoadRuntimeRejectsIntegralFloatAndKeepsLegacyNoObserver(t *testing.T) {
++	for _, key := range []string{"expected", "sampling"} {
++		m := runtimeMapping("float")
++		settings := m["least-load"].(map[string]any)
++		if key == "sampling" {
++			settings = settings["observer"].(map[string]any)
++		}
++		settings[key] = float64(1)
++		if _, err := ValidateLeastLoadConfig(m); err == nil {
++			t.Fatalf("%s accepted a float source type", key)
++		}
++	}
++	p := testRuntimeProxy("legacy", time.Millisecond)
++	group, err := ParseProxyGroup(map[string]any{"name": "old", "type": "load-balance", "strategy": "round-robin", "proxies": []string{"legacy"}}, map[string]C.Proxy{"legacy": p, "COMPATIBLE": adapter.NewProxy(outbound.NewCompatible())}, map[string]P.ProxyProvider{}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() {
++		_ = group.Close()
++		for _, owner := range group.Providers() {
++			_ = owner.(interface{ Close() error }).Close()
++		}
++	}()
++	for _, owner := range group.Providers() {
++		if err := owner.Initial(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	waitRuntime(t, func() bool { return p.legacy.Load() == 1 })
++	if p.probes.Load() != 0 {
++		t.Fatal("old configuration created observer probes")
++	}
++}
++
++func TestLeastLoadRuntimeDoesNotRequireCompatibleProxy(t *testing.T) {
++	group, err := ParseProxyGroup(runtimeMapping("empty"), nil, map[string]P.ProxyProvider{}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer group.Close()
++	if len(group.Proxies()) != 0 {
++		t.Fatal("created implicit candidate")
++	}
++	if c, err := group.DialContext(context.Background(), nil); err == nil || c != nil {
++		t.Fatal("empty group bypassed")
++	}
++}
++
++func TestLeastLoadRuntimeBudgetProviderAndLeaseBounds(t *testing.T) {
++	owners := make([]P.ProxyProvider, LeastLoadConfigMaxProviders+1)
++	for i := range owners {
++		owners[i] = runtimeInline(t, fmt.Sprintf("owner-%d", i), nil)
++	}
++	budget := NewLeastLoadBudget()
++	if release, err := budget.reserve(owners, 1); err == nil {
++		release()
++		t.Fatal("provider cap ignored")
++	}
++	release, err := budget.reserve(owners[:LeastLoadConfigMaxProviders], 1)
++	if err != nil {
++		t.Fatal(err)
++	}
++	release()
++	var releases []func()
++	defer func() {
++		for _, release := range releases {
++			release()
++		}
++	}()
++	for i := 0; i < 7; i++ {
++		release, err := budget.reserve(owners[:9], 1)
++		if err != nil {
++			t.Fatal(err)
++		}
++		releases = append(releases, release)
++	}
++	if release, err := budget.reserve(owners[:9], 1); err == nil {
++		release()
++		t.Fatal("lease cap ignored")
++	}
++}
++
++type runtimeVersionRefresh struct {
++	*provider.ProxySetProvider
++	armed   atomic.Bool
++	reads   atomic.Int32
++	refresh func()
++}
++
++func (p *runtimeVersionRefresh) Version() uint32 {
++	if p.armed.Load() && p.reads.Add(1) == 2 {
++		p.refresh()
++	}
++	return p.ProxySetProvider.Version()
++}
++func TestLeastLoadRuntimeRefreshDuringGatherFailsClosed(t *testing.T) {
++	old := testRuntimeProxy("same", time.Millisecond)
++	next := testRuntimeProxy("same", 2*time.Millisecond)
++	nodes := []C.Proxy{old}
++	owner, err := provider.NewProxySetProvider("owner", 0, nil, func([]byte) ([]C.Proxy, error) { return append([]C.Proxy(nil), nodes...), nil }, resource.NewHTTPVehicle("http://provider.invalid", t.TempDir()+"/nodes.yaml", "", nil, time.Second, 1<<20), provider.NewHealthCheck(nil, "", 5000, 0, false, nil))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer owner.Close()
++	if _, _, err = owner.SideUpdate([]byte("old")); err != nil {
++		t.Fatal(err)
++	}
++	wrapper := &runtimeVersionRefresh{ProxySetProvider: owner}
++	wrapper.refresh = func() {
++		nodes = []C.Proxy{next}
++		if _, _, err := owner.SideUpdate([]byte("new")); err != nil {
++			t.Error(err)
++		}
++	}
++	m := runtimeMapping("native")
++	m["use"] = []string{"owner"}
++	g, err := ParseProxyGroup(m, nil, map[string]P.ProxyProvider{"owner": wrapper}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer g.Close()
++	lb := g.(*LoadBalance)
++	if err = owner.Initial(); err != nil {
++		t.Fatal(err)
++	}
++	waitRuntime(t, func() bool { pool, err := runtimePool(lb); return err == nil && len(pool) == 1 })
++	wrapper.armed.Store(true)
++	if _, err = lb.DialContext(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "membership changed") {
++		t.Fatalf("inconsistent gather admitted: %v", err)
++	}
++	if old.tcp.Load() != 0 || next.tcp.Load() != 0 {
++		t.Fatal("gather crossing refresh dialed a candidate")
++	}
++}
++
++func TestLeastLoadRuntimeFiltersExplicitMembersWithoutFallbackCandidate(t *testing.T) {
++	mapping := runtimeMapping("filtered-direct")
++	mapping["filter"] = "^no-match$"
++	p := testRuntimeProxy("primary", time.Millisecond)
++	lb := runtimeGroup(t, mapping, p)
++	if len(lb.Proxies()) != 0 {
++		t.Fatal("native compatible provider skipped its group filter")
++	}
++	if _, err := lb.DialContext(context.Background(), nil); err == nil || p.tcp.Load() != 0 {
++		t.Fatal("empty explicit filter admitted candidate")
++	}
++}
++
++type runtimeNoUDP struct {
++	C.Proxy
++	calls atomic.Int32
++}
++
++func (p *runtimeNoUDP) SupportUDP() bool { return false }
++func (p *runtimeNoUDP) ListenPacketContext(context.Context, *C.Metadata) (C.PacketConn, error) {
++	p.calls.Add(1)
++	return nil, fmt.Errorf("must not call")
++}
++func TestLeastLoadRuntimeUnsupportedUDPFailsInsteadOfRuleFallthrough(t *testing.T) {
++	backup := &runtimeNoUDP{Proxy: testRuntimeProxy("backup", time.Millisecond)}
++	m := runtimeMapping("native")
++	m["fallback"] = "backup"
++	g, err := ParseProxyGroup(m, map[string]C.Proxy{"backup": backup}, map[string]P.ProxyProvider{}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer g.Close()
++	if !g.SupportUDP() {
++		t.Fatal("matched rule could fall through to DIRECT")
++	}
++	if pc, err := g.ListenPacketContext(context.Background(), nil); err == nil || pc != nil || backup.calls.Load() != 0 {
++		t.Fatal("unsupported UDP route was dialed")
++	}
++}
++
++type runtimeDNSNode struct {
++	*runtimeProxy
++	l3   bool
++	last C.Metadata
++}
++
++func (p *runtimeDNSNode) IsL3Protocol(*C.Metadata) bool { return p.l3 }
++func (p *runtimeDNSNode) DialContext(_ context.Context, m *C.Metadata) (C.Conn, error) {
++	p.last = *m
++	p.tcp.Add(1)
++	return nil, fmt.Errorf("controlled route")
++}
++
++type runtimeResolver struct {
++	resolver.Resolver
++	lookups int
++}
++
++func (r *runtimeResolver) Invalid() bool { return true }
++func (r *runtimeResolver) LookupIP(context.Context, string) ([]netip.Addr, error) {
++	r.lookups++
++	return []netip.Addr{netip.MustParseAddr("192.0.2.42")}, nil
++}
++func (r *runtimeResolver) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
++	return r.LookupIP(ctx, host)
++}
++func (r *runtimeResolver) LookupIPv6(ctx context.Context, host string) ([]netip.Addr, error) {
++	return r.LookupIP(ctx, host)
++}
++func TestLeastLoadRuntimeDNSMixedPoolUsesExactlyOneDraw(t *testing.T) {
++	l3 := &runtimeDNSNode{runtimeProxy: testRuntimeProxy("l3", time.Millisecond), l3: true}
++	remote := &runtimeDNSNode{runtimeProxy: testRuntimeProxy("remote", time.Millisecond)}
++	owner := runtimeInline(t, "nodes", []C.Proxy{l3, remote})
++	m := runtimeMapping("native")
++	m["use"] = []string{"nodes"}
++	g, err := ParseProxyGroup(m, nil, map[string]P.ProxyProvider{"nodes": owner}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer g.Close()
++	lb := g.(*LoadBalance)
++	if err = owner.Initial(); err != nil {
++		t.Fatal(err)
++	}
++	waitRuntime(t, func() bool { pool, err := runtimePool(lb); return err == nil && len(pool) == 2 })
++	if lb.IsL3Protocol(nil) {
++		t.Fatal("heterogeneous pool claims all routes are L3")
++	}
++	r := &runtimeResolver{}
++	for selected := 0; selected < 2; selected++ {
++		draws := 0
++		lb.least.roll = func(n int) int {
++			draws++
++			if n != 2 {
++				t.Error("wrong pool size")
++			}
++			return selected
++		}
++		_, _ = tunnel.NewDNSDialer(r, g, "").DialContext(context.Background(), "tcp", "dns.invalid:443")
++		if draws != 1 {
++			t.Fatalf("DNS admission drew %d routes", draws)
++		}
++	}
++	if l3.tcp.Load() != 1 || remote.tcp.Load() != 1 || l3.last.Host != "" || l3.last.DstIP != netip.MustParseAddr("192.0.2.42") || remote.last.Host != "dns.invalid" || r.lookups != 1 {
++		t.Fatalf("mixed DNS resolver contract: l3=%+v remote=%+v lookups=%d", l3.last, remote.last, r.lookups)
++	}
++}
+diff --git a/adapter/outboundgroup/loadbalance.go b/adapter/outboundgroup/loadbalance.go
+index e643904..0748aa2 100644
+--- a/adapter/outboundgroup/loadbalance.go
++++ b/adapter/outboundgroup/loadbalance.go
+@@ -20,8 +20,11 @@ import (
+ )
+ 
+ type LoadBalanceOption struct {
+-	Strategy string `group:"strategy,omitempty"`
+-	HashKey  string `group:"hash-key,omitempty"`
++	Strategy string                 `group:"strategy,omitempty"`
++	HashKey  string                 `group:"hash-key,omitempty"`
++	native   *leastLoadNativeConfig `group:"-"`
++	budget   *LeastLoadBudget       `group:"-"`
++	fallback C.Proxy                `group:"-"`
+ }
+ 
+ type LoadBalance struct {
+@@ -30,6 +33,7 @@ type LoadBalance struct {
+ 	strategyFn     strategyFn
+ 	testUrl        string
+ 	expectedStatus string
++	least          *leastLoadRuntime
+ }
+ 
+ type strategyFn = func(proxies []C.Proxy, metadata *C.Metadata, touch bool) C.Proxy
+@@ -125,11 +129,11 @@ func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c
+ 
+ 	if err == nil {
+ 		c.AppendToChains(lb)
+-	} else {
++	} else if lb.least == nil {
+ 		lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
+ 	}
+ 
+-	if N.NeedHandshake(c) {
++	if lb.least == nil && N.NeedHandshake(c) {
+ 		c = callback.NewFirstWriteCallBackConn(c, func(err error) {
+ 			if err == nil {
+ 				lb.onDialSuccess()
+@@ -151,6 +155,9 @@ func (lb *LoadBalance) ListenPacketContext(ctx context.Context, metadata *C.Meta
+ 	}()
+ 
+ 	proxy := lb.Unwrap(metadata, true)
++	if lb.least != nil && !proxy.SupportUDP() {
++		return nil, fmt.Errorf("least-load %s: selected route does not support UDP", lb.Name())
++	}
+ 	return proxy.ListenPacketContext(ctx, metadata)
+ }
+ 
+@@ -161,6 +168,9 @@ func (lb *LoadBalance) SupportUDP() bool {
+ 
+ // IsL3Protocol implements C.ProxyAdapter
+ func (lb *LoadBalance) IsL3Protocol(metadata *C.Metadata) bool {
++	if lb.least != nil {
++		return lb.leastLoadL3(metadata)
++	}
+ 	return lb.Unwrap(metadata, false).IsL3Protocol(metadata)
+ }
+ 
+@@ -252,6 +262,18 @@ func strategyStickySessions(url string, keyOf keyFn) strategyFn {
+ 
+ // Unwrap implements C.ProxyAdapter
+ func (lb *LoadBalance) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
++	if lb.least != nil {
++		// Metadata/rule inspection must not draw another random candidate or turn a
++		// nested PASS into a routing bypass. Only connection admission selects.
++		if !touch {
++			return nil
++		}
++		proxy, err := lb.leastLoadProxy(true)
++		if err != nil {
++			return leastLoadErrorProxy(lb.Name(), err)
++		}
++		return proxy
++	}
+ 	proxies := lb.GetProxies(touch)
+ 	return lb.strategyFn(proxies, metadata, touch)
+ }
+@@ -259,9 +281,19 @@ func (lb *LoadBalance) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
+ // MarshalJSON implements C.ProxyAdapter
+ func (lb *LoadBalance) MarshalJSON() ([]byte, error) {
+ 	var all []string
++	if lb.least != nil {
++		all = make([]string, 0)
++	}
+ 	for _, proxy := range lb.GetProxies(false) {
+ 		all = append(all, proxy.Name())
+ 	}
++	emptyFallback := lb.EmptyFallback().Name()
++	if lb.least != nil {
++		emptyFallback = ""
++		if lb.least.fallback != nil {
++			emptyFallback = lb.least.fallback.Name()
++		}
++	}
+ 	return json.Marshal(map[string]any{
+ 		"type":           lb.Type().String(),
+ 		"all":            all,
+@@ -269,7 +301,7 @@ func (lb *LoadBalance) MarshalJSON() ([]byte, error) {
+ 		"expectedStatus": lb.expectedStatus,
+ 		"hidden":         lb.Hidden(),
+ 		"icon":           lb.Icon(),
+-		"emptyFallback":  lb.EmptyFallback().Name(),
++		"emptyFallback":  emptyFallback,
+ 	})
+ }
+ 
+@@ -301,12 +333,19 @@ func NewLoadBalance(option GroupCommonOption, loadBalanceOption LoadBalanceOptio
+ 			return nil, fmt.Errorf("%w: round-robin does not hash", errHashKey)
+ 		}
+ 		strategyFn = strategyRoundRobin(option.URL)
++	case "least-load":
++		if loadBalanceOption.HashKey != "" {
++			return nil, errHashKey
++		}
++		if loadBalanceOption.native == nil {
++			return nil, fmt.Errorf("least-load: native settings required")
++		}
+ 	case "sticky-sessions":
+ 		strategyFn = strategyStickySessions(option.URL, withKey(getKeyWithSrcAndDst))
+ 	default:
+ 		return nil, fmt.Errorf("%w: %s", errStrategy, loadBalanceOption.Strategy)
+ 	}
+-	return &LoadBalance{
++	lb = &LoadBalance{
+ 		GroupBase: NewGroupBase(GroupBaseOption{
+ 			Name:           option.Name,
+ 			Type:           C.LoadBalance,
+@@ -319,10 +358,17 @@ func NewLoadBalance(option GroupCommonOption, loadBalanceOption LoadBalanceOptio
+ 			MaxFailedTimes: option.MaxFailedTimes,
+ 			EmptyFallback:  emptyFallback,
+ 			Providers:      providers,
++			PreserveEmpty:  loadBalanceOption.Strategy == "least-load",
+ 		}),
+ 		strategyFn:     strategyFn,
+ 		disableUDP:     option.DisableUDP,
+ 		testUrl:        option.URL,
+ 		expectedStatus: option.ExpectedStatus,
+-	}, nil
++	}
++	if loadBalanceOption.Strategy == "least-load" {
++		if err := lb.enableLeastLoad(loadBalanceOption.native, loadBalanceOption.budget, loadBalanceOption.fallback); err != nil {
++			return nil, err
++		}
++	}
++	return lb, nil
+ }
+diff --git a/adapter/outboundgroup/parser.go b/adapter/outboundgroup/parser.go
+index e97f8da..6607364 100644
+--- a/adapter/outboundgroup/parser.go
++++ b/adapter/outboundgroup/parser.go
+@@ -45,8 +45,12 @@ type GroupCommonOption struct {
+ 	Icon                string   `group:"icon,omitempty"`
+ }
+ 
+-func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, providersMap map[string]P.ProxyProvider, AllProxies []string, AllProviders []string) (ProxyGroup, error) {
+-	decoder := structure.NewDecoder(structure.Option{TagName: "group", WeaklyTypedInput: true})
++func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, providersMap map[string]P.ProxyProvider, AllProxies []string, AllProviders []string, budgets ...*LeastLoadBudget) (result ProxyGroup, resultErr error) {
++	native, err := parseLeastLoadConfig(config)
++	if err != nil {
++		return nil, err
++	}
++	decoder := structure.NewDecoder(structure.Option{TagName: "group", WeaklyTypedInput: native == nil})
+ 
+ 	groupOption := GroupCommonOption{
+ 		Lazy: true,
+@@ -70,16 +74,45 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
+ 	}
+ 
+ 	groupName := groupOption.Name
+-
+-	if groupOption.EmptyFallback == "" {
+-		groupOption.EmptyFallback = "COMPATIBLE"
+-	}
+-	emptyFallback, ok := proxyMap[groupOption.EmptyFallback]
+-	if !ok {
+-		return nil, fmt.Errorf("%s: empty fallback proxy '%s' not found", groupName, groupOption.EmptyFallback)
++	var nativeFallback C.Proxy
++	if native != nil {
++		groupOption.URL = native.policy.URL
++		groupOption.ExpectedStatus = native.Observer.ExpectedStatus
++		if native.fallback != "" {
++			var ok bool
++			nativeFallback, ok = proxyMap[native.fallback]
++			if !ok {
++				return nil, fmt.Errorf("%s: fallback %q not found", groupName, native.fallback)
++			}
++		}
+ 	}
+-	if _, ok := emptyFallback.Adapter().(ProxyGroup); ok { // strictly forbidden to fill in a proxy group for empty-fallback
+-		return nil, fmt.Errorf("%s: empty fallback proxy '%s' not found", groupName, groupOption.EmptyFallback)
++	// A direct-call parser failure must not leave its newly created provider alive.
++	var created P.ProxyProvider
++	defer func() {
++		if resultErr != nil && created != nil {
++			if closer, ok := created.(interface{ Close() error }); ok {
++				_ = closer.Close()
++			}
++			delete(providersMap, groupName)
++		}
++	}()
++
++	var emptyFallback C.Proxy
++	if native != nil {
++		emptyFallback = leastLoadErrorProxy(groupName, fmt.Errorf("least-load %s: no eligible observations", groupName))
++	} else {
++		if groupOption.EmptyFallback == "" {
++			groupOption.EmptyFallback = "COMPATIBLE"
++		}
++		var ok bool
++		emptyFallback, ok = proxyMap[groupOption.EmptyFallback]
++		if !ok {
++			return nil, fmt.Errorf("%s: empty fallback proxy '%s' not found", groupName, groupOption.EmptyFallback)
++		}
++		if _, ok := emptyFallback.Adapter().(ProxyGroup); ok { // strictly forbidden to fill in a proxy group for empty-fallback
++			return nil, fmt.Errorf("%s: empty fallback proxy '%s' not found", groupName, groupOption.EmptyFallback)
++		}
++
+ 	}
+ 
+ 	providers := []P.ProxyProvider{}
+@@ -109,12 +142,12 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
+ 		} else {
+ 			groupOption.Proxies = append(groupOption.Proxies, AllProxies...)
+ 		}
+-		if len(groupOption.Proxies) == 0 && len(groupOption.Use) == 0 {
++		if native == nil && len(groupOption.Proxies) == 0 && len(groupOption.Use) == 0 {
+ 			groupOption.Proxies = []string{groupOption.EmptyFallback}
+ 		}
+ 	}
+ 
+-	if len(groupOption.Proxies) == 0 && len(groupOption.Use) == 0 {
++	if native == nil && len(groupOption.Proxies) == 0 && len(groupOption.Use) == 0 {
+ 		return nil, fmt.Errorf("%s: %w", groupName, errMissProxy)
+ 	}
+ 
+@@ -146,7 +179,7 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
+ 			if groupOption.URL == "" {
+ 				groupOption.URL = C.DefaultTestURL
+ 			}
+-		} else {
++		} else if native == nil {
+ 			addTestUrlToProviders(PDs, groupOption.URL, expectedStatus, groupOption.Filter, uint(groupOption.Interval))
+ 		}
+ 		providers = append(providers, PDs...)
+@@ -174,6 +207,9 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
+ 		}
+ 
+ 		hc := provider.NewHealthCheck(ps, groupOption.URL, uint(groupOption.TestTimeout), uint(groupOption.Interval), groupOption.Lazy, expectedStatus)
++		if native != nil {
++			hc = provider.NewHealthCheck(ps, "", 5000, 0, false, nil)
++		}
+ 
+ 		pd, err := provider.NewCompatibleProvider(groupName, ps, hc)
+ 		if err != nil {
+@@ -182,6 +218,7 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
+ 
+ 		providers = append([]P.ProxyProvider{pd}, providers...)
+ 		providersMap[groupName] = pd
++		created = pd
+ 	}
+ 
+ 	switch groupOption.Type {
+@@ -212,6 +249,14 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		if native != nil {
++			opt.native = native
++			opt.fallback = nativeFallback
++			opt.budget = NewLeastLoadBudget()
++			if len(budgets) > 0 {
++				opt.budget = budgets[0]
++			}
++		}
+ 		return NewLoadBalance(groupOption, opt, emptyFallback, providers)
+ 	case "relay":
+ 		return nil, fmt.Errorf("%w: The group [%s] with relay type was removed, please using dialer-proxy instead", errType, groupName)
+diff --git a/adapter/provider/leastload_policy.go b/adapter/provider/leastload_policy.go
+index 1358114..9688540 100644
+--- a/adapter/provider/leastload_policy.go
++++ b/adapter/provider/leastload_policy.go
+@@ -76,3 +76,9 @@ func normalizeLeastLoadPolicy(p LeastLoadPolicy) (LeastLoadPolicy, leastLoadPoli
+ 		p.Interval, p.Timeout, p.Sampling, p.Lazy, p.UnifiedDelay}
+ 	return p, key, nil
+ }
++
++// ValidateLeastLoadPolicy checks the supported contract without starting work.
++func ValidateLeastLoadPolicy(policy LeastLoadPolicy) error {
++	_, _, err := normalizeLeastLoadPolicy(policy)
++	return err
++}
+diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
+index adea17b..37a060f 100644
+--- a/adapter/provider/provider.go
++++ b/adapter/provider/provider.go
+@@ -110,10 +110,15 @@ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
+ 		bp.mutex.Unlock()
+ 		return
+ 	}
++	bp.mutex.Unlock()
++	// Publish the membership/version only after its observation generation is
++	// reset and retired workers are joined. Readers cannot see new membership
++	// with a previous generation's samples, including reused proxy pointers.
++	bp.healthCheck.setProxies(proxies)
++	bp.mutex.Lock()
+ 	bp.proxies = append([]C.Proxy(nil), proxies...)
+ 	bp.version++
+ 	bp.mutex.Unlock()
+-	bp.healthCheck.setProxies(proxies)
+ }
+ 
+ func (bp *baseProvider) Close() error {
+diff --git a/config/config.go b/config/config.go
+index cc8c101..7ecbf23 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -624,6 +624,12 @@ func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
+ 
+ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
+ 	config := &Config{}
++	parsed := false
++	defer func() {
++		if !parsed {
++			closeProxyResources(config.Proxies, config.Providers)
++		}
++	}()
+ 	log.Infoln("Start initial configuration in progress") //Segment finished in xxm
+ 	startTime := time.Now()
+ 
+@@ -752,6 +758,7 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
+ 	elapsedTime := time.Since(startTime) / time.Millisecond                     // duration in ms
+ 	log.Infoln("Initial configuration complete, total time: %dms", elapsedTime) //Segment finished in xxm
+ 
++	parsed = true
+ 	return config, nil
+ }
+ 
+@@ -877,9 +884,21 @@ func parseTLS(cfg *RawConfig) (*TLS, error) {
+ 	}, nil
+ }
+ 
+-func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {
++func parseProxies(cfg *RawConfig, budgets ...*outboundgroup.LeastLoadBudget) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {
+ 	proxies = make(map[string]C.Proxy)
+ 	providersMap = make(map[string]P.ProxyProvider)
++	// Keep the owned maps even when an explicit error return sets named results nil.
++	ownedProxies, ownedProviders := proxies, providersMap
++	succeeded := false
++	defer func() {
++		if !succeeded {
++			closeProxyResources(ownedProxies, ownedProviders)
++		}
++	}()
++	budget := outboundgroup.NewLeastLoadBudget()
++	if len(budgets) > 0 {
++		budget = budgets[0]
++	}
+ 	proxiesConfig := cfg.Proxy
+ 	groupsConfig := cfg.ProxyGroup
+ 	providersConfig := cfg.ProxyProvider
+@@ -919,6 +938,9 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
+ 		if !existName {
+ 			return nil, nil, fmt.Errorf("proxy group %d: missing name", idx)
+ 		}
++		if _, exists := proxies[groupName]; exists {
++			return nil, nil, fmt.Errorf("proxy group %s: duplicate name", groupName)
++		}
+ 		if groupName == "GLOBAL" {
+ 			hasGlobal = true
+ 		}
+@@ -951,7 +973,7 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
+ 
+ 	// parse proxy group
+ 	for idx, mapping := range groupsConfig {
+-		group, err := outboundgroup.ParseProxyGroup(mapping, proxies, providersMap, AllProxies, AllProviders)
++		group, err := outboundgroup.ParseProxyGroup(mapping, proxies, providersMap, AllProxies, AllProviders, budget)
+ 		if err != nil {
+ 			return nil, nil, fmt.Errorf("proxy group[%d]: %w", idx, err)
+ 		}
+@@ -995,9 +1017,23 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
+ 		return nil, nil, err
+ 	}
+ 
++	succeeded = true
+ 	return proxies, providersMap, nil
+ }
+ 
++func closeProxyResources(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
++	for _, p := range proxies {
++		if group, ok := p.Adapter().(*outboundgroup.LoadBalance); ok {
++			_ = group.Close()
++		}
++	}
++	for _, p := range providers {
++		if closer, ok := p.(interface{ Close() error }); ok {
++			_ = closer.Close()
++		}
++	}
++}
++
+ func parseListeners(cfg *RawConfig) (listeners map[string]C.InboundListener, err error) {
+ 	listeners = make(map[string]C.InboundListener)
+ 	for index, mapping := range cfg.Listeners {
+diff --git a/config/leastload_runtime_test.go b/config/leastload_runtime_test.go
+new file mode 100644
+index 0000000..950e63c
+--- /dev/null
++++ b/config/leastload_runtime_test.go
+@@ -0,0 +1,100 @@
++package config
++
++import (
++	"fmt"
++	"strings"
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/adapter/outboundgroup"
++	"github.com/metacubex/mihomo/adapter/provider"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++func nativeGraphGroup(name, fallback string) map[string]any {
++	m := map[string]any{"name": name, "type": "load-balance", "strategy": "least-load", "least-load": map[string]any{"observer": map[string]any{"cadence": "bounded-burst", "url": "http://127.0.0.1:9", "interval": "10s", "sampling": 1, "timeout": "1s"}}}
++	if fallback != "" {
++		m["fallback"] = fallback
++	}
++	return m
++}
++func TestLeastLoadRuntimeGraphAndForwardFallback(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		groups []map[string]any
++		bad    string
++	}{
++		{"forward", []map[string]any{nativeGraphGroup("native", "later"), {"name": "later", "type": "select", "proxies": []string{"DIRECT"}}}, ""},
++		{"leaf", []map[string]any{nativeGraphGroup("native", "DIRECT")}, ""},
++		{"unknown", []map[string]any{nativeGraphGroup("native", "missing")}, "not found"},
++		{"self", []map[string]any{nativeGraphGroup("native", "native")}, "loop"},
++		{"fallback_cycle", []map[string]any{nativeGraphGroup("one", "two"), nativeGraphGroup("two", "one")}, "loop"},
++		{"mixed_cycle", []map[string]any{nativeGraphGroup("one", "two"), {"name": "two", "type": "select", "proxies": []string{"one"}}}, "loop"},
++		{"duplicate_group", []map[string]any{nativeGraphGroup("one", ""), nativeGraphGroup("one", "")}, "duplicate"},
++		{"duplicate_leaf", []map[string]any{nativeGraphGroup("DIRECT", "")}, "duplicate"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			proxies, providers, err := parseProxies(&RawConfig{ProxyGroup: tc.groups})
++			if tc.bad != "" {
++				if err == nil || !strings.Contains(err.Error(), tc.bad) {
++					closeProxyResources(proxies, providers)
++					t.Fatalf("error=%v want %s", err, tc.bad)
++				}
++				return
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer closeProxyResources(proxies, providers)
++			group := proxies["native"].Adapter().(*outboundgroup.LoadBalance)
++			if len(group.Proxies()) != 0 {
++				t.Fatal("empty native group received implicit fallback candidate")
++			}
++			if group.Type() != C.LoadBalance {
++				t.Fatal("REST type changed")
++			}
++		})
++	}
++}
++func TestLeastLoadRuntimeParserFailureReleasesSharedBudget(t *testing.T) {
++	budget := outboundgroup.NewLeastLoadBudget()
++	var groups []map[string]any
++	for i := 0; i < outboundgroup.LeastLoadConfigMaxGroups; i++ {
++		m := nativeGraphGroup(fmt.Sprintf("valid-%d", i), "")
++		m["use"] = []string{"owned"}
++		groups = append(groups, m)
++	}
++	names := make([]string, 0, len(groups))
++	for _, g := range groups {
++		names = append(names, g["name"].(string))
++	}
++	groups = append(groups, map[string]any{"name": "bad", "type": "not-a-type", "proxies": names})
++	if proxies, providers, err := parseProxies(&RawConfig{ProxyGroup: groups, ProxyProvider: map[string]map[string]any{"owned": {"type": "inline", "payload": []map[string]any{{"name": "node", "type": "socks5", "server": "127.0.0.1", "port": 9}}}}}, budget); err == nil {
++		closeProxyResources(proxies, providers)
++		t.Fatal("partial parse unexpectedly succeeded")
++	}
++	// Full reuse proves every earlier registration reservation was released.
++	var cleanup []outboundgroup.ProxyGroup
++	defer func() {
++		for _, g := range cleanup {
++			_ = g.Close()
++		}
++	}()
++	owner, err := provider.NewInlineProvider("reuse", nil, func([]byte) ([]C.Proxy, error) { return []C.Proxy{adapter.NewProxy(outbound.NewDirect())}, nil }, provider.NewHealthCheck(nil, "", 5000, 0, false, nil))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = owner.Close() })
++	for i := 0; i < outboundgroup.LeastLoadConfigMaxGroups; i++ {
++		m := nativeGraphGroup(fmt.Sprintf("again-%d", i), "")
++		m["use"] = []string{"reuse"}
++		m["least-load"].(map[string]any)["observer"].(map[string]any)["sampling"] = 8
++		g, err := outboundgroup.ParseProxyGroup(m, map[string]C.Proxy{"COMPATIBLE": adapter.NewProxy(outbound.NewCompatible())}, map[string]P.ProxyProvider{"reuse": owner}, nil, nil, budget)
++		if err != nil {
++			t.Fatalf("reservation %d leaked after parser failure: %v", i, err)
++		}
++		cleanup = append(cleanup, g)
++	}
++}
+diff --git a/config/utils.go b/config/utils.go
+index ed46051..333c91a 100644
+--- a/config/utils.go
++++ b/config/utils.go
+@@ -38,6 +38,14 @@ func proxyGroupsDagSort(groupsConfig []map[string]any) error {
+ 			return fmt.Errorf("ProxyGroup %s: %s", option.Name, err.Error())
+ 		}
+ 
++		fallback, err := outboundgroup.ValidateLeastLoadConfig(mapping)
++		if err != nil {
++			return fmt.Errorf("ProxyGroup %s: %w", option.Name, err)
++		}
++		if fallback != "" {
++			option.Proxies = append(append([]string(nil), option.Proxies...), fallback)
++		}
++
+ 		groupName := option.Name
+ 		if node, ok := graph[groupName]; ok {
+ 			if node.data != nil {
+diff --git a/hub/executor/leastload_runtime_test.go b/hub/executor/leastload_runtime_test.go
+new file mode 100644
+index 0000000..29af1e9
+--- /dev/null
++++ b/hub/executor/leastload_runtime_test.go
+@@ -0,0 +1,85 @@
++package executor
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/config"
++	"github.com/metacubex/mihomo/tunnel"
++)
++
++func TestLeastLoadRuntimeYAMLShutdownAndLateParseFailure(t *testing.T) {
++	started, finished := make(chan struct{}, 8), make(chan struct{}, 8)
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		started <- struct{}{}
++		<-r.Context().Done()
++		finished <- struct{}{}
++	}))
++	defer server.Close()
++	yaml := `proxies:
++  - name: primary
++    type: direct
++proxy-groups:
++  - name: native
++    type: load-balance
++    strategy: least-load
++    proxies: [primary]
++    fallback: later
++    hidden: true
++    icon: icon://native
++    least-load:
++      expected: 1
++      baselines: [10ms, 20ms]
++      costs: [{match: primary, value: 0.25}]
++      failure-ratio: 0.5
++      observer:
++        cadence: bounded-burst
++        url: ` + server.URL + `
++        interval: 10s
++        sampling: 1
++        timeout: 5s
++        method: HEAD
++  - name: later
++    type: select
++    proxies: [REJECT]
++rules: [MATCH,native]
++`
++	// An invalid rule is later than parseProxies: the Config error cleanup owns
++	// those already-created groups/providers even though no Config is returned.
++	if cfg, err := config.Parse([]byte(strings.Replace(yaml, "rules: [MATCH,native]", "rules: [UNKNOWN,bad]", 1))); err == nil {
++		_ = cfg
++		t.Fatal("late parse failure accepted")
++	}
++	cfg, err := config.Parse([]byte(strings.Replace(yaml, "rules: [MATCH,native]", "rules: ['MATCH,native']", 1)))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { Shutdown() })
++	updateProxies(cfg.Proxies, cfg.Providers)
++	for _, p := range cfg.Providers {
++		if err = p.Initial(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	select {
++	case <-started:
++	case <-time.After(5 * time.Second):
++		t.Fatal("YAML runtime did not start measurement")
++	}
++	Shutdown()
++	if len(tunnel.Proxies()) != 0 || len(tunnel.Providers()) != 0 {
++		t.Fatal("shutdown retained active maps")
++	}
++	if _, err = cfg.Proxies["native"].DialContext(context.Background(), nil); err == nil {
++		t.Fatal("shutdown left runtime registration live")
++	}
++	select {
++	case <-finished:
++	case <-time.After(5 * time.Second):
++		t.Fatal("shutdown did not cancel probe")
++	}
++}
+diff --git a/tunnel/dns_dialer.go b/tunnel/dns_dialer.go
+index c409a29..fa576d9 100644
+--- a/tunnel/dns_dialer.go
++++ b/tunnel/dns_dialer.go
+@@ -84,6 +84,12 @@ func (d *DNSDialer) DialContext(ctx context.Context, network, addr string) (net.
+ 			return dialer.DialContext(ctx, network, addr, opts...)
+ 		}
+ 
++		if containsLeastLoadDNS(proxyAdapter, 0) {
++			proxyAdapter, _, err = prepareLeastLoadDNS(proxyAdapter, metadata, 0)
++			if err != nil {
++				return nil, err
++			}
++		}
+ 		if proxyAdapter.IsL3Protocol(metadata) { // L3 proxy should resolve domain before to avoid loopback
+ 			if !metadata.Resolved() {
+ 				dstIP, err := resolver.ResolveIPWithResolver(ctx, metadata.Host, r)
+diff --git a/tunnel/leastload_dns.go b/tunnel/leastload_dns.go
+new file mode 100644
+index 0000000..35e8425
+--- /dev/null
++++ b/tunnel/leastload_dns.go
+@@ -0,0 +1,91 @@
++package tunnel
++
++import (
++	"context"
++	"fmt"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++// DNS needs the selected route's L3 contract before resolving its destination.
++// Pin only this request's route so inspection and dial cannot draw two nodes.
++// Legacy parents in a native graph still advance/touch once at admission.
++func prepareLeastLoadDNS(proxy C.ProxyAdapter, metadata *C.Metadata, depth int) (C.ProxyAdapter, bool, error) {
++	if depth > 64 {
++		return nil, false, fmt.Errorf("least-load: DNS group chain exceeds 64")
++	}
++	underlying := proxy
++	if wrapped, ok := proxy.(interface{ Adapter() C.ProxyAdapter }); ok {
++		underlying = wrapped.Adapter()
++	}
++	var next C.Proxy
++	native := false
++	if selector, ok := underlying.(interface{ SelectLeastLoad() (C.Proxy, bool, error) }); ok {
++		var err error
++		next, native, err = selector.SelectLeastLoad()
++		if err != nil {
++			return nil, true, err
++		}
++	}
++	if !native {
++		next = proxy.Unwrap(metadata, true)
++	}
++	if next == nil {
++		return proxy, false, nil
++	}
++	prepared, _, err := prepareLeastLoadDNS(next, metadata, depth+1)
++	if err != nil {
++		return nil, true, err
++	}
++	return &leastLoadDNSRoute{ProxyAdapter: proxy, selected: prepared}, true, nil
++}
++
++type leastLoadDNSRoute struct {
++	C.ProxyAdapter
++	selected C.ProxyAdapter
++}
++
++func (p *leastLoadDNSRoute) IsL3Protocol(m *C.Metadata) bool { return p.selected.IsL3Protocol(m) }
++func (p *leastLoadDNSRoute) SupportUDP() bool                { return p.selected.SupportUDP() }
++func (p *leastLoadDNSRoute) DialContext(ctx context.Context, m *C.Metadata) (C.Conn, error) {
++	c, err := p.selected.DialContext(ctx, m)
++	if err == nil {
++		c.AppendToChains(p.ProxyAdapter)
++	}
++	return c, err
++}
++func (p *leastLoadDNSRoute) ListenPacketContext(ctx context.Context, m *C.Metadata) (C.PacketConn, error) {
++	c, err := p.selected.ListenPacketContext(ctx, m)
++	if err == nil {
++		c.AppendToChains(p.ProxyAdapter)
++	}
++	return c, err
++}
++
++func containsLeastLoadDNS(proxy C.ProxyAdapter, depth int) bool {
++	return visitLeastLoadDNS(proxy, depth, map[C.ProxyAdapter]bool{})
++}
++func visitLeastLoadDNS(proxy C.ProxyAdapter, depth int, visited map[C.ProxyAdapter]bool) bool {
++	if depth > 64 {
++		return false
++	}
++	underlying := proxy
++	if wrapped, ok := proxy.(interface{ Adapter() C.ProxyAdapter }); ok {
++		underlying = wrapped.Adapter()
++	}
++	if visited[underlying] {
++		return false
++	}
++	visited[underlying] = true
++	if native, ok := underlying.(interface{ UsesLeastLoad() bool }); ok && native.UsesLeastLoad() {
++		return true
++	}
++	if group, ok := underlying.(interface{ Proxies() []C.Proxy }); ok {
++		for _, member := range group.Proxies() {
++			if visitLeastLoadDNS(member, depth+1, visited) {
++				return true
++			}
++		}
++	}
++	return false
++}
+diff --git a/tunnel/leastload_runtime_test.go b/tunnel/leastload_runtime_test.go
+new file mode 100644
+index 0000000..6e882e6
+--- /dev/null
++++ b/tunnel/leastload_runtime_test.go
+@@ -0,0 +1,423 @@
++package tunnel_test
++
++import (
++	"context"
++	"fmt"
++	"github.com/metacubex/mihomo/component/resolver"
++	"github.com/metacubex/mihomo/component/resource"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/netip"
++	"strconv"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/adapter/outboundgroup"
++	"github.com/metacubex/mihomo/adapter/provider"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++	"github.com/metacubex/mihomo/tunnel"
++)
++
++func runtimeNativeMap(name, url string) map[string]any {
++	return map[string]any{"name": name, "type": "load-balance", "strategy": "least-load", "least-load": map[string]any{"expected": 99, "observer": map[string]any{"cadence": "bounded-burst", "url": url, "interval": "10s", "sampling": 1, "timeout": "5s"}}}
++}
++func metadataFor(t *testing.T, addr net.Addr, network C.NetWork) *C.Metadata {
++	t.Helper()
++	host, port, err := net.SplitHostPort(addr.String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	n, err := strconv.Atoi(port)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return &C.Metadata{NetWork: network, DstIP: netip.MustParseAddr(host), DstPort: uint16(n)}
++}
++func TestLeastLoadRuntimeLoopbackTCPUDP(t *testing.T) {
++	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != "HEAD" {
++			t.Error("probe method")
++		}
++		w.WriteHeader(204)
++	}))
++	defer httpServer.Close()
++	tcp, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer tcp.Close()
++	tcpDone := make(chan struct{})
++	go func() {
++		defer close(tcpDone)
++		for {
++			c, err := tcp.Accept()
++			if err != nil {
++				return
++			}
++			go func() { defer c.Close(); _, _ = io.Copy(c, c) }()
++		}
++	}()
++	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer udp.Close()
++	udpDone := make(chan struct{})
++	go func() {
++		defer close(udpDone)
++		buffer := make([]byte, 1024)
++		for {
++			n, addr, err := udp.ReadFrom(buffer)
++			if err != nil {
++				return
++			}
++			_, _ = udp.WriteTo(buffer[:n], addr)
++		}
++	}()
++	proxies := map[string]C.Proxy{"COMPATIBLE": adapter.NewProxy(outbound.NewCompatible())}
++	for _, name := range []string{"alpha", "東京"} {
++		proxies[name] = adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: name}))
++	}
++	m := runtimeNativeMap("native", httpServer.URL)
++	m["proxies"] = []string{"alpha", "東京"}
++	providers := map[string]P.ProxyProvider{}
++	group, err := outboundgroup.ParseProxyGroup(m, proxies, providers, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() {
++		_ = group.Close()
++		for _, p := range providers {
++			_ = p.(interface{ Close() error }).Close()
++		}
++		_ = tcp.Close()
++		_ = udp.Close()
++		<-tcpDone
++		<-udpDone
++	}()
++	for _, p := range providers {
++		if err = p.Initial(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	deadline := time.Now().Add(5 * time.Second)
++	for {
++		p := group.Unwrap(nil, true)
++		if p != nil && p.Type() != C.Reject {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("real HEAD never yielded eligible member")
++		}
++		time.Sleep(time.Millisecond)
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	conn, err := group.DialContext(ctx, metadataFor(t, tcp.Addr(), C.TCP))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
++	if _, err = conn.Write([]byte("least-load")); err != nil {
++		t.Fatal(err)
++	}
++	reply := make([]byte, 10)
++	if _, err = io.ReadFull(conn, reply); err != nil || string(reply) != "least-load" {
++		t.Fatalf("TCP echo %q / %v", reply, err)
++	}
++	packet, err := group.ListenPacketContext(ctx, metadataFor(t, udp.LocalAddr(), C.UDP))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer packet.Close()
++	_ = packet.SetDeadline(time.Now().Add(5 * time.Second))
++	if _, err = packet.WriteTo([]byte("native-udp"), udp.LocalAddr()); err != nil {
++		t.Fatal(err)
++	}
++	buf := make([]byte, 64)
++	n, _, err := packet.ReadFrom(buf)
++	if err != nil || string(buf[:n]) != "native-udp" {
++		t.Fatalf("UDP echo %q / %v", buf[:n], err)
++	}
++	if conn.Chains()[len(conn.Chains())-1] != "native" || packet.Chains()[len(packet.Chains())-1] != "native" {
++		t.Fatal("group chain missing")
++	}
++
++	// Empty native candidates route through the explicitly named group fallback.
++	fallback, err := outboundgroup.ParseProxyGroup(map[string]any{"name": "selected-backup", "type": "select", "proxies": []string{"alpha"}}, proxies, providers, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer fallback.Close()
++	proxies["selected-backup"] = adapter.NewProxy(fallback)
++	emptyMap := runtimeNativeMap("empty-with-backup", httpServer.URL)
++	emptyMap["fallback"] = "selected-backup"
++	empty, err := outboundgroup.ParseProxyGroup(emptyMap, proxies, providers, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer empty.Close()
++	if len(empty.Proxies()) != 0 {
++		t.Fatal("fallback became a candidate")
++	}
++	backupConn, err := empty.DialContext(ctx, metadataFor(t, tcp.Addr(), C.TCP))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer backupConn.Close()
++	_ = backupConn.SetDeadline(time.Now().Add(5 * time.Second))
++	_, _ = backupConn.Write([]byte("fallback"))
++	reply = make([]byte, 8)
++	if _, err = io.ReadFull(backupConn, reply); err != nil || string(reply) != "fallback" {
++		t.Fatal("group fallback TCP:", err)
++	}
++	backupPacket, err := empty.ListenPacketContext(ctx, metadataFor(t, udp.LocalAddr(), C.UDP))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer backupPacket.Close()
++	_ = backupPacket.SetDeadline(time.Now().Add(5 * time.Second))
++	_, _ = backupPacket.WriteTo([]byte("fallback-udp"), udp.LocalAddr())
++	n, _, err = backupPacket.ReadFrom(buf)
++	if err != nil || string(buf[:n]) != "fallback-udp" {
++		t.Fatal("group fallback UDP:", err)
++	}
++	if len(backupConn.Chains()) < 3 || len(backupPacket.Chains()) < 3 {
++		t.Fatal("explicit fallback group chain missing")
++	}
++}
++func TestLeastLoadRuntimeRemovalRetainedProviderCancelsLease(t *testing.T) {
++	started, finished := make(chan struct{}, 8), make(chan struct{}, 8)
++	var requests atomic.Int32
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		requests.Add(1)
++		started <- struct{}{}
++		<-r.Context().Done()
++		finished <- struct{}{}
++	}))
++	defer server.Close()
++	proxy := adapter.NewProxy(outbound.NewDirect())
++	hc := provider.NewHealthCheck([]C.Proxy{proxy}, "", 5000, 0, false, nil)
++	owner, err := provider.NewInlineProvider("owner", nil, func([]byte) ([]C.Proxy, error) { return []C.Proxy{proxy}, nil }, hc)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer owner.Close()
++	m := runtimeNativeMap("native", server.URL)
++	m["use"] = []string{"owner"}
++	group, err := outboundgroup.ParseProxyGroup(m, map[string]C.Proxy{"COMPATIBLE": adapter.NewProxy(outbound.NewCompatible())}, map[string]P.ProxyProvider{"owner": owner}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = group.Close(); tunnel.UpdateProxies(nil, nil) }()
++	tunnel.UpdateProxies(map[string]C.Proxy{"native": adapter.NewProxy(group)}, map[string]P.ProxyProvider{"owner": owner})
++	if err = owner.Initial(); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-started:
++	case <-time.After(5 * time.Second):
++		t.Fatal("runtime probe not started")
++	}
++	// Keep the same group under a new wrapper/key; its lease must survive.
++	tunnel.UpdateProxies(map[string]C.Proxy{"renamed": adapter.NewProxy(group)}, map[string]P.ProxyProvider{"owner": owner})
++	if _, err := group.DialContext(context.Background(), nil); err == nil || strings.Contains(err.Error(), "closed") {
++		t.Fatal("retained group lost its lease on rename:", err)
++	}
++	tunnel.UpdateProxies(nil, map[string]P.ProxyProvider{"owner": owner})
++	select {
++	case <-finished:
++	case <-time.After(5 * time.Second):
++		t.Fatal("removed group's inflight probe survived")
++	}
++	if _, err = group.DialContext(context.Background(), nil); err == nil {
++		t.Fatal("removed group still admits connections")
++	}
++	// Retained owner remains open and can accept a fresh independent registration.
++	observer, err := provider.RegisterLeastLoadObserver(owner, provider.LeastLoadPolicy{Cadence: provider.LeastLoadBoundedBurst, URL: server.URL, Interval: 10 * time.Second, Sampling: 1, Timeout: 5 * time.Second})
++	if err != nil {
++		t.Fatal("retained provider was closed:", err)
++	}
++	_ = observer.Close()
++	count := requests.Load()
++	time.Sleep(20 * time.Millisecond)
++	if requests.Load() != count {
++		t.Fatal("observer request after teardown")
++	}
++}
++
++func TestLeastLoadRuntimeSelectionRefreshReloadRace(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
++	defer server.Close()
++	var generation atomic.Int64
++	path := t.TempDir() + "/nodes.yaml"
++	owner, err := provider.NewProxySetProvider("owner", 0, nil, func([]byte) ([]C.Proxy, error) {
++		return []C.Proxy{adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "same"}))}, nil
++	}, resource.NewHTTPVehicle("http://provider.invalid", path, "", nil, time.Second, 1<<20), provider.NewHealthCheck(nil, "", 5000, 0, false, nil))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer owner.Close()
++	if _, _, err = owner.SideUpdate([]byte("initial")); err != nil {
++		t.Fatal(err)
++	}
++	makeGroup := func() (*outboundgroup.LoadBalance, error) {
++		m := runtimeNativeMap("native", server.URL)
++		m["use"] = []string{"owner"}
++		g, err := outboundgroup.ParseProxyGroup(m, nil, map[string]P.ProxyProvider{"owner": owner}, nil, nil)
++		if err != nil {
++			return nil, err
++		}
++		return g.(*outboundgroup.LoadBalance), nil
++	}
++	first, err := makeGroup()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var current atomic.Pointer[outboundgroup.LoadBalance]
++	current.Store(first)
++	tunnel.UpdateProxies(map[string]C.Proxy{"native": adapter.NewProxy(first)}, map[string]P.ProxyProvider{"owner": owner})
++	defer tunnel.UpdateProxies(nil, nil)
++	if err = owner.Initial(); err != nil {
++		t.Fatal(err)
++	}
++	m := metadataFor(t, server.Listener.Addr(), C.TCP)
++	var wg sync.WaitGroup
++	for lane := 0; lane < 3; lane++ {
++		wg.Add(1)
++		go func(lane int) {
++			defer wg.Done()
++			for i := 0; i < 60; i++ {
++				switch lane {
++				case 0:
++					g, err := makeGroup()
++					if err != nil {
++						t.Error(err)
++						return
++					}
++					tunnel.UpdateProxies(map[string]C.Proxy{"native": adapter.NewProxy(g)}, map[string]P.ProxyProvider{"owner": owner})
++					current.Store(g)
++				case 1:
++					generation.Add(1)
++					if _, _, err := owner.SideUpdate([]byte(strconv.FormatInt(generation.Load(), 10))); err != nil {
++						t.Error(err)
++						return
++					}
++				case 2:
++					g := current.Load()
++					if c, err := g.DialContext(context.Background(), m); err == nil {
++						_ = c.Close()
++					}
++					_, _ = g.MarshalJSON()
++				}
++			}
++		}(lane)
++	}
++	wg.Wait()
++	tunnel.UpdateProxies(nil, map[string]P.ProxyProvider{"owner": owner})
++	_ = owner.Close()
++	if _, err := current.Load().DialContext(context.Background(), m); err == nil {
++		t.Fatal("closed runtime admitted work")
++	}
++}
++
++type runtimeL3Proxy struct {
++	C.Proxy
++	got   C.Metadata
++	calls int
++}
++
++func (p *runtimeL3Proxy) IsL3Protocol(*C.Metadata) bool { return true }
++func (p *runtimeL3Proxy) DialContext(_ context.Context, m *C.Metadata) (C.Conn, error) {
++	p.got = *m
++	p.calls++
++	return nil, fmt.Errorf("controlled dial")
++}
++
++type runtimeDNSResolver struct {
++	resolver.Resolver
++	calls int
++}
++
++func (r *runtimeDNSResolver) Invalid() bool { return true }
++func (r *runtimeDNSResolver) LookupIP(context.Context, string) ([]netip.Addr, error) {
++	r.calls++
++	return []netip.Addr{netip.MustParseAddr("192.0.2.123")}, nil
++}
++func (r *runtimeDNSResolver) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
++	return r.LookupIP(ctx, host)
++}
++func (r *runtimeDNSResolver) LookupIPv6(ctx context.Context, host string) ([]netip.Addr, error) {
++	return r.LookupIP(ctx, host)
++}
++func TestLeastLoadRuntimeDNSL3FallbackPinsResolverRoute(t *testing.T) {
++	for _, nested := range []bool{false, true} {
++		t.Run(strconv.FormatBool(nested), func(t *testing.T) {
++			leaf := &runtimeL3Proxy{Proxy: adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "l3"}))}
++			proxies := map[string]C.Proxy{"l3": leaf, "COMPATIBLE": adapter.NewProxy(outbound.NewCompatible())}
++			providers := map[string]P.ProxyProvider{}
++			m := runtimeNativeMap("native", "http://probe.invalid")
++			m["fallback"] = "l3"
++			g, err := outboundgroup.ParseProxyGroup(m, proxies, providers, nil, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer g.Close()
++			var target C.ProxyAdapter = g
++			if nested {
++				proxies["native"] = adapter.NewProxy(g)
++				parent, err := outboundgroup.ParseProxyGroup(map[string]any{"name": "parent", "type": "select", "proxies": []string{"native"}}, proxies, providers, nil, nil)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer parent.Close()
++				target = parent
++			}
++			r := &runtimeDNSResolver{}
++			_, _ = tunnel.NewDNSDialer(r, target, "").DialContext(context.Background(), "tcp", "dns.example.invalid:443")
++			if leaf.calls != 1 || r.calls != 1 || leaf.got.Host != "" || leaf.got.DstIP != netip.MustParseAddr("192.0.2.123") {
++				t.Fatalf("DNS contract calls=%d lookups=%d metadata=%+v", leaf.calls, r.calls, leaf.got)
++			}
++		})
++	}
++}
++
++func TestLeastLoadRuntimeDNSLegacyRoundRobinParentAdvancesOnce(t *testing.T) {
++	nativeLeaf := &runtimeL3Proxy{Proxy: adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "native-leaf"}))}
++	sibling := &runtimeL3Proxy{Proxy: adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "sibling"}))}
++	proxies := map[string]C.Proxy{"native-leaf": nativeLeaf, "sibling": sibling, "COMPATIBLE": adapter.NewProxy(outbound.NewCompatible())}
++	providers := map[string]P.ProxyProvider{}
++	mapping := runtimeNativeMap("native", "http://probe.invalid")
++	mapping["fallback"] = "native-leaf"
++	native, err := outboundgroup.ParseProxyGroup(mapping, proxies, providers, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer native.Close()
++	proxies["native"] = adapter.NewProxy(native)
++	parent, err := outboundgroup.ParseProxyGroup(map[string]any{"name": "parent", "type": "load-balance", "strategy": "round-robin", "proxies": []string{"native", "sibling"}}, proxies, providers, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() {
++		_ = parent.Close()
++		for _, owner := range providers {
++			_ = owner.(interface{ Close() error }).Close()
++		}
++	}()
++	for range 2 {
++		_, _ = tunnel.NewDNSDialer(&runtimeDNSResolver{}, parent, "").DialContext(context.Background(), "tcp", "dns.invalid:443")
++	}
++	if nativeLeaf.calls != 1 || sibling.calls != 1 {
++		t.Fatalf("legacy parent advanced incorrectly: native=%d sibling=%d", nativeLeaf.calls, sibling.calls)
++	}
++}
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index f313a11..69e6ab4 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -231,9 +231,28 @@ func RuleProviders() map[string]P.RuleProvider {
+ func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) {
+ 	configMux.Lock()
+ 	previous := providers
++	previousProxies := proxies
+ 	proxies = newProxies
+ 	providers = newProviders
+ 	configMux.Unlock()
++	// A group may disappear while its providers survive. Close its leases before
++	// retiring providers; checking only the provider map would leak that policy.
++	for _, old := range previousProxies {
++		group, ok := old.Adapter().(interface{ CloseLeastLoad() error })
++		if !ok {
++			continue
++		}
++		retained := false
++		for _, current := range newProxies {
++			if current.Adapter() == old.Adapter() {
++				retained = true
++				break
++			}
++		}
++		if !retained {
++			_ = group.CloseLeastLoad()
++		}
++	}
+ 	// Close after publishing, outside configMux: cancellation can finish dials
+ 	// that need the tunnel lock. Retained provider instances keep their checks.
+ 	for _, old := range previous {

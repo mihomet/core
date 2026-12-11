@@ -1,9 +1,9 @@
 # Xray leastLoad: next downstream core stage
 
-Status: step 1's pure mathematical model and step 2's opt-in observer are
-implemented and verified in the candidate patch. There is no registered
-least-load strategy or advertised capability. Runtime routing, fallback and
-application integration remain gated below. No app
+Status: the pure model, opt-in observer and native least-load runtime are
+implemented and verified locally in the candidate patch. The runtime uses an
+explicit bounded-burst native policy; imported-Xray measurement equivalence,
+capability negotiation and application integration remain gated below. No app
 converter, subscription, core pin or release changes belong to this stage.
 
 ## Pinned reference and evidence
@@ -99,8 +99,8 @@ requests GC; that does not give a new group explicit cancellation automatically.
 Step 2 below adds explicit retirement and cancellation to these paths. Future
 runtime registration must preserve that tested reload contract.
 
-`config/utils.go:proxyGroupsDagSort` currently builds and traverses only
-`GroupCommonOption.Proxies`. A new runtime fallback to a group must participate
+In pinned upstream, `config/utils.go:proxyGroupsDagSort` builds and traverses
+only `GroupCommonOption.Proxies`. A runtime fallback to a group must participate
 in graph construction, topological traversal and cycle reporting, not just the
 parser lookup. Forward references, self-cycles and mixed member/fallback cycles
 must work correctly. Keep fallback separate from the candidate pool so its
@@ -192,6 +192,33 @@ match a fresh canonical-patch application. The
 the finite mapping, numerical bounds, exact commands/results, patch hash and
 remaining gates. Runtime strategy, fallback graph, capability and all
 Android/client/release work remain in steps 3–5.
+
+## Step 3 checkpoint (2026-12-12)
+
+`type: load-balance`, `strategy: least-load` now invokes the accepted model and
+provider observer from real TCP/UDP admission paths. The native `least-load`
+settings map is strict and explicitly selects bounded-burst. Costs, expected,
+baselines, max-rtt and a distinct failure-ratio field retain the model semantics.
+A uniform per-connection draw selects only the eligible pool. Empty/failed
+observations use the separate explicit fallback or return an error; filtered
+empty lists never manufacture COMPATIBLE. Existing strategy defaults remain.
+
+Fallback participates in every graph phase, with forward/cyclic/unknown and
+duplicate-reference tests. One configuration owns conservative numerical
+registration/sample/provider budgets; refresh cannot publish a new membership
+with the old observer generation. Group removal closes leases even with a
+retained provider; partial parse, reload and shutdown have explicit cleanup.
+DNS route preflight pins the selected route so L3 resolver handling and dial
+agree, including nested groups and legacy parent advancement.
+
+All affected ordinary packages, focused race, vet and pinned Xray math
+reference passed. Final DNS changes additionally passed focused ordinary,
+repeated race and vet on clean final-patch archives. The prior 192,906-byte
+patch remains byte-for-byte; 50 unique patched paths match the final source.
+The [runtime verification record](least-load-runtime-verification.md) records
+the native schema, limits, exact commands/results, final hash and test scope.
+Steps 4–5 remain open: capability negotiation, exact imported Xray contract,
+converter/client integration, full-core/API26/ABI/VPN/TProxy and release gates.
 
 ## Acceptance tests
 
