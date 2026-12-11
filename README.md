@@ -25,12 +25,22 @@ initialization can therefore delay initial controller availability; logs remain
 available through the core process output. API-driven config reloads retain
 the upstream execution path.
 
+The candidate patch also adds optional Xray-compatible REALITY ML-DSA-65 server
+verification through `reality-opts.mldsa65-verify`. When configured, the
+signature in the first certificate extension is checked against the authenticated
+ClientHello/ServerHello transcript. A missing or invalid signature cannot mark
+the connection as authenticated, and the option requires the existing X25519
+`public-key`. Omitting the option preserves current behavior. This is not yet a
+released capability and must remain gated in Mihomet's converter until both
+bundled and root-updatable cores advertise support.
+
 Patch idea credited to [Tropa](https://github.com/nvsbunny/tropa)
 (`tools/mihomo-android-nonroot.patch` @ v0.2.5), adapted for mihomo v1.19.33 (the TUN change). Controller startup ordering is a Mihomet fix.
 
 ## Layout
 
-- `core-patch/mihomo-android-nonroot.patch` — non-root TUN and controller readiness patches (GPL-3.0)
+- `core-patch/mihomo-android-nonroot.patch` — Android non-root TUN, controller readiness, and candidate REALITY ML-DSA-65 verification patch (GPL-3.0)
+- `docs/xray-runtime-compatibility-plan.md` — compatibility roadmap and current verification checkpoint
 - `core-build/build-core.sh` — reproducible build: clones mihomo at the pinned
   tag, applies the patch, cross-compiles for arm64-v8a / armeabi-v7a / x86_64
   via the Android NDK (targeting android-26 — Mihomet's minSdk), prints sha256
@@ -44,7 +54,10 @@ ANDROID_NDK_HOME=/path/to/ndk ./core-build/build-core.sh
 ```
 
 Requires Docker (golang:1.26) and the Android NDK. The GitHub Actions
-workflow builds the same artifacts on tag push (`core-*`).
+workflow builds the same artifacts on tag push (`core-*`). The ML-DSA patch
+uses Cloudflare CIRCL v1.6.3 (pinned through the upstream patch's `go.mod` and
+`go.sum`) and raises the module's Go directive to 1.22.0; the production build
+image remains Go 1.26.
 
 ## License
 
