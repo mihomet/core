@@ -1,8 +1,9 @@
 # Xray leastLoad: next downstream core stage
 
-Status: step 1's pure mathematical model is implemented in the candidate patch;
-there is no registered least-load strategy or advertised capability. Observer,
-routing, fallback and application integration remain gated below. No app
+Status: step 1's pure mathematical model and step 2's opt-in observer are
+implemented and verified in the candidate patch. There is no registered
+least-load strategy or advertised capability. Runtime routing, fallback and
+application integration remain gated below. No app
 converter, subscription, core pin or release changes belong to this stage.
 
 ## Pinned reference and evidence
@@ -92,10 +93,11 @@ Direct `connectivity` probes and override APIs remain unsupported until their
 VPN/TProxy routing and capability contracts are designed and tested.
 
 Do not introduce a group-owned background loop relying on an uncalled Close.
-`tunnel.UpdateProxies` only replaces maps under a mutex. Existing provider
-wrappers close health checks through their finalizers, and ApplyConfig requests
-GC; a new group's lifetime does not gain explicit cancellation automatically.
-Any additional observer work must have demonstrable cancellation on reload.
+In pinned upstream, `tunnel.UpdateProxies` only replaces maps under a mutex.
+Provider wrappers close health checks through their finalizers, and ApplyConfig
+requests GC; that does not give a new group explicit cancellation automatically.
+Step 2 below adds explicit retirement and cancellation to these paths. Future
+runtime registration must preserve that tested reload contract.
 
 `config/utils.go:proxyGroupsDagSort` currently builds and traverses only
 `GroupCommonOption.Proxies`. A new runtime fallback to a group must participate
@@ -161,9 +163,35 @@ stop at the first matching rule. This is a model input contract, not a newly
 exposed configuration parser or runtime compatibility claim.
 
 The [step 1 verification record](least-load-model-verification.md) records exact
-commands, fixture counts, coverage and results. Steps 2–5, including the observer
-contract, bounded lifecycle, graph/fallback handling, capabilities and all
-Android/client/release gates, remain open.
+commands, fixture counts, coverage and results. The observer contract and
+bounded lifecycle were the next checkpoint, recorded below. Graph/fallback
+handling, capabilities and all Android/client/release gates remain open in
+steps 3–5.
+
+## Step 2 checkpoint (2026-12-11)
+
+An internal opt-in observer is implemented in the existing provider health-check
+pipeline. It retains raw duration samples, bounded burst windows and immutable
+statistics per complete policy and provider generation. No runtime strategy or
+public parser fields call it. Ordinary/manual checks retain their own histories.
+
+The accepted `bounded-burst` policy uses Xray's initial probe, jittered burst
+period and window math, with explicit limits and one shared ten-request budget.
+Saturation and Mihomo's HTTP/TLS measurement differences prevent an unrestricted
+exact-Xray claim. Unsupported methods, connectivity and unified-delay policies
+fail registration. Lazy wakeup, refresh, cancellation, saturated-round queue replacement and
+reload teardown pass deterministic and concurrent tests. Legacy URLTest,
+expected-status, histories, alive and unified-delay behavior have regression
+coverage. Retired providers are explicitly closed on reload/shutdown.
+
+The final observer runner passed focused tests, race and vet, then the real
+pinned Xray statistics/scheduler/Observer.createResult reference checks.
+The previous 94,983-byte patch remains an exact prefix; all 37 patched paths
+match a fresh canonical-patch application. The
+[observer verification record](least-load-observer-verification.md) records
+the finite mapping, numerical bounds, exact commands/results, patch hash and
+remaining gates. Runtime strategy, fallback graph, capability and all
+Android/client/release work remain in steps 3–5.
 
 ## Acceptance tests
 

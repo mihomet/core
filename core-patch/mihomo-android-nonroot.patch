@@ -1710,3 +1710,3371 @@ index 0000000..8a6c0f3
 +    {"name": "failure_filter_precedes_weight_scaling","config": {"tolerance": 0.5,"costs": [{"match": "cost9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999","regexp": false,"value": 0}]},"candidates": ["cost9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999"],"observations": [{"tag": "cost9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999","alive": true,"delayMillis": 0,"stats": {"all": 10,"fail": 9,"averageNs": 0,"deviationNs": 1000000}}],"want": []}
 +  ]
 +}
+diff --git a/adapter/adapter.go b/adapter/adapter.go
+index 422232b..fbcfb5b 100644
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -199,8 +199,31 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
+ 
+ 	}()
+ 
+-	unifiedDelay := UnifiedDelay.Load()
++	duration, satisfied, err := p.urlTest(ctx, url, expectedStatus, UnifiedDelay.Load(), 30*time.Second)
++	if err != nil {
++		return 0, err
++	}
++	t = uint16(duration / time.Millisecond)
++	if t == 0 {
++		t = 1
++	}
++	return
++}
++
++// URLTestRaw is an opt-in HEAD probe with a caller-owned deadline and no legacy
++// delay-history writes. Unified-delay is explicitly off for this measurement.
++func (p *Proxy) URLTestRaw(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (time.Duration, error) {
++	if _, ok := ctx.Deadline(); !ok {
++		return 0, fmt.Errorf("raw health probe requires a deadline")
++	}
++	duration, satisfied, err := p.urlTest(ctx, url, expectedStatus, false, 0)
++	if err == nil && !satisfied {
++		err = fmt.Errorf("raw health probe returned an unexpected HTTP status")
++	}
++	return duration, err
++}
+ 
++func (p *Proxy) urlTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16], unifiedDelay bool, clientTimeout time.Duration) (duration time.Duration, satisfied bool, err error) {
+ 	addr, err := urlToMetadata(url)
+ 	if err != nil {
+ 		return
+@@ -211,8 +234,17 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
+ 	if err != nil {
+ 		return
+ 	}
+-	defer func() {
++	closed := make(chan struct{})
++	stop := context.AfterFunc(ctx, func() {
+ 		_ = instance.Close()
++		close(closed)
++	})
++	defer func() {
++		if stop() {
++			_ = instance.Close()
++		} else {
++			<-closed // Join a running cancellation callback before returning.
++		}
+ 	}()
+ 
+ 	req, err := http.NewRequest(http.MethodHead, url, nil)
+@@ -238,8 +270,11 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
+ 		TLSClientConfig:       tlsConfig,
+ 	}
+ 
++	if clientTimeout == 0 {
++		transport.MaxResponseHeaderBytes = 32 << 10
++	}
+ 	client := http.Client{
+-		Timeout:   30 * time.Second,
++		Timeout:   clientTimeout,
+ 		Transport: transport,
+ 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+ 			return http.ErrUseLastResponse
+@@ -274,13 +309,7 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
+ 	}
+ 
+ 	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))
+-	t = uint16(time.Since(start) / time.Millisecond)
+-	if t == 0 {
+-		// a zero delay means a failed test to callers, so report a test
+-		// that completed in under a millisecond as 1 ms
+-		t = 1
+-	}
+-	return
++	return time.Since(start), satisfied, nil
+ }
+ 
+ func NewProxy(adapter C.ProxyAdapter) *Proxy {
+diff --git a/adapter/healthcheck_raw_test.go b/adapter/healthcheck_raw_test.go
+new file mode 100644
+index 0000000..3f8667e
+--- /dev/null
++++ b/adapter/healthcheck_raw_test.go
+@@ -0,0 +1,210 @@
++package adapter_test
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++func TestHealthCheckRawPreservesLegacyHistoryAndExplicitUnifiedPolicy(t *testing.T) {
++	var requests atomic.Int32
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		requests.Add(1)
++		if r.Method != http.MethodHead {
++			t.Errorf("method=%s", r.Method)
++		}
++		w.WriteHeader(204)
++	}))
++	defer server.Close()
++	proxy := adapter.NewProxy(outbound.NewDirect())
++	oldUnified := adapter.UnifiedDelay.Load()
++	adapter.UnifiedDelay.Store(true)
++	defer adapter.UnifiedDelay.Store(oldUnified)
++	expected, _ := utils.NewUnsignedRanges[uint16]("204")
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	before := time.Now()
++	rtt, err := proxy.URLTestRaw(ctx, server.URL, expected)
++	if err != nil || rtt <= 0 || rtt > time.Since(before) {
++		t.Fatalf("raw duration=%v err=%v", rtt, err)
++	}
++	if requests.Load() != 1 {
++		t.Fatal("raw HEAD adopted global unified-delay's second request")
++	}
++	if len(proxy.DelayHistory()) != 0 || len(proxy.ExtraDelayHistories()) != 0 {
++		t.Fatal("raw observation polluted manual/legacy history")
++	}
++	wrong, _ := utils.NewUnsignedRanges[uint16]("200")
++	if _, err := proxy.URLTestRaw(ctx, server.URL, wrong); err == nil {
++		t.Fatal("raw status policy not enforced")
++	}
++	beforeUnified := requests.Load()
++	if delay, err := proxy.URLTest(ctx, server.URL, expected); err != nil || delay == 0 {
++		t.Fatalf("legacy unified success: %d / %v", delay, err)
++	}
++	if requests.Load() != beforeUnified+2 || !proxy.AliveForTestUrl(server.URL) {
++		t.Fatal("legacy unified-delay lost its second HEAD or alive state")
++	}
++	adapter.UnifiedDelay.Store(false)
++	if delay, err := proxy.URLTest(ctx, server.URL, wrong); err != nil || delay == 0 {
++		t.Fatalf("legacy mismatch behavior changed: %d / %v", delay, err)
++	}
++	if len(proxy.DelayHistory()) != 2 || proxy.AliveForTestUrl(server.URL) {
++		t.Fatal("legacy per-URL history/status behavior changed")
++	}
++	if !proxy.AliveForTestUrl("http://untested.invalid") {
++		t.Fatal("legacy status mismatch changed global alive")
++	}
++	badURL := "ftp://unsupported.invalid"
++	if _, err := proxy.URLTest(ctx, badURL, nil); err == nil {
++		t.Fatal("legacy request error lost")
++	}
++	if len(proxy.DelayHistory()) != 3 || proxy.AliveForTestUrl("http://untested.invalid") || proxy.LastDelayForTestUrl(badURL) != 0xffff {
++		t.Fatal("legacy error changed failure/history/global alive semantics")
++	}
++}
++
++func TestHealthCheckRawCancellationAndBounds(t *testing.T) {
++	started, finished := make(chan struct{}), make(chan struct{})
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { close(started); <-r.Context().Done(); close(finished) }))
++	defer server.Close()
++	proxy := adapter.NewProxy(outbound.NewDirect())
++	if _, err := proxy.URLTestRaw(context.Background(), server.URL, nil); err == nil {
++		t.Fatal("deadline-free probe accepted")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	done := make(chan error, 1)
++	go func() { _, err := proxy.URLTestRaw(ctx, server.URL, nil); done <- err }()
++	select {
++	case <-started:
++	case <-time.After(5 * time.Second):
++		t.Fatal("HEAD did not start")
++	}
++	cancel()
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("canceled probe succeeded")
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("probe did not cancel")
++	}
++	select {
++	case <-finished:
++	case <-time.After(5 * time.Second):
++		t.Fatal("socket remained open after cancel")
++	}
++	if len(proxy.DelayHistory()) != 0 {
++		t.Fatal("canceled raw request wrote legacy history")
++	}
++}
++
++func TestHealthCheckRawHeaderLimitIsSeparateFromLegacy(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.Header().Set("X-Large", strings.Repeat("x", 40<<10))
++		w.WriteHeader(204)
++	}))
++	defer server.Close()
++	proxy := adapter.NewProxy(outbound.NewDirect())
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	if _, err := proxy.URLTestRaw(ctx, server.URL, nil); err == nil {
++		t.Fatal("raw response header budget not enforced")
++	}
++	if _, err := proxy.URLTest(ctx, server.URL, nil); err != nil {
++		t.Fatalf("legacy transport acquired raw-only limits: %v", err)
++	}
++}
++
++func TestHealthCheckLegacyUnifiedFailureKeepsFirstResponse(t *testing.T) {
++	var calls atomic.Int32
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if calls.Add(1) == 2 {
++			conn, _, err := w.(http.Hijacker).Hijack()
++			if err != nil {
++				t.Error(err)
++				return
++			}
++			_ = conn.Close()
++			return
++		}
++		w.WriteHeader(204)
++	}))
++	defer server.Close()
++	old := adapter.UnifiedDelay.Load()
++	adapter.UnifiedDelay.Store(true)
++	defer adapter.UnifiedDelay.Store(old)
++	proxy := adapter.NewProxy(outbound.NewDirect())
++	expected, _ := utils.NewUnsignedRanges[uint16]("204")
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	if delay, err := proxy.URLTest(ctx, server.URL, expected); err != nil || delay == 0 {
++		t.Fatalf("second-request failure discarded first success: %d / %v", delay, err)
++	}
++	if calls.Load() != 2 || len(proxy.DelayHistory()) != 1 || !proxy.AliveForTestUrl(server.URL) {
++		t.Fatal("legacy unified failure changed request count/history/alive")
++	}
++}
++
++func TestHealthCheckRawAnyStatusMatchesPinnedHEAD(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }))
++	defer server.Close()
++	proxy := adapter.NewProxy(outbound.NewDirect())
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	if rtt, err := proxy.URLTestRaw(ctx, server.URL, nil); err != nil || rtt <= 0 {
++		t.Fatalf("any-status HEAD differs from pinned Xray: %v / %v", rtt, err)
++	}
++}
++
++type cancelDialProbeAdapter struct {
++	C.ProxyAdapter
++	started, finished chan struct{}
++}
++
++func (a cancelDialProbeAdapter) DialContext(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
++	close(a.started)
++	<-ctx.Done()
++	close(a.finished)
++	return nil, ctx.Err()
++}
++func TestHealthCheckRawCancellationDuringProxyDial(t *testing.T) {
++	dial := cancelDialProbeAdapter{outbound.NewDirect(), make(chan struct{}), make(chan struct{})}
++	proxy := adapter.NewProxy(dial)
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	done := make(chan error, 1)
++	go func() { _, err := proxy.URLTestRaw(ctx, "http://probe.invalid", nil); done <- err }()
++	select {
++	case <-dial.started:
++	case <-time.After(5 * time.Second):
++		t.Fatal("proxy dial did not start")
++	}
++	cancel()
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("canceled proxy dial succeeded")
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("raw probe left its proxy dial running")
++	}
++	select {
++	case <-dial.finished:
++	default:
++		t.Fatal("raw probe returned before dial completion")
++	}
++	if len(proxy.DelayHistory()) != 0 || len(proxy.ExtraDelayHistories()) != 0 {
++		t.Fatal("canceled dial polluted legacy history")
++	}
++}
+diff --git a/adapter/outboundgroup/leastload_snapshot.go b/adapter/outboundgroup/leastload_snapshot.go
+new file mode 100644
+index 0000000..282013f
+--- /dev/null
++++ b/adapter/outboundgroup/leastload_snapshot.go
+@@ -0,0 +1,16 @@
++package outboundgroup
++
++import "github.com/metacubex/mihomo/adapter/provider"
++
++// Conversion copies statistics; the model never reads mutable observer storage.
++func leastLoadObservations(snapshots []provider.LeastLoadSnapshot) []leastLoadObservation {
++	observations := make([]leastLoadObservation, 0, len(snapshots))
++	for _, snapshot := range snapshots {
++		stats := snapshot.Statistics
++		observations = append(observations, leastLoadObservation{
++			tag: snapshot.Proxy.Name(), alive: snapshot.Alive, delayMillis: snapshot.DelayMillis,
++			stats: &leastLoadStats{int64(stats.All), int64(stats.Fail), stats.Average, stats.Deviation},
++		})
++	}
++	return observations
++}
+diff --git a/adapter/outboundgroup/leastload_snapshot_test.go b/adapter/outboundgroup/leastload_snapshot_test.go
+new file mode 100644
+index 0000000..454834a
+--- /dev/null
++++ b/adapter/outboundgroup/leastload_snapshot_test.go
+@@ -0,0 +1,30 @@
++package outboundgroup
++
++import (
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/adapter/provider"
++)
++
++func TestLeastLoadObserverSnapshotModelCopiesStatistics(t *testing.T) {
++	proxy := adapter.NewProxy(outbound.NewDirect())
++	snapshots := []provider.LeastLoadSnapshot{{Proxy: proxy, Generation: 7, Alive: true, DelayMillis: 0,
++		Statistics: provider.LeastLoadStatistics{All: 3, Fail: 1, Average: 500005, Deviation: 400004}}}
++	observations := leastLoadObservations(snapshots)
++	snapshots[0].Statistics.Average = -1
++	snapshots[0].Statistics.Deviation = -1
++	if observations[0].stats.average != 500005*time.Nanosecond || observations[0].stats.deviation != 400004*time.Nanosecond {
++		t.Fatal("model aliases observer storage")
++	}
++	model, err := newLeastLoadModel(leastLoadSettings{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	pool, err := model.pool([]string{proxy.Name()}, observations)
++	if err != nil || len(pool) != 1 || pool[0].deviationCost != 400004 {
++		t.Fatalf("raw snapshot was rounded or rejected: %+v / %v", pool, err)
++	}
++}
+diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
+index 822a00d..1da7b34 100644
+--- a/adapter/provider/healthcheck.go
++++ b/adapter/provider/healthcheck.go
+@@ -2,6 +2,7 @@ package provider
+ 
+ import (
+ 	"context"
++	"math/rand"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -27,42 +28,160 @@ type extraOption struct {
+ }
+ 
+ type HealthCheck struct {
+-	ctx            context.Context
+-	ctxCancel      context.CancelFunc
+-	url            string
+-	extra          map[string]*extraOption
+-	mu             sync.Mutex
+-	proxies        []C.Proxy
+-	interval       time.Duration
+-	lazy           bool
+-	expectedStatus utils.IntRanges[uint16]
+-	lastTouch      atomic.TypedValue[time.Time]
+-	singleDo       *singledo.Single[struct{}]
+-	timeout        time.Duration
++	ctx             context.Context
++	ctxCancel       context.CancelFunc
++	url             string
++	extra           map[string]*extraOption
++	mu              sync.Mutex
++	proxies         []C.Proxy
++	interval        time.Duration
++	lazy            bool
++	expectedStatus  utils.IntRanges[uint16]
++	lastTouch       atomic.TypedValue[time.Time]
++	singleDo        *singledo.Single[struct{}]
++	timeout         time.Duration
++	clock           healthClock
++	jitter          func(time.Duration) time.Duration
++	wake            chan struct{}
++	slots           chan struct{}
++	wg              sync.WaitGroup
++	refreshMu       sync.Mutex
++	closed          bool
++	initialized     bool
++	started         bool
++	timer           healthTimer
++	nextLegacy      time.Time
++	legacyRequested bool
++	legacyRunning   bool
++	generation      uint64
++	registrations   int
++	observers       map[leastLoadPolicyKey]*leastLoadObserverState
++}
++
++func (hc *HealthCheck) start() {
++	hc.mu.Lock()
++	defer hc.mu.Unlock()
++	hc.initialized = true
++	hc.startLocked()
++}
++
++func (hc *HealthCheck) startLocked() {
++	if hc.closed || !hc.initialized || hc.started || (hc.interval == 0 && len(hc.observers) == 0) {
++		return
++	}
++	hc.started = true
++	hc.wg.Add(1)
++	go func() {
++		defer hc.wg.Done()
++		hc.process()
++	}()
++}
++
++func (hc *HealthCheck) notify() {
++	select {
++	case hc.wake <- struct{}{}:
++	default:
++	}
++}
++
++func setHealthDeadline(next *time.Time, candidate time.Time) {
++	if next.IsZero() || candidate.Before(*next) {
++		*next = candidate
++	}
+ }
+ 
+ func (hc *HealthCheck) process() {
+-	ticker := time.NewTicker(hc.interval)
+-	go hc.check()
+ 	for {
++		hc.mu.Lock()
++		if hc.closed {
++			hc.mu.Unlock()
++			return
++		}
++		now := hc.clock.Now()
++		var deadline time.Time
++		hc.scheduleLegacy(now, &deadline)
++		hc.scheduleLeastLoad(now, &deadline)
++		var timer healthTimer
++		var timerC <-chan time.Time
++		if !deadline.IsZero() {
++			timer = hc.clock.NewTimerAt(deadline)
++			timerC = timer.C()
++		}
++		hc.timer = timer
++		hc.mu.Unlock()
+ 		select {
+-		case <-ticker.C:
+-			lastTouch := hc.lastTouch.Load()
+-			since := time.Since(lastTouch)
+-			if !hc.lazy || since < hc.interval {
+-				hc.check()
+-			} else {
+-				log.Debugln("Skip once health check because we are lazy")
+-			}
+ 		case <-hc.ctx.Done():
+-			ticker.Stop()
+-			return
++		case <-hc.wake:
++		case <-timerC:
++		}
++		hc.mu.Lock()
++		if timer != nil {
++			timer.Stop()
+ 		}
++		hc.timer = nil
++		hc.mu.Unlock()
++	}
++}
++
++func (hc *HealthCheck) scheduleLegacy(now time.Time, deadline *time.Time) {
++	if hc.interval > 0 {
++		if hc.nextLegacy.IsZero() {
++			hc.nextLegacy = now.Add(hc.interval)
++			hc.legacyRequested = true
++		}
++		if !now.Before(hc.nextLegacy) {
++			hc.nextLegacy = now.Add(hc.interval - now.Sub(hc.nextLegacy)%hc.interval)
++			if !hc.lazy || now.Sub(hc.lastTouch.Load()) < hc.interval {
++				hc.legacyRequested = true
++			}
++		}
++		setHealthDeadline(deadline, hc.nextLegacy)
++	}
++	if hc.legacyRequested && !hc.legacyRunning {
++		hc.legacyRequested, hc.legacyRunning = false, true
++		hc.wg.Add(1)
++		go func() {
++			defer hc.wg.Done()
++			hc.check()
++			hc.mu.Lock()
++			hc.legacyRunning = false
++			hc.mu.Unlock()
++			hc.notify()
++		}()
+ 	}
+ }
+ 
+ func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+-	hc.proxies = proxies
++	hc.refreshMu.Lock()
++	defer hc.refreshMu.Unlock()
++	hc.mu.Lock()
++	if hc.closed {
++		hc.mu.Unlock()
++		return
++	}
++	hc.proxies = append([]C.Proxy(nil), proxies...)
++	hc.generation++
++	oldStreams := make([]*leastLoadStream, 0, len(hc.observers))
++	for _, state := range hc.observers {
++		oldStreams = append(oldStreams, state.stream)
++		state.stream.cancel()
++		state.err = hc.resetLeastLoadStream(state)
++	}
++	if hc.initialized && hc.interval > 0 {
++		hc.legacyRequested = true
++	}
++	hc.stopTimerLocked()
++	hc.mu.Unlock()
++	hc.notify()
++	for _, stream := range oldStreams {
++		stream.wg.Wait()
++	}
++}
++
++func (hc *HealthCheck) stopTimerLocked() {
++	if hc.timer != nil {
++		hc.timer.Stop()
++	}
+ }
+ 
+ func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
+@@ -73,7 +192,14 @@ func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.
+ 	}
+ 
+ 	hc.mu.Lock()
+-	defer hc.mu.Unlock()
++	defer func() {
++		hc.startLocked()
++		hc.notify()
++		hc.mu.Unlock()
++	}()
++	if hc.closed {
++		return
++	}
+ 
+ 	// if the provider has not set up health checks, then modify it to be the same as the group's interval
+ 	if hc.interval == 0 {
+@@ -113,19 +239,45 @@ func splitAndAddFiltersToExtra(filter string, option *extraOption) {
+ }
+ 
+ func (hc *HealthCheck) auto() bool {
+-	return hc.interval != 0
++	hc.mu.Lock()
++	defer hc.mu.Unlock()
++	return hc.interval != 0 && !hc.closed
+ }
+ 
+ func (hc *HealthCheck) touch() {
+-	hc.lastTouch.Store(time.Now())
++	hc.mu.Lock()
++	defer hc.mu.Unlock()
++	if hc.closed {
++		return
++	}
++	hc.lastTouch.Store(hc.clock.Now())
++	for _, state := range hc.observers {
++		hc.touchLeastLoad(state)
++	}
+ }
+ 
+ func (hc *HealthCheck) check() {
+-	if len(hc.proxies) == 0 {
++	hc.mu.Lock()
++	if hc.closed || len(hc.proxies) == 0 {
++		hc.mu.Unlock()
+ 		return
+ 	}
++	hc.wg.Add(1)
++	hc.mu.Unlock()
++	defer hc.wg.Done()
+ 
+ 	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
++		hc.mu.Lock()
++		proxies := append([]C.Proxy(nil), hc.proxies...)
++		extra := make(map[string]*extraOption, len(hc.extra))
++		for url, option := range hc.extra {
++			copy := &extraOption{expectedStatus: append(utils.IntRanges[uint16](nil), option.expectedStatus...), filters: map[string]struct{}{}}
++			for filter := range option.filters {
++				copy.filters[filter] = struct{}{}
++			}
++			extra[url] = copy
++		}
++		hc.mu.Unlock()
+ 		id := utils.NewUUIDV4().String()
+ 		log.Debugln("Start New Health Checking {%s}", id)
+ 		b := new(errgroup.Group)
+@@ -133,12 +285,12 @@ func (hc *HealthCheck) check() {
+ 
+ 		// execute default health check
+ 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
+-		hc.execute(b, hc.url, id, option)
++		hc.execute(b, proxies, hc.url, id, option)
+ 
+ 		// execute extra health check
+-		if len(hc.extra) != 0 {
+-			for url, option := range hc.extra {
+-				hc.execute(b, url, id, option)
++		if len(extra) != 0 {
++			for url, option := range extra {
++				hc.execute(b, proxies, url, id, option)
+ 			}
+ 		}
+ 		_ = b.Wait()
+@@ -147,7 +299,7 @@ func (hc *HealthCheck) check() {
+ 	})
+ }
+ 
+-func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption) {
++func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid string, option *extraOption) {
+ 	url = strings.TrimSpace(url)
+ 	if len(url) == 0 {
+ 		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
+@@ -168,7 +320,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+ 		}
+ 	}
+ 
+-	for _, proxy := range hc.proxies {
++	for _, proxy := range proxies {
+ 		// skip proxies that do not require health check
+ 		if filterReg != nil {
+ 			if match, _ := filterReg.MatchString(proxy.Name()); !match {
+@@ -178,6 +330,15 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+ 
+ 		p := proxy
+ 		b.Go(func() error {
++			select {
++			case hc.slots <- struct{}{}:
++			case <-hc.ctx.Done():
++				return nil
++			}
++			defer func() { <-hc.slots; hc.notify() }()
++			if hc.ctx.Err() != nil {
++				return nil
++			}
+ 			ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
+ 			defer cancel()
+ 			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
+@@ -189,7 +350,21 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+ }
+ 
+ func (hc *HealthCheck) close() {
+-	hc.ctxCancel()
++	hc.mu.Lock()
++	if !hc.closed {
++		hc.closed = true
++		hc.ctxCancel()
++		hc.stopTimerLocked()
++		for _, state := range hc.observers {
++			state.closed = true
++			state.stream.cancel()
++			state.stream.nodes, state.stream.events = nil, nil
++		}
++		hc.observers = nil
++		hc.proxies = nil
++	}
++	hc.mu.Unlock()
++	hc.wg.Wait()
+ }
+ 
+ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint, lazy bool, expectedStatus utils.IntRanges[uint16]) *HealthCheck {
+@@ -205,7 +380,7 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
+ 	return &HealthCheck{
+ 		ctx:            ctx,
+ 		ctxCancel:      cancel,
+-		proxies:        proxies,
++		proxies:        append([]C.Proxy(nil), proxies...),
+ 		url:            url,
+ 		timeout:        time.Duration(timeout) * time.Millisecond,
+ 		extra:          map[string]*extraOption{},
+@@ -213,5 +388,11 @@ func NewHealthCheck(proxies []C.Proxy, url string, timeout uint, interval uint,
+ 		lazy:           lazy,
+ 		expectedStatus: expectedStatus,
+ 		singleDo:       singledo.NewSingle[struct{}](time.Second),
++		clock:          realHealthClock{},
++		jitter:         func(limit time.Duration) time.Duration { return time.Duration(rand.Int63n(int64(limit))) },
++		wake:           make(chan struct{}, 1),
++		slots:          make(chan struct{}, 10),
++		generation:     1,
++		observers:      make(map[leastLoadPolicyKey]*leastLoadObserverState),
+ 	}
+ }
+diff --git a/adapter/provider/healthcheck_clock.go b/adapter/provider/healthcheck_clock.go
+new file mode 100644
+index 0000000..fc5385a
+--- /dev/null
++++ b/adapter/provider/healthcheck_clock.go
+@@ -0,0 +1,22 @@
++package provider
++
++import "time"
++
++type healthTimer interface {
++	C() <-chan time.Time
++	Stop() bool
++}
++
++type healthClock interface {
++	Now() time.Time
++	NewTimerAt(time.Time) healthTimer
++}
++
++type realHealthClock struct{}
++type realHealthTimer struct{ *time.Timer }
++
++func (realHealthClock) Now() time.Time { return time.Now() }
++func (realHealthClock) NewTimerAt(deadline time.Time) healthTimer {
++	return realHealthTimer{time.NewTimer(max(time.Until(deadline), 0))}
++}
++func (t realHealthTimer) C() <-chan time.Time { return t.Timer.C }
+diff --git a/adapter/provider/healthcheck_lifecycle_test.go b/adapter/provider/healthcheck_lifecycle_test.go
+new file mode 100644
+index 0000000..6f2f5ad
+--- /dev/null
++++ b/adapter/provider/healthcheck_lifecycle_test.go
+@@ -0,0 +1,112 @@
++package provider
++
++import (
++	"context"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/singledo"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++func TestHealthCheckLegacyLazyCadenceAndProviderIntervalRemain(t *testing.T) {
++	proxy := &observerTestProxy{name: "legacy"}
++	hc, clock := observerHealth(t, []C.Proxy{proxy})
++	// The legacy SingleDo cache uses wall time; disable only that cache here so
++	// fake scheduler time does not depend on waiting a real second.
++	hc.singleDo = singledo.NewSingle[struct{}](0)
++	hc.url = "http://legacy.invalid"
++	hc.interval = 10 * time.Second
++	hc.lazy = true
++	hc.registerHealthCheckTask("http://other.invalid", nil, "", 1)
++	if hc.interval != 10*time.Second {
++		t.Fatal("group interval replaced provider interval")
++	}
++	hc.start()
++	waitHealth(t, clock, func() bool { return proxy.oldCalls.Load() == 2 })
++	clock.Advance(10 * time.Second)
++	waitHealth(t, clock, func() bool {
++		hc.mu.Lock()
++		defer hc.mu.Unlock()
++		return hc.nextLegacy.Equal(clock.Now().Add(10 * time.Second))
++	})
++	if proxy.oldCalls.Load() != 2 || proxy.rawCalls.Load() != 0 {
++		t.Fatal("idle legacy check added requests")
++	}
++	clock.Advance(5 * time.Second)
++	hc.touch()
++	clock.Advance(5 * time.Second)
++	waitHealth(t, clock, func() bool { return proxy.oldCalls.Load() == 4 })
++	hc.close()
++	if clock.ActiveTimers() != 0 {
++		t.Fatal("legacy timer not canceled")
++	}
++	count := proxy.oldCalls.Load()
++	hc.check()
++	hc.setProxies([]C.Proxy{proxy})
++	clock.Advance(time.Hour)
++	if proxy.oldCalls.Load() != count {
++		t.Fatal("closed legacy pipeline restarted")
++	}
++}
++
++func TestHealthCheckLegacyAndObserverShareTenInflightRequests(t *testing.T) {
++	started := make(chan struct{}, 100)
++	proxy := &observerTestProxy{name: "shared"}
++	proxy.raw = func(call rawProbeCall) (time.Duration, error) {
++		started <- struct{}{}
++		<-call.ctx.Done()
++		return 0, call.ctx.Err()
++	}
++	proxy.legacy = func(ctx context.Context) (uint16, error) { started <- struct{}{}; <-ctx.Done(); return 0, ctx.Err() }
++	proxies := make([]C.Proxy, 32)
++	for i := range proxies {
++		proxies[i] = proxy
++	}
++	hc, clock := observerHealth(t, proxies)
++	hc.url = "http://legacy.invalid"
++	hc.interval = time.Minute
++	registerTestObserver(t, hc, observerPolicy())
++	hc.start()
++	for range 10 {
++		select {
++		case <-started:
++		case <-time.After(5 * time.Second):
++			t.Fatal("shared budget did not start")
++		}
++	}
++	if proxy.peak.Load() > 10 || len(hc.slots) != 10 {
++		t.Fatal("legacy plus raw exceeded request budget")
++	}
++	hc.close()
++	if proxy.active.Load() != 0 || len(hc.slots) != 0 || clock.ActiveTimers() != 0 {
++		t.Fatal("close did not join legacy and raw work")
++	}
++}
++
++type delayedArmHealthClock struct {
++	*fakeHealthClock
++	once sync.Once
++}
++
++func (c *delayedArmHealthClock) NewTimerAt(deadline time.Time) healthTimer {
++	c.once.Do(func() { c.Advance(10 * time.Second) })
++	return c.fakeHealthClock.NewTimerAt(deadline)
++}
++func TestHealthCheckAbsoluteDeadlineSurvivesAdvanceDuringTimerArm(t *testing.T) {
++	proxy := &observerTestProxy{name: "deadline"}
++	hc, clock := observerHealth(t, []C.Proxy{proxy})
++	hc.clock = &delayedArmHealthClock{fakeHealthClock: clock}
++	hc.singleDo = singledo.NewSingle[struct{}](0)
++	hc.url = "http://legacy.invalid"
++	hc.interval = 10 * time.Second
++	hc.start()
++	waitHealth(t, clock, func() bool { return proxy.oldCalls.Load() == 2 })
++	hc.mu.Lock()
++	next := hc.nextLegacy
++	hc.mu.Unlock()
++	if !next.Equal(clock.Now().Add(10 * time.Second)) {
++		t.Fatal("late timer arm drifted the ticker anchor")
++	}
++}
+diff --git a/adapter/provider/leastload_observer.go b/adapter/provider/leastload_observer.go
+new file mode 100644
+index 0000000..cd008ca
+--- /dev/null
++++ b/adapter/provider/leastload_observer.go
+@@ -0,0 +1,194 @@
++package provider
++
++import (
++	"context"
++	"fmt"
++	"reflect"
++	"sync"
++	"time"
++
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++type rawHealthProbe interface {
++	URLTestRaw(context.Context, string, utils.IntRanges[uint16]) (time.Duration, error)
++}
++
++// LeastLoadSnapshot owns its statistics. Proxy is an identity, not a history key;
++// the generation changes on every provider refresh, including reused names.
++type LeastLoadSnapshot struct {
++	Proxy       C.Proxy
++	Generation  uint64
++	Alive       bool
++	DelayMillis int64
++	Statistics  LeastLoadStatistics
++}
++
++type leastLoadNodeWindow struct {
++	proxy  C.Proxy
++	probe  rawHealthProbe
++	window leastLoadWindow
++}
++
++type leastLoadStream struct {
++	generation  uint64
++	ctx         context.Context
++	cancel      context.CancelFunc
++	wg          sync.WaitGroup
++	nodes       []leastLoadNodeWindow
++	events      []leastLoadEvent
++	nextRound   time.Time
++	roundCtx    context.Context
++	roundCancel context.CancelFunc
++}
++
++type leastLoadObserverState struct {
++	key       leastLoadPolicyKey
++	policy    LeastLoadPolicy
++	stream    *leastLoadStream
++	refs      int
++	closed    bool
++	lastTouch time.Time
++	warm      bool
++	paused    bool
++	err       error
++	wg        sync.WaitGroup
++}
++
++// LeastLoadObserver is a registration lease. Closing the last lease cancels and
++// joins its work; provider close/reload overrides every outstanding lease.
++type LeastLoadObserver struct {
++	hc     *HealthCheck
++	state  *leastLoadObserverState
++	owner  P.ProxyProvider
++	closed bool // Protected by hc.mu, including independent duplicate leases.
++}
++
++func RegisterLeastLoadObserver(owner P.ProxyProvider, policy LeastLoadPolicy) (*LeastLoadObserver, error) {
++	provider, ok := owner.(interface{ leastLoadHealthCheck() *HealthCheck })
++	if !ok {
++		return nil, fmt.Errorf("least-load: provider has no owned health-check pipeline")
++	}
++	observer, err := provider.leastLoadHealthCheck().registerLeastLoad(policy)
++	if err == nil {
++		observer.owner = owner // Keep the wrapper/finalizer alive for this lease.
++	}
++	return observer, err
++}
++
++func (hc *HealthCheck) registerLeastLoad(policy LeastLoadPolicy) (*LeastLoadObserver, error) {
++	policy, key, err := normalizeLeastLoadPolicy(policy)
++	if err != nil {
++		return nil, err
++	}
++	hc.mu.Lock()
++	defer hc.mu.Unlock()
++	if hc.closed || hc.registrations >= LeastLoadMaxRegistrations {
++		return nil, fmt.Errorf("least-load: health check is closed or registration limit reached")
++	}
++	state := hc.observers[key]
++	if state == nil {
++		if len(hc.observers) >= LeastLoadMaxPolicies {
++			return nil, fmt.Errorf("least-load: policy limit reached")
++		}
++		state = &leastLoadObserverState{key: key, policy: policy, lastTouch: hc.clock.Now(), warm: true}
++		if err := hc.resetLeastLoadStream(state); err != nil {
++			return nil, err
++		}
++		hc.observers[key] = state
++	}
++	state.refs++
++	hc.registrations++
++	hc.startLocked()
++	hc.notify()
++	return &LeastLoadObserver{hc: hc, state: state}, nil
++}
++
++func (hc *HealthCheck) resetLeastLoadStream(state *leastLoadObserverState) error {
++	ctx, cancel := context.WithCancel(hc.ctx)
++	stream := &leastLoadStream{generation: hc.generation, ctx: ctx, cancel: cancel, nextRound: hc.clock.Now()}
++	state.stream = stream
++	state.warm, state.paused = true, false
++	if len(hc.proxies) > LeastLoadMaxNodes {
++		cancel()
++		return fmt.Errorf("least-load: node limit exceeded")
++	}
++	validity, _ := leastLoadValidity(state.policy.Interval, state.policy.Sampling)
++	stream.nodes = make([]leastLoadNodeWindow, 0, len(hc.proxies))
++	for _, proxy := range hc.proxies {
++		probe, ok := proxy.(rawHealthProbe)
++		if !ok || proxy == nil || (reflect.ValueOf(proxy).Kind() == reflect.Pointer && reflect.ValueOf(proxy).IsNil()) {
++			cancel()
++			stream.nodes = nil
++			return fmt.Errorf("least-load: proxy does not support precise deadline-owned HEAD probes")
++		}
++		stream.nodes = append(stream.nodes, leastLoadNodeWindow{proxy: proxy, probe: probe,
++			window: leastLoadWindow{samples: make([]leastLoadSample, state.policy.Sampling), validity: validity}})
++	}
++	return nil
++}
++
++func (o *LeastLoadObserver) Snapshot() ([]LeastLoadSnapshot, error) {
++	o.hc.mu.Lock()
++	defer o.hc.mu.Unlock()
++	if o.closed || o.state.closed || o.hc.closed {
++		return nil, fmt.Errorf("least-load: observation lease is closed")
++	}
++	if o.state.err != nil {
++		return nil, o.state.err
++	}
++	stream := o.state.stream
++	result := make([]LeastLoadSnapshot, 0, len(stream.nodes))
++	now := o.hc.clock.Now()
++	for _, node := range stream.nodes {
++		stats := node.window.stats(now)
++		result = append(result, LeastLoadSnapshot{node.proxy, stream.generation,
++			stats.All > stats.Fail, stats.Average.Milliseconds(), stats})
++	}
++	return result, nil
++}
++
++func (o *LeastLoadObserver) Touch() {
++	o.hc.mu.Lock()
++	defer o.hc.mu.Unlock()
++	if !o.closed && !o.state.closed && !o.hc.closed {
++		o.hc.touchLeastLoad(o.state)
++	}
++}
++
++func (hc *HealthCheck) touchLeastLoad(state *leastLoadObserverState) {
++	state.lastTouch = hc.clock.Now()
++	if state.paused {
++		state.paused, state.warm = false, true
++		state.stream.nextRound = state.lastTouch
++	}
++	hc.notify()
++}
++
++func (o *LeastLoadObserver) Close() error {
++	hc, state := o.hc, o.state
++	hc.mu.Lock()
++	if !o.closed {
++		o.closed, o.owner = true, nil
++		if !state.closed {
++			state.refs--
++			hc.registrations--
++			if state.refs == 0 {
++				state.closed = true
++				state.stream.cancel()
++				state.stream.nodes, state.stream.events = nil, nil
++				delete(hc.observers, state.key)
++				hc.stopTimerLocked()
++			}
++		}
++	}
++	last := state.closed
++	hc.mu.Unlock()
++	hc.notify()
++	if last {
++		state.wg.Wait()
++	}
++	return nil
++}
+diff --git a/adapter/provider/leastload_observer_test.go b/adapter/provider/leastload_observer_test.go
+new file mode 100644
+index 0000000..d90d9f6
+--- /dev/null
++++ b/adapter/provider/leastload_observer_test.go
+@@ -0,0 +1,579 @@
++package provider
++
++import (
++	"context"
++	"fmt"
++	"math"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++func TestLeastLoadObserverRequiresOptIn(t *testing.T) {
++	proxy := &observerTestProxy{name: "opaque"}
++	hc, clock := observerHealth(t, []C.Proxy{proxy})
++	hc.start()
++	clock.Advance(time.Hour)
++	if proxy.rawCalls.Load() != 0 || clock.ActiveTimers() != 0 {
++		t.Fatal("an ordinary disabled check started observer work")
++	}
++	observer := registerTestObserver(t, hc, observerPolicy())
++	waitHealth(t, clock, func() bool { return observerSamples(t, observer) == 1 })
++	clock.Advance(10 * time.Second)
++	waitHealth(t, clock, func() bool { return proxy.rawCalls.Load() == 3 && observerSamples(t, observer) == 2 })
++	if proxy.oldCalls.Load() != 0 {
++		t.Fatal("burst registration invoked legacy URLTest")
++	}
++	_ = observer.Close()
++	if clock.ActiveTimers() != 0 {
++		t.Fatal("unregister left the observer timer armed")
++	}
++	count := proxy.rawCalls.Load()
++	clock.Advance(time.Hour)
++	if proxy.rawCalls.Load() != count {
++		t.Fatal("work continued after unregister")
++	}
++}
++
++func TestLeastLoadObserverStatisticsPrecisionAndExpiry(t *testing.T) {
++	var sequenceMu sync.Mutex
++	values := []time.Duration{100001, 900009, 0}
++	proxy := &observerTestProxy{name: "東京"}
++	proxy.raw = func(rawProbeCall) (time.Duration, error) {
++		sequenceMu.Lock()
++		defer sequenceMu.Unlock()
++		value := values[0]
++		values = values[1:]
++		return value, nil
++	}
++	hc, clock := observerHealth(t, []C.Proxy{proxy})
++	policy := observerPolicy()
++	policy.Lazy = true
++	observer := registerTestObserver(t, hc, policy)
++	hc.start()
++	waitHealth(t, clock, func() bool { return observerSamples(t, observer) == 1 })
++	initial, _ := observer.Snapshot()
++	if initial[0].Statistics.Average != 100001 || initial[0].Statistics.Deviation != 50000 || initial[0].DelayMillis != 0 {
++		t.Fatalf("single raw sample rounded: %+v", initial)
++	}
++	clock.Advance(10 * time.Second)
++	waitHealth(t, clock, func() bool { return proxy.rawCalls.Load() == 3 && observerSamples(t, observer) == 2 })
++	snapshots, _ := observer.Snapshot()
++	if snapshots[0].Statistics.Average != 500005 || snapshots[0].Statistics.Deviation != 400004 || !snapshots[0].Alive {
++		t.Fatalf("population statistics: %+v", snapshots)
++	}
++	snapshots[0].Statistics.Average = -1
++	again, _ := observer.Snapshot()
++	if again[0].Statistics.Average != 500005 {
++		t.Fatal("snapshot aliases mutable statistics")
++	}
++	clock.Advance(30 * time.Second) // t=40 s: the initial sample is exactly at expiry.
++	exact, _ := observer.Snapshot()
++	if exact[0].Statistics.All != 2 {
++		t.Fatalf("expiry equality rejected: %+v", exact)
++	}
++	clock.Advance(time.Nanosecond)
++	after, _ := observer.Snapshot()
++	if after[0].Statistics.All != 1 || after[0].Statistics.Average != 900009 {
++		t.Fatalf("expiry > window: %+v", after)
++	}
++	clock.Advance(10 * time.Second)
++	dead, _ := observer.Snapshot()
++	if dead[0].Alive || dead[0].Statistics.All != 0 {
++		t.Fatalf("expired window alive: %+v", dead)
++	}
++}
++
++func TestLeastLoadObserverIsolatesFullPoliciesAndManualPings(t *testing.T) {
++	proxy := &observerTestProxy{name: "same-name"}
++	proxy.raw = func(call rawProbeCall) (time.Duration, error) {
++		if !call.expected.Check(204) {
++			return 0, fmt.Errorf("unexpected status")
++		}
++		return 900001, nil
++	}
++	hc, clock := observerHealth(t, []C.Proxy{proxy})
++	p1, p2 := observerPolicy(), observerPolicy()
++	p1.ExpectedStatus, _ = utils.NewUnsignedRanges[uint16]("204")
++	p2.ExpectedStatus, _ = utils.NewUnsignedRanges[uint16]("200")
++	o1, o2 := registerTestObserver(t, hc, p1), registerTestObserver(t, hc, p2)
++	duplicate := registerTestObserver(t, hc, p1)
++	if duplicate.state != o1.state {
++		t.Fatal("identical policy did not share collection")
++	}
++	p1.ExpectedStatus[0] = utils.NewRange[uint16](100, 599)
++	if o1.state.policy.ExpectedStatus.Check(503) {
++		t.Fatal("registration aliases caller status ranges")
++	}
++	hc.start()
++	waitHealth(t, clock, func() bool { return observerSamples(t, o1) == 1 && observerSamples(t, o2) == 1 })
++	_, _ = proxy.URLTest(context.Background(), p1.URL, nil)
++	a, _ := o1.Snapshot()
++	b, _ := o2.Snapshot()
++	if !a[0].Alive || b[0].Alive || b[0].Statistics.Fail != 1 || a[0].Statistics.Fail != 0 {
++		t.Fatalf("policies contaminated: %+v / %+v", a, b)
++	}
++	if proxy.rawCalls.Load() != 2 {
++		t.Fatal("duplicate registration added requests")
++	}
++	_ = duplicate.Close()
++	if _, err := duplicate.Snapshot(); err == nil {
++		t.Fatal("closed lease still reads")
++	}
++	if _, err := o1.Snapshot(); err != nil {
++		t.Fatal("closing a duplicate canceled the other owner")
++	}
++	variants := []LeastLoadPolicy{observerPolicy(), observerPolicy()}
++	variants[0].Timeout = time.Second
++	variants[1].Interval = 20 * time.Second
++	for _, policy := range variants {
++		o := registerTestObserver(t, hc, policy)
++		if o.state == o1.state {
++			t.Fatal("different timeout/interval shared a stream")
++		}
++	}
++}
++
++func TestLeastLoadObserverRejectsUnsupportedPoliciesAndOverflow(t *testing.T) {
++	valid := observerPolicy()
++	cases := []func(*LeastLoadPolicy){
++		func(p *LeastLoadPolicy) { p.Cadence = "periodic" }, func(p *LeastLoadPolicy) { p.Cadence = "xray-burst" },
++		func(p *LeastLoadPolicy) { p.Interval = 0 }, func(p *LeastLoadPolicy) { p.Interval = -1 },
++		func(p *LeastLoadPolicy) { p.Interval = 9 * time.Second }, func(p *LeastLoadPolicy) { p.Interval = 2 * time.Hour },
++		func(p *LeastLoadPolicy) { p.Interval = time.Duration(math.MaxInt64) },
++		func(p *LeastLoadPolicy) { p.Sampling = 0 }, func(p *LeastLoadPolicy) { p.Sampling = -1 },
++		func(p *LeastLoadPolicy) { p.Sampling = LeastLoadMaxSampling + 1 },
++		func(p *LeastLoadPolicy) { p.Timeout = 0 }, func(p *LeastLoadPolicy) { p.Timeout = leastLoadMaxTimeout + 1 },
++		func(p *LeastLoadPolicy) { p.Method = "GET" }, func(p *LeastLoadPolicy) { p.UnifiedDelay = true },
++		func(p *LeastLoadPolicy) { p.Connectivity = "http://direct.invalid" },
++		func(p *LeastLoadPolicy) { p.URL = "ftp://bad" }, func(p *LeastLoadPolicy) { p.URL = "http://" },
++		func(p *LeastLoadPolicy) { p.URL = "http://host/#fragment" },
++		func(p *LeastLoadPolicy) { p.URL = "http://host/" + strings.Repeat("x", 2048) },
++		func(p *LeastLoadPolicy) { p.ExpectedStatus = make(utils.IntRanges[uint16], 29) },
++		func(p *LeastLoadPolicy) { p.ExpectedStatus = utils.IntRanges[uint16]{utils.NewRange[uint16](599, 600)} },
++		func(p *LeastLoadPolicy) { p.ExpectedStatus = utils.IntRanges[uint16]{utils.NewRange[uint16](0, 204)} },
++	}
++	hc, _ := observerHealth(t, nil)
++	for i, change := range cases {
++		policy := valid
++		change(&policy)
++		if _, err := hc.registerLeastLoad(policy); err == nil {
++			t.Errorf("invalid policy %d accepted", i)
++		}
++	}
++	for _, vector := range []struct {
++		interval time.Duration
++		sampling int
++	}{{0, 1}, {1, 0}, {-1, 1}, {math.MaxInt64, 1}, {math.MaxInt64/4 + 1, 2}, {math.MaxInt64 / 2, 3}} {
++		if _, err := leastLoadValidity(vector.interval, vector.sampling); err == nil {
++			t.Errorf("invalid window accepted: %+v", vector)
++		}
++	}
++	if got, err := leastLoadValidity(math.MaxInt64/4, 2); err != nil || got != math.MaxInt64-3 {
++		t.Fatalf("representable window boundary: %v / %v", got, err)
++	}
++}
++
++func TestLeastLoadObserverRefreshGenerationsAndNodeBounds(t *testing.T) {
++	old := &observerTestProxy{name: "reused"}
++	hc, clock := observerHealth(t, []C.Proxy{old})
++	observer := registerTestObserver(t, hc, observerPolicy())
++	hc.start()
++	waitHealth(t, clock, func() bool { return observerSamples(t, observer) == 1 })
++	before, _ := observer.Snapshot()
++	replacement := &observerTestProxy{name: "reused"}
++	hc.setProxies([]C.Proxy{replacement})
++	waitHealth(t, clock, func() bool { return replacement.rawCalls.Load() == 1 && observerSamples(t, observer) == 1 })
++	after, _ := observer.Snapshot()
++	if after[0].Proxy != replacement || after[0].Generation == before[0].Generation {
++		t.Fatal("refresh retained an old identity")
++	}
++	hc.setProxies(nil)
++	if nodes, err := observer.Snapshot(); err != nil || len(nodes) != 0 {
++		t.Fatalf("removed histories retained: %+v / %v", nodes, err)
++	}
++	oversize := make([]C.Proxy, LeastLoadMaxNodes+1)
++	for i := range oversize {
++		oversize[i] = &observerTestProxy{name: fmt.Sprint(i)}
++	}
++	hc.setProxies(oversize)
++	if _, err := observer.Snapshot(); err == nil {
++		t.Fatal("oversize refresh silently truncated nodes")
++	}
++	hc.mu.Lock()
++	retained := len(observer.state.stream.nodes)
++	hc.mu.Unlock()
++	if retained != 0 {
++		t.Fatal("oversize refresh retained window allocations")
++	}
++	hc.setProxies(oversize[:LeastLoadMaxNodes])
++	if nodes, err := observer.Snapshot(); err != nil || len(nodes) != LeastLoadMaxNodes {
++		t.Fatalf("bounded refresh recovery: %d / %v", len(nodes), err)
++	}
++	_ = observer.Close()
++	hc.mu.Lock()
++	count := len(hc.observers)
++	hc.mu.Unlock()
++	if count != 0 {
++		t.Fatal("unregister leaked policy histories")
++	}
++}
++
++func TestLeastLoadObserverLazyWakeupAndRoundCancellation(t *testing.T) {
++	proxy := &observerTestProxy{name: "lazy"}
++	hc, clock := observerHealth(t, []C.Proxy{proxy})
++	policy := observerPolicy()
++	policy.Lazy = true
++	observer := registerTestObserver(t, hc, policy)
++	hc.start()
++	waitHealth(t, clock, func() bool { return observerSamples(t, observer) == 1 })
++	clock.Advance(10 * time.Second)
++	waitHealth(t, clock, func() bool { return proxy.rawCalls.Load() == 3 })
++	clock.Advance(10 * time.Second)
++	waitHealth(t, clock, func() bool { hc.mu.Lock(); defer hc.mu.Unlock(); return observer.state.paused })
++	count := proxy.rawCalls.Load()
++	clock.Advance(time.Hour)
++	if proxy.rawCalls.Load() != count {
++		t.Fatal("lazy provider kept probing")
++	}
++	observer.Touch()
++	waitHealth(t, clock, func() bool { return proxy.rawCalls.Load() == count+1 && observerSamples(t, observer) == 1 })
++	_ = observer.Close()
++	if clock.ActiveTimers() != 0 {
++		t.Fatal("lazy unregister retained a timer")
++	}
++}
++
++func TestLeastLoadObserverUnregisterRefreshCloseCancelInflight(t *testing.T) {
++	for _, action := range []string{"unregister", "refresh", "close", "round"} {
++		t.Run(action, func(t *testing.T) {
++			started, finished := make(chan struct{}, 8), make(chan struct{}, 8)
++			proxy := &observerTestProxy{name: "blocking"}
++			proxy.raw = func(call rawProbeCall) (time.Duration, error) {
++				started <- struct{}{}
++				<-call.ctx.Done()
++				finished <- struct{}{}
++				return 0, call.ctx.Err()
++			}
++			hc, clock := observerHealth(t, []C.Proxy{proxy})
++			observer := registerTestObserver(t, hc, observerPolicy())
++			hc.start()
++			select {
++			case <-started:
++			case <-time.After(5 * time.Second):
++				t.Fatal("probe did not start")
++			}
++			switch action {
++			case "unregister":
++				_ = observer.Close()
++			case "refresh":
++				hc.setProxies(nil)
++			case "close":
++				hc.close()
++			case "round":
++				clock.Advance(20 * time.Second)
++			}
++			select {
++			case <-finished:
++			case <-time.After(5 * time.Second):
++				t.Fatal("inflight probe did not cancel")
++			}
++			if action == "round" {
++				_ = observer.Close()
++			}
++			hc.close()
++			if clock.ActiveTimers() != 0 || proxy.active.Load() != 0 || len(hc.slots) != 0 {
++				t.Fatal("teardown returned with live work")
++			}
++			count := proxy.rawCalls.Load()
++			clock.Advance(24 * time.Hour)
++			if proxy.rawCalls.Load() != count {
++				t.Fatal("probe ran after teardown")
++			}
++		})
++	}
++}
++
++func TestLeastLoadObserverLimitsAndSharedRequestBudget(t *testing.T) {
++	entered := make(chan struct{}, 100)
++	proxy := &observerTestProxy{name: "same-instance"}
++	proxy.raw = func(call rawProbeCall) (time.Duration, error) {
++		entered <- struct{}{}
++		<-call.ctx.Done()
++		return 0, call.ctx.Err()
++	}
++	proxies := make([]C.Proxy, 32)
++	for i := range proxies {
++		proxies[i] = proxy
++	}
++	hc, clock := observerHealth(t, proxies)
++	policy := observerPolicy()
++	policy.Sampling = LeastLoadMaxSampling
++	observer := registerTestObserver(t, hc, policy)
++	hc.start()
++	for range 10 {
++		select {
++		case <-entered:
++		case <-time.After(5 * time.Second):
++			t.Fatal("shared slots not filled")
++		}
++	}
++	if proxy.peak.Load() > 10 || len(hc.slots) != 10 {
++		t.Fatal("request budget exceeded")
++	}
++	hc.mu.Lock()
++	pending := len(observer.state.stream.events)
++	hc.mu.Unlock()
++	if pending > len(proxies)*(policy.Sampling+1) {
++		t.Fatal("unbounded pending requests")
++	}
++	for i := 0; i < LeastLoadMaxRegistrations-1; i++ {
++		registerTestObserver(t, hc, policy)
++	}
++	if _, err := hc.registerLeastLoad(policy); err == nil {
++		t.Fatal("registration limit ignored")
++	}
++	_ = clock
++	hc.close()
++	if proxy.active.Load() != 0 {
++		t.Fatal("close did not join workers")
++	}
++}
++
++func TestLeastLoadObserverRaceSamplingRefreshSnapshotAndClose(t *testing.T) {
++	initial := []C.Proxy{&observerTestProxy{name: "old"}}
++	hc, clock := observerHealth(t, initial)
++	owner, err := NewCompatibleProvider("race-provider", initial, hc)
++	if err != nil {
++		t.Fatal(err)
++	}
++	observer, err := RegisterLeastLoadObserver(owner, observerPolicy())
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = observer.Close(); _ = owner.Close() })
++	if err := owner.Initial(); err != nil {
++		t.Fatal(err)
++	}
++	waitHealth(t, clock, func() bool { return observerSamples(t, observer) > 0 })
++	closeDuringRefresh := make(chan struct{})
++	closed := make(chan struct{})
++	go func() { <-closeDuringRefresh; _ = owner.Close(); close(closed) }()
++	var workers sync.WaitGroup
++	for lane := 0; lane < 4; lane++ {
++		workers.Add(1)
++		go func(lane int) {
++			defer workers.Done()
++			for i := 0; i < 80; i++ {
++				switch lane {
++				case 0:
++					if i == 20 {
++						close(closeDuringRefresh)
++					}
++					owner.setProxies([]C.Proxy{&observerTestProxy{name: fmt.Sprintf("same-%d", i%3)}})
++				case 1:
++					snapshots, err := observer.Snapshot()
++					if err == nil {
++						for _, s := range snapshots {
++							if s.Statistics.All > observerPolicy().Sampling {
++								t.Error("sample ring exceeded capacity")
++							}
++						}
++					}
++				case 2:
++					clock.Advance(time.Second)
++					observer.Touch()
++				case 3:
++					lease, err := hc.registerLeastLoad(observerPolicy())
++					if err == nil {
++						_ = lease.Close()
++					}
++				}
++			}
++		}(lane)
++	}
++	workers.Wait()
++	<-closed
++	var closing sync.WaitGroup
++	for range 3 {
++		closing.Add(1)
++		go func() { defer closing.Done(); _ = owner.Close() }()
++	}
++	closing.Wait()
++	if _, err := observer.Snapshot(); err == nil {
++		t.Fatal("snapshot survived provider close")
++	}
++	if len(hc.slots) != 0 || clock.ActiveTimers() != 0 {
++		t.Fatal("race teardown left work")
++	}
++}
++
++type legacyOnlyObserverProxy struct{ C.Proxy }
++
++func TestLeastLoadObserverZeroNodesAndUnsupportedRefreshFailClosed(t *testing.T) {
++	hc, clock := observerHealth(t, nil)
++	observer := registerTestObserver(t, hc, observerPolicy())
++	hc.start()
++	clock.Advance(24 * time.Hour)
++	if nodes, err := observer.Snapshot(); err != nil || len(nodes) != 0 || clock.ActiveTimers() != 0 {
++		t.Fatalf("empty registration produced work: %d / %v", len(nodes), err)
++	}
++	hc.setProxies([]C.Proxy{&legacyOnlyObserverProxy{}})
++	if _, err := observer.Snapshot(); err == nil {
++		t.Fatal("unsupported proxy refresh accepted approximate URLTest samples")
++	}
++	var typedNil *observerTestProxy
++	hc.setProxies([]C.Proxy{typedNil})
++	if _, err := observer.Snapshot(); err == nil {
++		t.Fatal("typed nil proxy accepted")
++	}
++	proxy := &observerTestProxy{name: "recovered"}
++	hc.setProxies([]C.Proxy{proxy})
++	waitHealth(t, clock, func() bool { return observerSamples(t, observer) == 1 })
++	_ = observer.Close()
++	hc.close()
++	if _, err := hc.registerLeastLoad(observerPolicy()); err == nil {
++		t.Fatal("registration after close accepted")
++	}
++}
++
++func TestLeastLoadObserverRejectsBadProbeDataAndPolicyExcess(t *testing.T) {
++	for _, duration := range []time.Duration{-1, 6 * time.Second} {
++		t.Run(duration.String(), func(t *testing.T) {
++			proxy := &observerTestProxy{name: "invalid", raw: func(rawProbeCall) (time.Duration, error) { return duration, nil }}
++			hc, clock := observerHealth(t, []C.Proxy{proxy})
++			observer := registerTestObserver(t, hc, observerPolicy())
++			hc.start()
++			waitHealth(t, clock, func() bool { _, err := observer.Snapshot(); return err != nil })
++			if proxy.rawCalls.Load() != 1 {
++				t.Fatal("invalid probe did not stop the stream")
++			}
++		})
++	}
++	hc, _ := observerHealth(t, nil)
++	for i := 0; i < LeastLoadMaxPolicies; i++ {
++		policy := observerPolicy()
++		policy.URL += fmt.Sprint(i)
++		registerTestObserver(t, hc, policy)
++	}
++	if _, err := hc.registerLeastLoad(observerPolicy()); err == nil {
++		t.Fatal("policy limit ignored")
++	}
++}
++
++// Saturation must not carry a prior round's queue or late results into the next
++// one. Keep the first ten probes alive after cancellation to make that visible.
++func TestLeastLoadObserverSaturatedRoundDiscardsQueueAndLateResults(t *testing.T) {
++	started, canceled := make(chan context.Context, 20), make(chan struct{}, 10)
++	release := make(chan struct{})
++	var releaseOnce sync.Once
++	releaseProbes := func() { releaseOnce.Do(func() { close(release) }) }
++	proxy := &observerTestProxy{name: "saturated"}
++	proxy.raw = func(call rawProbeCall) (time.Duration, error) {
++		started <- call.ctx
++		<-call.ctx.Done()
++		canceled <- struct{}{}
++		<-release
++		// A noncooperative adapter's late success must be discarded as well.
++		return 99 * time.Nanosecond, nil
++	}
++	proxies := make([]C.Proxy, 32)
++	for i := range proxies {
++		proxies[i] = proxy
++	}
++	hc, clock := observerHealth(t, proxies)
++	observer := registerTestObserver(t, hc, observerPolicy())
++	// Release even after an assertion fails, before observer/health-check Close.
++	t.Cleanup(releaseProbes)
++	hc.start()
++	for range 10 {
++		select {
++		case <-started:
++		case <-time.After(5 * time.Second):
++			t.Fatal("saturated initial round did not fill its ten slots")
++		}
++	}
++	hc.mu.Lock()
++	oldRound := observer.state.stream.roundCtx
++	pending := len(observer.state.stream.events)
++	hc.mu.Unlock()
++	if pending != 32*3-10 {
++		t.Fatalf("initial bounded queue=%d want=%d", pending, 32*3-10)
++	}
++	clock.Advance(20 * time.Second)
++	for range 10 {
++		select {
++		case <-canceled:
++		case <-time.After(5 * time.Second):
++			t.Fatal("round boundary did not cancel occupied probe slots")
++		}
++	}
++	waitHealth(t, clock, func() bool {
++		hc.mu.Lock()
++		defer hc.mu.Unlock()
++		stream := observer.state.stream
++		if stream.roundCtx == oldRound || oldRound.Err() == nil || len(stream.events) != 32*2 {
++			return false
++		}
++		for _, event := range stream.events {
++			if !event.at.Equal(clock.Now().Add(10 * time.Second)) {
++				t.Error("old queued event survived the round boundary")
++			}
++		}
++		return true
++	})
++	releaseProbes()
++	waitHealth(t, clock, func() bool { return proxy.active.Load() == 0 })
++	snapshots, err := observer.Snapshot()
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, snapshot := range snapshots {
++		if snapshot.Alive || snapshot.Statistics.All != 0 {
++			t.Fatalf("canceled result polluted a window: %+v", snapshot)
++		}
++	}
++	if proxy.rawCalls.Load() != 10 || proxy.peak.Load() != 10 {
++		t.Fatal("discarded old queue started more requests")
++	}
++	_ = observer.Close()
++	clock.Advance(time.Hour)
++	if clock.ActiveTimers() != 0 || len(hc.slots) != 0 || proxy.rawCalls.Load() != 10 {
++		t.Fatal("saturated teardown left pending work")
++	}
++}
++
++func TestLeastLoadObserverAcceptedPolicyBoundariesAndCanonicalStatus(t *testing.T) {
++	policy := observerPolicy()
++	policy.Interval, policy.Sampling, policy.Timeout = time.Hour, LeastLoadMaxSampling, leastLoadMaxTimeout
++	policy.ExpectedStatus = utils.IntRanges[uint16]{utils.NewRange[uint16](300, 599), utils.NewRange[uint16](100, 299)}
++	hc, _ := observerHealth(t, []C.Proxy{&observerTestProxy{name: "bounds"}})
++	observer := registerTestObserver(t, hc, policy)
++	policy.ExpectedStatus = utils.IntRanges[uint16]{utils.NewRange[uint16](100, 599)}
++	duplicate := registerTestObserver(t, hc, policy)
++	if duplicate.state != observer.state {
++		t.Fatal("equivalent status ranges did not normalize to one policy")
++	}
++	if got := observer.state.stream.nodes[0].window.validity; got != 128*time.Hour {
++		t.Fatalf("maximum finite validity=%v", got)
++	}
++	policy.Interval, policy.Sampling, policy.Timeout = 10*time.Second, 1, time.Nanosecond
++	policy.ExpectedStatus = nil
++	registerTestObserver(t, hc, policy)
++}
++
++func TestLeastLoadObserverSnapshotExcludesFutureClockSamples(t *testing.T) {
++	base := time.Unix(100, 0)
++	window := leastLoadWindow{samples: make([]leastLoadSample, 1), validity: 20 * time.Second}
++	window.put(base, 101, false)
++	if got := window.stats(base.Add(-time.Nanosecond)); got.All != 0 {
++		t.Fatal("clock moving backward included a future sample")
++	}
++	if got := window.stats(base); got.All != 1 || got.Average != 101 {
++		t.Fatal("returning to the completion timestamp lost the sample")
++	}
++}
+diff --git a/adapter/provider/leastload_policy.go b/adapter/provider/leastload_policy.go
+new file mode 100644
+index 0000000..1358114
+--- /dev/null
++++ b/adapter/provider/leastload_policy.go
+@@ -0,0 +1,78 @@
++package provider
++
++import (
++	"fmt"
++	"net/url"
++	"strings"
++	"time"
++
++	"github.com/metacubex/mihomo/common/utils"
++)
++
++const (
++	LeastLoadBoundedBurst     = "bounded-burst"
++	LeastLoadMaxPolicies      = 4
++	LeastLoadMaxRegistrations = 64
++	LeastLoadMaxNodes         = 256
++	LeastLoadMaxSampling      = 64
++	leastLoadMaxTimeout       = 5 * time.Minute
++)
++
++// LeastLoadPolicy is a Go-only opt-in contract, not a YAML or capability API.
++// Bounded-burst shares provider probe slots; it is not lossless Xray transport
++// compatibility. Unsupported modes fail rather than borrowing ordinary pings.
++type LeastLoadPolicy struct {
++	Cadence        string
++	URL            string
++	Method         string
++	ExpectedStatus utils.IntRanges[uint16]
++	Interval       time.Duration
++	Sampling       int
++	Timeout        time.Duration
++	Lazy           bool
++	UnifiedDelay   bool
++	Connectivity   string
++}
++
++type leastLoadPolicyKey struct {
++	cadence, url, method, status, connectivity string
++	interval, timeout                          time.Duration
++	sampling                                   int
++	lazy, unified                              bool
++}
++
++func normalizeLeastLoadPolicy(p LeastLoadPolicy) (LeastLoadPolicy, leastLoadPolicyKey, error) {
++	if _, err := leastLoadValidity(p.Interval, p.Sampling); err != nil {
++		return p, leastLoadPolicyKey{}, err
++	}
++	if p.Cadence != LeastLoadBoundedBurst || p.Interval < 10*time.Second || p.Interval > time.Hour ||
++		p.Sampling > LeastLoadMaxSampling || p.Timeout <= 0 || p.Timeout > leastLoadMaxTimeout {
++		return p, leastLoadPolicyKey{}, fmt.Errorf("least-load: unsupported cadence, interval, sampling or timeout")
++	}
++	p.Method = strings.TrimSpace(p.Method)
++	if p.Method == "" {
++		p.Method = "HEAD"
++	}
++	if p.Method != "HEAD" || p.UnifiedDelay || p.Connectivity != "" {
++		return p, leastLoadPolicyKey{}, fmt.Errorf("least-load: only HEAD, unified-delay off and no connectivity probe are supported")
++	}
++	p.URL = strings.TrimSpace(p.URL)
++	u, err := url.Parse(p.URL)
++	if err != nil || len(p.URL) > 2048 || u == nil || u.Hostname() == "" ||
++		(u.Scheme != "http" && u.Scheme != "https") || u.Fragment != "" {
++		return p, leastLoadPolicyKey{}, fmt.Errorf("least-load: invalid probe URL")
++	}
++	if len(p.ExpectedStatus) > 28 {
++		return p, leastLoadPolicyKey{}, fmt.Errorf("least-load: too many status ranges")
++	}
++	p.ExpectedStatus = append(utils.IntRanges[uint16](nil), p.ExpectedStatus...)
++	for _, r := range p.ExpectedStatus {
++		if r.Start() < 100 || r.End() > 599 {
++			return p, leastLoadPolicyKey{}, fmt.Errorf("least-load: invalid HTTP status range")
++		}
++	}
++	p.ExpectedStatus = p.ExpectedStatus.Merge()
++	key := leastLoadPolicyKey{p.Cadence, p.URL, p.Method, p.ExpectedStatus.String(), p.Connectivity,
++		p.Interval, p.Timeout, p.Sampling, p.Lazy, p.UnifiedDelay}
++	return p, key, nil
++}
+diff --git a/adapter/provider/leastload_reference_test.go b/adapter/provider/leastload_reference_test.go
+new file mode 100644
+index 0000000..5033fbe
+--- /dev/null
++++ b/adapter/provider/leastload_reference_test.go
+@@ -0,0 +1,137 @@
++package provider
++
++import (
++	"encoding/json"
++	"fmt"
++	"os"
++	"sync"
++	"testing"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type observerVectorSample struct {
++	AtNS   time.Duration `json:"atNs"`
++	RTTNS  time.Duration `json:"rttNs"`
++	Failed bool          `json:"failed"`
++}
++type observerRoundVector struct {
++	IntervalNS time.Duration          `json:"intervalNs"`
++	Sampling   int                    `json:"sampling"`
++	JitterNS   []time.Duration        `json:"jitterNs"`
++	Results    []observerVectorSample `json:"results"`
++	Steps      []struct {
++		AtNS     time.Duration       `json:"atNs"`
++		Requests int32               `json:"requests"`
++		Pending  int                 `json:"pending"`
++		Want     LeastLoadStatistics `json:"want"`
++	} `json:"steps"`
++}
++type observerVectors struct {
++	XrayCommit   string `json:"xrayCommit"`
++	MihomoCommit string `json:"mihomoCommit"`
++	Source       string `json:"source"`
++	Statistics   []struct {
++		Name       string                 `json:"name"`
++		IntervalNS time.Duration          `json:"intervalNs"`
++		Sampling   int                    `json:"sampling"`
++		Samples    []observerVectorSample `json:"samples"`
++		NowNS      time.Duration          `json:"nowNs"`
++		Want       LeastLoadStatistics    `json:"want"`
++	} `json:"statistics"`
++	Round observerRoundVector `json:"round"`
++}
++
++func readObserverVectors(t *testing.T) observerVectors {
++	t.Helper()
++	file, err := os.Open("testdata/leastload_observer_xray_v26.10.31.json")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer file.Close()
++	var vectors observerVectors
++	decoder := json.NewDecoder(file)
++	decoder.DisallowUnknownFields()
++	if err := decoder.Decode(&vectors); err != nil {
++		t.Fatal(err)
++	}
++	if vectors.XrayCommit != "a4a3dff5b20c2faae567b742c172c7b95e75c083" || vectors.MihomoCommit != "0455d0d28c4526937380505153e65a843d8612e8" {
++		t.Fatal("unexpected observer vector provenance")
++	}
++	return vectors
++}
++func TestLeastLoadObserverXrayStatisticsVectors(t *testing.T) {
++	base := time.Unix(100, 0)
++	for _, vector := range readObserverVectors(t).Statistics {
++		t.Run(vector.Name, func(t *testing.T) {
++			validity, err := leastLoadValidity(vector.IntervalNS, vector.Sampling)
++			if err != nil {
++				t.Fatal(err)
++			}
++			window := leastLoadWindow{samples: make([]leastLoadSample, vector.Sampling), validity: validity}
++			for _, sample := range vector.Samples {
++				if sample.Failed || sample.RTTNS > 0 {
++					window.put(base.Add(sample.AtNS), sample.RTTNS, sample.Failed)
++				}
++			}
++			if got := window.stats(base.Add(vector.NowNS)); got != vector.Want {
++				t.Fatalf("statistics=%+v want=%+v", got, vector.Want)
++			}
++		})
++	}
++}
++func TestLeastLoadObserverXrayInitialAndTwoRounds(t *testing.T) {
++	vector := readObserverVectors(t).Round
++	var resultsMu sync.Mutex
++	nextResult := 0
++	proxy := &observerTestProxy{name: "node"}
++	proxy.raw = func(rawProbeCall) (time.Duration, error) {
++		resultsMu.Lock()
++		defer resultsMu.Unlock()
++		if nextResult >= len(vector.Results) {
++			return 0, fmt.Errorf("unexpected extra probe")
++		}
++		result := vector.Results[nextResult]
++		nextResult++
++		if result.Failed {
++			return 0, fmt.Errorf("vector probe failure")
++		}
++		return result.RTTNS, nil
++	}
++	hc, clock := observerHealth(t, []C.Proxy{proxy})
++	nextJitter := 0
++	hc.jitter = func(period time.Duration) time.Duration {
++		if period != vector.IntervalNS*time.Duration(vector.Sampling) || nextJitter >= len(vector.JitterNS) {
++			t.Error("unexpected burst period or extra round")
++			return period - 1
++		}
++		delay := vector.JitterNS[nextJitter]
++		nextJitter++
++		return delay
++	}
++	policy := observerPolicy()
++	policy.Interval = vector.IntervalNS
++	policy.Sampling = vector.Sampling
++	observer := registerTestObserver(t, hc, policy)
++	hc.start()
++	var previous time.Duration
++	for _, step := range vector.Steps {
++		clock.Advance(step.AtNS - previous)
++		previous = step.AtNS
++		waitHealth(t, clock, func() bool {
++			snapshot, err := observer.Snapshot()
++			if err != nil || len(snapshot) != 1 {
++				return false
++			}
++			hc.mu.Lock()
++			pending := len(observer.state.stream.events)
++			hc.mu.Unlock()
++			return proxy.rawCalls.Load() == step.Requests && pending == step.Pending && snapshot[0].Statistics == step.Want
++		})
++	}
++	_ = observer.Close()
++	if proxy.rawCalls.Load() != int32(len(vector.Results)) {
++		t.Fatal("rounds changed sample count")
++	}
++}
+diff --git a/adapter/provider/leastload_schedule.go b/adapter/provider/leastload_schedule.go
+new file mode 100644
+index 0000000..2ac6892
+--- /dev/null
++++ b/adapter/provider/leastload_schedule.go
+@@ -0,0 +1,110 @@
++package provider
++
++import (
++	"context"
++	"fmt"
++	"sort"
++	"time"
++)
++
++type leastLoadEvent struct {
++	at   time.Time
++	node int
++}
++
++func (hc *HealthCheck) beginLeastLoadRound(state *leastLoadObserverState, now time.Time) {
++	stream, policy := state.stream, state.policy
++	if stream.roundCancel != nil {
++		stream.roundCancel() // Cancel both queued and in-flight work of the old round.
++	}
++	period := policy.Interval * time.Duration(policy.Sampling)
++	stream.events = nil
++	if policy.Lazy && !state.warm && now.Sub(state.lastTouch) >= period {
++		state.paused = true
++		return
++	}
++	stream.roundCtx, stream.roundCancel = context.WithCancel(stream.ctx)
++	eventsPerNode := policy.Sampling
++	if state.warm {
++		eventsPerNode++
++	}
++	stream.events = make([]leastLoadEvent, 0, len(stream.nodes)*eventsPerNode)
++	for i := range stream.nodes {
++		if state.warm {
++			stream.events = append(stream.events, leastLoadEvent{now, i})
++		}
++		for range policy.Sampling {
++			stream.events = append(stream.events, leastLoadEvent{now.Add(hc.jitter(period)), i})
++		}
++	}
++	sort.SliceStable(stream.events, func(i, j int) bool { return stream.events[i].at.Before(stream.events[j].at) })
++	if state.warm {
++		stream.nextRound = now.Add(period)
++	} else {
++		// Keep the ticker's anchor even if a scheduler wake-up is late.
++		stream.nextRound = now.Add(period - now.Sub(stream.nextRound)%period)
++	}
++	state.warm = false
++}
++
++func (hc *HealthCheck) scheduleLeastLoad(now time.Time, deadline *time.Time) {
++	for _, state := range hc.observers {
++		stream := state.stream
++		if state.closed || state.err != nil || state.paused || len(stream.nodes) == 0 {
++			continue
++		}
++		if !now.Before(stream.nextRound) {
++			hc.beginLeastLoadRound(state, now)
++			if state.paused {
++				continue
++			}
++		}
++		for len(stream.events) > 0 && !stream.events[0].at.After(now) {
++			select {
++			case hc.slots <- struct{}{}:
++				hc.launchLeastLoad(state, stream, stream.events[0].node)
++				stream.events = stream.events[1:]
++			default:
++				// A finished shared worker wakes the scheduler. Keep the bounded
++				// pending event instead of adding goroutines or a busy-loop timer.
++				goto pending
++			}
++		}
++	pending:
++		setHealthDeadline(deadline, stream.nextRound)
++		if len(stream.events) > 0 && stream.events[0].at.After(now) {
++			setHealthDeadline(deadline, stream.events[0].at)
++		}
++	}
++}
++
++func (hc *HealthCheck) launchLeastLoad(state *leastLoadObserverState, stream *leastLoadStream, index int) {
++	round := stream.roundCtx
++	node := stream.nodes[index]
++	ctx, cancel := context.WithTimeout(round, state.policy.Timeout)
++	hc.wg.Add(1)
++	state.wg.Add(1)
++	stream.wg.Add(1)
++	go func() {
++		defer hc.wg.Done()
++		defer state.wg.Done()
++		defer stream.wg.Done()
++		defer cancel()
++		rtt, err := node.probe.URLTestRaw(ctx, state.policy.URL, state.policy.ExpectedStatus)
++		hc.mu.Lock()
++		if !hc.closed && !state.closed && state.stream == stream && round.Err() == nil {
++			switch {
++			case err != nil:
++				stream.nodes[index].window.put(hc.clock.Now(), 0, true)
++			case rtt < 0 || rtt > state.policy.Timeout:
++				state.err = fmt.Errorf("least-load: precise probe returned an invalid duration")
++				stream.cancel()
++			case rtt > 0: // Xray doCheck does not store a zero RTT result.
++				stream.nodes[index].window.put(hc.clock.Now(), rtt, false)
++			}
++		}
++		hc.mu.Unlock()
++		<-hc.slots
++		hc.notify()
++	}()
++}
+diff --git a/adapter/provider/leastload_stats.go b/adapter/provider/leastload_stats.go
+new file mode 100644
+index 0000000..a4bc4b3
+--- /dev/null
++++ b/adapter/provider/leastload_stats.go
+@@ -0,0 +1,82 @@
++package provider
++
++import (
++	"fmt"
++	"math"
++	"time"
++)
++
++// LeastLoadStatistics uses raw nanosecond durations. Failures never enter RTT
++// sums; the counters include only the most recent Sampling nonexpired results.
++type LeastLoadStatistics struct {
++	All, Fail          int
++	Average, Deviation time.Duration
++	Min, Max           time.Duration
++}
++
++type leastLoadSample struct {
++	at     time.Time
++	rtt    time.Duration
++	failed bool
++}
++
++type leastLoadWindow struct {
++	samples  []leastLoadSample
++	next     int
++	count    int
++	validity time.Duration
++}
++
++func leastLoadValidity(interval time.Duration, sampling int) (time.Duration, error) {
++	if interval <= 0 || sampling <= 0 || int64(sampling) > math.MaxInt64/2 ||
++		int64(interval) > math.MaxInt64/(2*int64(sampling)) {
++		return 0, fmt.Errorf("least-load: invalid or overflowing observation window")
++	}
++	return interval * time.Duration(sampling) * 2, nil
++}
++
++func (w *leastLoadWindow) put(now time.Time, rtt time.Duration, failed bool) {
++	w.samples[w.next] = leastLoadSample{now, rtt, failed}
++	w.next = (w.next + 1) % len(w.samples)
++	w.count = min(w.count+1, len(w.samples))
++}
++
++func (w *leastLoadWindow) stats(now time.Time) LeastLoadStatistics {
++	stats := LeastLoadStatistics{}
++	var sum time.Duration
++	for _, sample := range w.samples[:w.count] {
++		age := now.Sub(sample.at)
++		if age < 0 || age > w.validity { // Equality is still valid in pinned Xray.
++			continue
++		}
++		stats.All++
++		if sample.failed {
++			stats.Fail++
++			continue
++		}
++		sum += sample.rtt // Policy bounds guarantee Sampling * RTT cannot overflow.
++		if stats.All-stats.Fail == 1 || sample.rtt < stats.Min {
++			stats.Min = sample.rtt
++		}
++		stats.Max = max(stats.Max, sample.rtt)
++	}
++	successes := stats.All - stats.Fail
++	if successes == 0 {
++		return stats
++	}
++	stats.Average = sum / time.Duration(successes)
++	if successes == 1 {
++		stats.Deviation = stats.Average / 2
++		return stats
++	}
++	var variance float64
++	for _, sample := range w.samples[:w.count] {
++		age := now.Sub(sample.at)
++		if sample.failed || age < 0 || age > w.validity {
++			continue
++		}
++		variance += math.Pow(float64(sample.rtt-stats.Average), 2)
++	}
++	stats.Deviation = time.Duration(math.Sqrt(variance / float64(successes)))
++	return stats
++}
+diff --git a/adapter/provider/leastload_test_helpers_test.go b/adapter/provider/leastload_test_helpers_test.go
+new file mode 100644
+index 0000000..b9005cb
+--- /dev/null
++++ b/adapter/provider/leastload_test_helpers_test.go
+@@ -0,0 +1,170 @@
++package provider
++
++import (
++	"context"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type fakeHealthClock struct {
++	mu      sync.Mutex
++	now     time.Time
++	timers  map[*fakeHealthTimer]struct{}
++	changed chan struct{}
++}
++
++type fakeHealthTimer struct {
++	clock *fakeHealthClock
++	due   time.Time
++	ch    chan time.Time
++}
++
++func newFakeHealthClock() *fakeHealthClock {
++	return &fakeHealthClock{now: time.Unix(100, 0), timers: map[*fakeHealthTimer]struct{}{}, changed: make(chan struct{}, 1)}
++}
++func (c *fakeHealthClock) signal() {
++	select {
++	case c.changed <- struct{}{}:
++	default:
++	}
++}
++func (c *fakeHealthClock) Now() time.Time {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.now
++}
++func (c *fakeHealthClock) NewTimerAt(deadline time.Time) healthTimer {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	timer := &fakeHealthTimer{clock: c, due: deadline, ch: make(chan time.Time, 1)}
++	if !deadline.After(c.now) {
++		timer.ch <- c.now
++	} else {
++		c.timers[timer] = struct{}{}
++	}
++	c.signal()
++	return timer
++}
++func (t *fakeHealthTimer) C() <-chan time.Time { return t.ch }
++func (t *fakeHealthTimer) Stop() bool {
++	t.clock.mu.Lock()
++	defer t.clock.mu.Unlock()
++	_, active := t.clock.timers[t]
++	delete(t.clock.timers, t)
++	t.clock.signal()
++	return active
++}
++func (c *fakeHealthClock) Advance(d time.Duration) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.now = c.now.Add(d)
++	for timer := range c.timers {
++		if !timer.due.After(c.now) {
++			timer.ch <- c.now
++			delete(c.timers, timer)
++		}
++	}
++	c.signal()
++}
++func (c *fakeHealthClock) ActiveTimers() int {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return len(c.timers)
++}
++func waitHealth(t *testing.T, clock *fakeHealthClock, condition func() bool) {
++	t.Helper()
++	deadline := time.NewTimer(5 * time.Second)
++	defer deadline.Stop()
++	for !condition() {
++		select {
++		case <-clock.changed:
++		case <-deadline.C:
++			if !condition() {
++				t.Fatal("health-check condition did not settle")
++			}
++			return
++		}
++	}
++}
++
++type rawProbeCall struct {
++	ctx      context.Context
++	url      string
++	expected utils.IntRanges[uint16]
++}
++
++type observerTestProxy struct {
++	C.Proxy
++	name     string
++	raw      func(rawProbeCall) (time.Duration, error)
++	legacy   func(context.Context) (uint16, error)
++	rawCalls atomic.Int32
++	oldCalls atomic.Int32
++	active   atomic.Int32
++	peak     atomic.Int32
++}
++
++func (p *observerTestProxy) Name() string { return p.name }
++func (p *observerTestProxy) enter() func() {
++	active := p.active.Add(1)
++	for peak := p.peak.Load(); active > peak && !p.peak.CompareAndSwap(peak, active); peak = p.peak.Load() {
++	}
++	return func() { p.active.Add(-1) }
++}
++func (p *observerTestProxy) URLTestRaw(ctx context.Context, url string, expected utils.IntRanges[uint16]) (time.Duration, error) {
++	defer p.enter()()
++	p.rawCalls.Add(1)
++	if p.raw != nil {
++		return p.raw(rawProbeCall{ctx, url, expected})
++	}
++	return 1234567 * time.Nanosecond, nil
++}
++func (p *observerTestProxy) URLTest(ctx context.Context, _ string, _ utils.IntRanges[uint16]) (uint16, error) {
++	defer p.enter()()
++	p.oldCalls.Add(1)
++	if p.legacy != nil {
++		return p.legacy(ctx)
++	}
++	return 42, nil
++}
++func (p *observerTestProxy) AliveForTestUrl(string) bool       { return true }
++func (p *observerTestProxy) LastDelayForTestUrl(string) uint16 { return 42 }
++
++func observerPolicy() LeastLoadPolicy {
++	return LeastLoadPolicy{Cadence: LeastLoadBoundedBurst, URL: "http://probe.invalid/check", Method: "HEAD",
++		Interval: 10 * time.Second, Sampling: 2, Timeout: 5 * time.Second}
++}
++func observerHealth(t *testing.T, proxies []C.Proxy) (*HealthCheck, *fakeHealthClock) {
++	t.Helper()
++	hc := NewHealthCheck(proxies, "", 5000, 0, false, nil)
++	clock := newFakeHealthClock()
++	hc.clock = clock
++	hc.jitter = func(period time.Duration) time.Duration { return period / 2 }
++	t.Cleanup(hc.close)
++	return hc, clock
++}
++func registerTestObserver(t *testing.T, hc *HealthCheck, policy LeastLoadPolicy) *LeastLoadObserver {
++	t.Helper()
++	observer, err := hc.registerLeastLoad(policy)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = observer.Close() })
++	return observer
++}
++func observerSamples(t *testing.T, observer *LeastLoadObserver) int {
++	t.Helper()
++	snapshots, err := observer.Snapshot()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(snapshots) == 0 {
++		return 0
++	}
++	return snapshots[0].Statistics.All
++}
+diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
+index fa7d56b..adea17b 100644
+--- a/adapter/provider/provider.go
++++ b/adapter/provider/provider.go
+@@ -49,6 +49,8 @@ type baseProvider struct {
+ 	proxies     []C.Proxy
+ 	healthCheck *HealthCheck
+ 	version     uint32
++	updateMutex sync.Mutex
++	closed      bool
+ }
+ 
+ func (bp *baseProvider) Name() string {
+@@ -62,9 +64,7 @@ func (bp *baseProvider) Version() uint32 {
+ }
+ 
+ func (bp *baseProvider) Initial() error {
+-	if bp.healthCheck.auto() {
+-		go bp.healthCheck.process()
+-	}
++	bp.healthCheck.start()
+ 	return nil
+ }
+ 
+@@ -100,18 +100,28 @@ func (bp *baseProvider) RegisterHealthCheckTask(url string, expectedStatus utils
+ 	bp.healthCheck.registerHealthCheckTask(url, expectedStatus, filter, interval)
+ }
+ 
++func (bp *baseProvider) leastLoadHealthCheck() *HealthCheck { return bp.healthCheck }
++
+ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
++	bp.updateMutex.Lock()
++	defer bp.updateMutex.Unlock()
+ 	bp.mutex.Lock()
+-	defer bp.mutex.Unlock()
+-	bp.proxies = proxies
+-	bp.version += 1
+-	bp.healthCheck.setProxies(proxies)
+-	if bp.healthCheck.auto() {
+-		go bp.healthCheck.check()
++	if bp.closed {
++		bp.mutex.Unlock()
++		return
+ 	}
++	bp.proxies = append([]C.Proxy(nil), proxies...)
++	bp.version++
++	bp.mutex.Unlock()
++	bp.healthCheck.setProxies(proxies)
+ }
+ 
+ func (bp *baseProvider) Close() error {
++	bp.updateMutex.Lock()
++	bp.mutex.Lock()
++	bp.closed = true
++	bp.mutex.Unlock()
++	bp.updateMutex.Unlock()
+ 	bp.healthCheck.close()
+ 	return nil
+ }
+@@ -322,6 +332,8 @@ func NewCompatibleProvider(name string, proxies []C.Proxy, hc *HealthCheck) (*Co
+ 		return nil, errors.New("provider need one proxy at least")
+ 	}
+ 
++	hc.setProxies(proxies)
++
+ 	pd := &compatibleProvider{
+ 		baseProvider: baseProvider{
+ 			name:        name,
+diff --git a/adapter/provider/testdata/leastload_observer_xray_v26.10.31.json b/adapter/provider/testdata/leastload_observer_xray_v26.10.31.json
+new file mode 100644
+index 0000000..be667f9
+--- /dev/null
++++ b/adapter/provider/testdata/leastload_observer_xray_v26.10.31.json
+@@ -0,0 +1,889 @@
++{
++  "xrayCommit": "a4a3dff5b20c2faae567b742c172c7b95e75c083",
++  "mihomoCommit": "0455d0d28c4526937380505153e65a843d8612e8",
++  "source": "app/observatory/burst/healthping{,_result}.go; actual methods with clock/RNG/probe seams only",
++  "statistics": [
++    {
++      "name": "empty",
++      "intervalNs": 10000000000,
++      "sampling": 4,
++      "samples": [],
++      "nowNs": 0,
++      "want": {
++        "All": 0,
++        "Fail": 0,
++        "Average": 0,
++        "Deviation": 0,
++        "Min": 0,
++        "Max": 0
++      }
++    },
++    {
++      "name": "Xray_ring_replacement",
++      "intervalNs": 10000000000,
++      "sampling": 4,
++      "samples": [
++        {
++          "atNs": 0,
++          "rttNs": 60,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 140,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 60,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 140,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 60,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 60,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 140,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 60,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 140,
++          "failed": false
++        }
++      ],
++      "nowNs": 0,
++      "want": {
++        "All": 4,
++        "Fail": 0,
++        "Average": 100,
++        "Deviation": 40,
++        "Min": 60,
++        "Max": 140
++      }
++    },
++    {
++      "name": "Xray_half_failures",
++      "intervalNs": 10000000000,
++      "sampling": 4,
++      "samples": [
++        {
++          "atNs": 0,
++          "rttNs": 60,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 140,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 0,
++          "failed": true
++        },
++        {
++          "atNs": 0,
++          "rttNs": 0,
++          "failed": true
++        }
++      ],
++      "nowNs": 0,
++      "want": {
++        "All": 4,
++        "Fail": 2,
++        "Average": 100,
++        "Deviation": 40,
++        "Min": 60,
++        "Max": 140
++      }
++    },
++    {
++      "name": "Xray_all_failures",
++      "intervalNs": 10000000000,
++      "sampling": 4,
++      "samples": [
++        {
++          "atNs": 0,
++          "rttNs": 0,
++          "failed": true
++        },
++        {
++          "atNs": 0,
++          "rttNs": 0,
++          "failed": true
++        },
++        {
++          "atNs": 0,
++          "rttNs": 0,
++          "failed": true
++        },
++        {
++          "atNs": 0,
++          "rttNs": 0,
++          "failed": true
++        }
++      ],
++      "nowNs": 0,
++      "want": {
++        "All": 4,
++        "Fail": 4,
++        "Average": 0,
++        "Deviation": 0,
++        "Min": 0,
++        "Max": 0
++      }
++    },
++    {
++      "name": "single_odd_nanoseconds",
++      "intervalNs": 10000000000,
++      "sampling": 2,
++      "samples": [
++        {
++          "atNs": 0,
++          "rttNs": 61,
++          "failed": false
++        }
++      ],
++      "nowNs": 0,
++      "want": {
++        "All": 1,
++        "Fail": 0,
++        "Average": 61,
++        "Deviation": 30,
++        "Min": 61,
++        "Max": 61
++      }
++    },
++    {
++      "name": "population_uses_integer_average",
++      "intervalNs": 10000000000,
++      "sampling": 2,
++      "samples": [
++        {
++          "atNs": 0,
++          "rttNs": 1,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 4,
++          "failed": false
++        }
++      ],
++      "nowNs": 0,
++      "want": {
++        "All": 2,
++        "Fail": 0,
++        "Average": 2,
++        "Deviation": 1,
++        "Min": 1,
++        "Max": 4
++      }
++    },
++    {
++      "name": "submillisecond_precision",
++      "intervalNs": 10000000000,
++      "sampling": 2,
++      "samples": [
++        {
++          "atNs": 0,
++          "rttNs": 100001,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 900009,
++          "failed": false
++        }
++      ],
++      "nowNs": 0,
++      "want": {
++        "All": 2,
++        "Fail": 0,
++        "Average": 500005,
++        "Deviation": 400004,
++        "Min": 100001,
++        "Max": 900009
++      }
++    },
++    {
++      "name": "beyond_uint16_milliseconds",
++      "intervalNs": 10000000000,
++      "sampling": 2,
++      "samples": [
++        {
++          "atNs": 0,
++          "rttNs": 70000000123,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 70000000457,
++          "failed": false
++        }
++      ],
++      "nowNs": 0,
++      "want": {
++        "All": 2,
++        "Fail": 0,
++        "Average": 70000000290,
++        "Deviation": 167,
++        "Min": 70000000123,
++        "Max": 70000000457
++      }
++    },
++    {
++      "name": "expiry_equality_retained",
++      "intervalNs": 10000000000,
++      "sampling": 1,
++      "samples": [
++        {
++          "atNs": 0,
++          "rttNs": 60,
++          "failed": false
++        }
++      ],
++      "nowNs": 20000000000,
++      "want": {
++        "All": 1,
++        "Fail": 0,
++        "Average": 60,
++        "Deviation": 30,
++        "Min": 60,
++        "Max": 60
++      }
++    },
++    {
++      "name": "expiry_plus_nanosecond_excluded",
++      "intervalNs": 10000000000,
++      "sampling": 1,
++      "samples": [
++        {
++          "atNs": 0,
++          "rttNs": 60,
++          "failed": false
++        }
++      ],
++      "nowNs": 20000000001,
++      "want": {
++        "All": 0,
++        "Fail": 0,
++        "Average": 0,
++        "Deviation": 0,
++        "Min": 0,
++        "Max": 0
++      }
++    },
++    {
++      "name": "latest_failure_retains_liveness",
++      "intervalNs": 10000000000,
++      "sampling": 3,
++      "samples": [
++        {
++          "atNs": 0,
++          "rttNs": 60,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 140,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 0,
++          "failed": true
++        }
++      ],
++      "nowNs": 0,
++      "want": {
++        "All": 3,
++        "Fail": 1,
++        "Average": 100,
++        "Deviation": 40,
++        "Min": 60,
++        "Max": 140
++      }
++    },
++    {
++      "name": "success_expired_failure_recent",
++      "intervalNs": 10000000000,
++      "sampling": 2,
++      "samples": [
++        {
++          "atNs": 0,
++          "rttNs": 60,
++          "failed": false
++        },
++        {
++          "atNs": 30000000000,
++          "rttNs": 0,
++          "failed": true
++        }
++      ],
++      "nowNs": 40000000001,
++      "want": {
++        "All": 1,
++        "Fail": 1,
++        "Average": 0,
++        "Deviation": 0,
++        "Min": 0,
++        "Max": 0
++      }
++    },
++    {
++      "name": "zero_success_is_not_stored",
++      "intervalNs": 10000000000,
++      "sampling": 1,
++      "samples": [
++        {
++          "atNs": 0,
++          "rttNs": 60,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 0,
++          "failed": false
++        }
++      ],
++      "nowNs": 0,
++      "want": {
++        "All": 1,
++        "Fail": 0,
++        "Average": 60,
++        "Deviation": 30,
++        "Min": 60,
++        "Max": 60
++      }
++    },
++    {
++      "name": "zero_is_not_failure",
++      "intervalNs": 10000000000,
++      "sampling": 2,
++      "samples": [
++        {
++          "atNs": 0,
++          "rttNs": 0,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 0,
++          "failed": true
++        }
++      ],
++      "nowNs": 0,
++      "want": {
++        "All": 1,
++        "Fail": 1,
++        "Average": 0,
++        "Deviation": 0,
++        "Min": 0,
++        "Max": 0
++      }
++    },
++    {
++      "name": "new_success_recovers_expired_window",
++      "intervalNs": 10000000000,
++      "sampling": 2,
++      "samples": [
++        {
++          "atNs": 0,
++          "rttNs": 60,
++          "failed": false
++        },
++        {
++          "atNs": 40000000000,
++          "rttNs": 0,
++          "failed": true
++        },
++        {
++          "atNs": 40000000001,
++          "rttNs": 141,
++          "failed": false
++        }
++      ],
++      "nowNs": 40000000001,
++      "want": {
++        "All": 2,
++        "Fail": 1,
++        "Average": 141,
++        "Deviation": 70,
++        "Min": 141,
++        "Max": 141
++      }
++    },
++    {
++      "name": "maximum_sample_count",
++      "intervalNs": 10000000000,
++      "sampling": 64,
++      "samples": [
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        },
++        {
++          "atNs": 0,
++          "rttNs": 300000000000,
++          "failed": false
++        }
++      ],
++      "nowNs": 0,
++      "want": {
++        "All": 64,
++        "Fail": 0,
++        "Average": 300000000000,
++        "Deviation": 0,
++        "Min": 300000000000,
++        "Max": 300000000000
++      }
++    }
++  ],
++  "round": {
++    "intervalNs": 10000000000,
++    "sampling": 2,
++    "jitterNs": [
++      1000000000,
++      19000000000,
++      2000000000,
++      8000000000
++    ],
++    "results": [
++      {
++        "atNs": 0,
++        "rttNs": 60,
++        "failed": false
++      },
++      {
++        "atNs": 0,
++        "rttNs": 140,
++        "failed": false
++      },
++      {
++        "atNs": 0,
++        "rttNs": 60,
++        "failed": false
++      },
++      {
++        "atNs": 0,
++        "rttNs": 0,
++        "failed": true
++      },
++      {
++        "atNs": 0,
++        "rttNs": 80,
++        "failed": false
++      }
++    ],
++    "steps": [
++      {
++        "atNs": 0,
++        "requests": 1,
++        "pending": 2,
++        "want": {
++          "All": 1,
++          "Fail": 0,
++          "Average": 60,
++          "Deviation": 30,
++          "Min": 60,
++          "Max": 60
++        }
++      },
++      {
++        "atNs": 1000000000,
++        "requests": 2,
++        "pending": 1,
++        "want": {
++          "All": 2,
++          "Fail": 0,
++          "Average": 100,
++          "Deviation": 40,
++          "Min": 60,
++          "Max": 140
++        }
++      },
++      {
++        "atNs": 19000000000,
++        "requests": 3,
++        "pending": 0,
++        "want": {
++          "All": 2,
++          "Fail": 0,
++          "Average": 100,
++          "Deviation": 40,
++          "Min": 60,
++          "Max": 140
++        }
++      },
++      {
++        "atNs": 20000000000,
++        "requests": 3,
++        "pending": 2,
++        "want": {
++          "All": 2,
++          "Fail": 0,
++          "Average": 100,
++          "Deviation": 40,
++          "Min": 60,
++          "Max": 140
++        }
++      },
++      {
++        "atNs": 22000000000,
++        "requests": 4,
++        "pending": 1,
++        "want": {
++          "All": 2,
++          "Fail": 1,
++          "Average": 60,
++          "Deviation": 30,
++          "Min": 60,
++          "Max": 60
++        }
++      },
++      {
++        "atNs": 28000000000,
++        "requests": 5,
++        "pending": 0,
++        "want": {
++          "All": 2,
++          "Fail": 1,
++          "Average": 80,
++          "Deviation": 40,
++          "Min": 80,
++          "Max": 80
++        }
++      }
++    ]
++  }
++}
+diff --git a/hub/executor/executor.go b/hub/executor/executor.go
+index 796face..ebd9d8e 100644
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -530,7 +530,10 @@ func updateIPTables(cfg *config.Config) {
+ }
+ 
+ func Shutdown() {
++	mux.Lock()
++	defer mux.Unlock()
+ 	listener.Cleanup()
++	tunnel.UpdateProxies(nil, nil)
+ 	tproxy.CleanupTProxyIPTables()
+ 	resolver.StoreFakePoolState()
+ 
+diff --git a/tunnel/provider_lifecycle_test.go b/tunnel/provider_lifecycle_test.go
+new file mode 100644
+index 0000000..1fe4e91
+--- /dev/null
++++ b/tunnel/provider_lifecycle_test.go
+@@ -0,0 +1,91 @@
++package tunnel_test
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/adapter/provider"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++	"github.com/metacubex/mihomo/tunnel"
++)
++
++type lifecycleProvider struct {
++	P.ProxyProvider
++	closed     atomic.Int32
++	afterClose func()
++}
++
++func (p *lifecycleProvider) Close() error {
++	p.closed.Add(1)
++	if p.afterClose != nil {
++		p.afterClose()
++	}
++	return nil
++}
++
++func TestProviderReloadClosesRetiredKeepsRetainedAndPublishesBeforeJoin(t *testing.T) {
++	old, next := &lifecycleProvider{}, &lifecycleProvider{}
++	t.Cleanup(func() { tunnel.UpdateProxies(nil, nil) })
++	tunnel.UpdateProxies(nil, map[string]P.ProxyProvider{"old": old})
++	tunnel.UpdateProxies(nil, map[string]P.ProxyProvider{"renamed": old})
++	if old.closed.Load() != 0 {
++		t.Fatal("retained instance closed on rename")
++	}
++	old.afterClose = func() {
++		if tunnel.Providers()["new"] != next {
++			t.Error("close ran before new provider map was published")
++		}
++		// Reentering UpdateProxies would deadlock if close ran under configMux.
++		tunnel.UpdateProxies(nil, map[string]P.ProxyProvider{"new": next})
++	}
++	tunnel.UpdateProxies(nil, map[string]P.ProxyProvider{"new": next})
++	if old.closed.Load() != 1 || next.closed.Load() != 0 {
++		t.Fatal("retired/retained close behavior")
++	}
++}
++
++func TestProviderReloadCancelsRealObserverHTTPAndInvalidatesSnapshots(t *testing.T) {
++	started, finished := make(chan struct{}, 10), make(chan struct{}, 10)
++	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
++		started <- struct{}{}
++		<-r.Context().Done()
++		finished <- struct{}{}
++	}))
++	defer server.Close()
++	proxy := adapter.NewProxy(outbound.NewDirect())
++	hc := provider.NewHealthCheck([]C.Proxy{proxy}, "", 5000, 0, false, nil)
++	owner, err := provider.NewCompatibleProvider("old", []C.Proxy{proxy}, hc)
++	if err != nil {
++		t.Fatal(err)
++	}
++	observer, err := provider.RegisterLeastLoadObserver(owner, provider.LeastLoadPolicy{
++		Cadence: provider.LeastLoadBoundedBurst, URL: server.URL, Interval: 10 * time.Second, Sampling: 2, Timeout: 5 * time.Second})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = observer.Close(); tunnel.UpdateProxies(nil, nil); _ = owner.Close() })
++	tunnel.UpdateProxies(nil, map[string]P.ProxyProvider{"old": owner})
++	if err := owner.Initial(); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-started:
++	case <-time.After(5 * time.Second):
++		t.Fatal("registered provider did not probe")
++	}
++	tunnel.UpdateProxies(nil, nil)
++	if _, err := observer.Snapshot(); err == nil {
++		t.Fatal("retired provider retained live snapshots")
++	}
++	select {
++	case <-finished:
++	case <-time.After(5 * time.Second):
++		t.Fatal("reload left an inflight HTTP request")
++	}
++}
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index 86dbc14..f313a11 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -7,6 +7,7 @@ import (
+ 	"net"
+ 	"net/netip"
+ 	"path/filepath"
++	"reflect"
+ 	"runtime"
+ 	"strings"
+ 	"sync"
+@@ -229,9 +230,26 @@ func RuleProviders() map[string]P.RuleProvider {
+ // UpdateProxies handle update proxies
+ func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) {
+ 	configMux.Lock()
++	previous := providers
+ 	proxies = newProxies
+ 	providers = newProviders
+ 	configMux.Unlock()
++	// Close after publishing, outside configMux: cancellation can finish dials
++	// that need the tunnel lock. Retained provider instances keep their checks.
++	for _, old := range previous {
++		retained := false
++		for _, current := range newProviders {
++			if reflect.ValueOf(old).Comparable() && reflect.ValueOf(current).Comparable() && old == current {
++				retained = true
++				break
++			}
++		}
++		if !retained {
++			if closer, ok := old.(interface{ Close() error }); ok {
++				_ = closer.Close()
++			}
++		}
++	}
+ }
+ 
+ func UpdateListeners(newListeners map[string]C.InboundListener) {
