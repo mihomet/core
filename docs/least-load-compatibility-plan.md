@@ -1,0 +1,140 @@
+# Xray leastLoad: next downstream core stage
+
+Status: reviewed design, not implemented or advertised as a capability. The
+current candidate patch adds REALITY verification only. No app converter,
+subscription, core pin or release changes belong to this stage.
+
+## Pinned reference and evidence
+
+- Xray `v26.10.31`, commit `a4a3dff5b20c2faae567b742c172c7b95e75c083`:
+  `app/router/strategy_leastload.go`, `weight.go`, `balancing.go`,
+  `infra/conf/router_strategy.go`, `app/proxyman/outbound/outbound.go`, and
+  `app/observatory/burst/{healthping.go,healthping_result.go,burstobserver.go,ping.go}`.
+- Mihomo `v1.19.34`, commit `0455d0d28c4526937380505153e65a843d8612e8`:
+  `adapter/outboundgroup/{loadbalance.go,urltest.go,parser.go,groupbase.go}`,
+  `adapter/adapter.go`, `adapter/provider/{provider.go,healthcheck.go}`,
+  `constant/adapters.go`, `config/utils.go`, `hub/executor/executor.go`, and
+  `tunnel/tunnel.go`.
+- Orchestrator (Neon) independently reviewed the first fifteen source snapshots
+  and sixteen follow-up snapshots. Codex checked the core algorithm and the
+  remaining graph/lifecycle definitions against the full pinned trees. Static
+  review is not Android runtime or client compatibility evidence.
+
+## Required behavior
+
+A provider's names are opaque. There is no intrinsic `tier` field in the
+reviewed Xray balancer configuration. Selector prefixes and explicit weight
+rules can refer to any names and any number of nodes. A flat URI list does not
+carry missing balancer relationships; the converter must not invent them.
+
+With burst observatory data, leastLoad ranks successful recent measurements by
+`RTTDeviation * sqrt(cost)`, then average RTT, failure count, descending sample
+count, and tag. It does not rank by the last ping or current traffic load.
+One successful sample receives deviation `average / 2`; two or more use
+population standard deviation. Failures contribute to the failure ratio, not
+RTT averages. Samples expire after `2 * interval * sampling`. Burst liveness
+means at least one successful sample in this window, even if the latest failed.
+The basic non-burst observer is a separate mode: it supplies its last delay as
+both average and deviation; it cannot silently stand in for burst statistics.
+
+`costs` uses the first matching rule. Plain matches are case-sensitive
+substrings; regex rules use Go RE2. A positive explicit value wins. Otherwise
+Xray extracts the first decimal number from the matched substring, not
+arbitrarily from the whole tag; no number means the default cost of one.
+Auto-extracted zero is a real edge case and must not be silently replaced by
+one. Float32 config values and duration truncation belong in differential tests.
+
+The eligible pool excludes unobserved/dead nodes, nodes at or above `maxRTT`,
+and nodes above the configured failure ratio when tolerance is positive.
+Tolerance zero disables that ratio filter. With burst data, `maxRTT` compares
+Xray's average delay in milliseconds; equality is rejected.
+
+Selection follows Xray's three `baselines`/`expected` modes. A passing baseline
+can retain more than `expected` nodes. `expected > eligible count` returns all
+eligible nodes before considering baselines. With baselines and expected zero,
+no passing baseline yields an empty selection. Each connection chooses
+uniformly from the selected pool. Empty selection uses the configured fallback;
+it must not quietly select the first member or use DIRECT/COMPATIBLE.
+Xray itself returns an error without a fallback; any default-handler behavior
+outside its balancer is a separate routing contract, not an inferred Mihomo rule.
+
+## Architecture decision and remaining gates
+
+Prefer `type: load-balance` with a new `strategy: least-load` over a new
+AdapterType. This preserves the existing REST type `LoadBalance`. Verify its
+JSON and client handling before claiming application compatibility. New YAML
+fields still require a capability/version contract, since an older core may
+ignore unknown fields.
+
+Reuse provider health-check scheduling where it preserves the required data
+and cadence. Do not add a second independent probe loop per group. However,
+Neon's smallest proposal of using only `DelayHistoryForTestUrl` is insufficient
+for an unrestricted Xray-compatible claim:
+
+- The history is capped at ten entries and stores uint16 milliseconds; Xray's
+  statistics use durations and permit a configurable sample count.
+- History is keyed by URL, not the balancer's observer settings. Manual probes
+  and differing expected-status policies can contribute to that same history.
+- `unified-delay` can change the measurement. `AliveForTestUrl` reports only
+  the most recent result, unlike Xray's window-based liveness.
+- A provider's nonzero check interval is retained by `registerHealthCheckTask`;
+  deriving window validity from a different group interval is incorrect.
+- Ordinary Mihomo periodic checks do not reproduce Xray burst scheduling.
+
+Before implementing the runtime, choose and test an explicit supported
+measurement contract. A restricted native strategy can reject unsupported
+sampling/method/observer combinations, but the app must not advertise it as a
+lossless conversion for other Xray configurations. Exact burst compatibility
+needs bounded observer data at the existing check layer, including its actual
+cadence and precision. It must not be approximated by guessing those values.
+Direct `connectivity` probes and override APIs remain unsupported until their
+VPN/TProxy routing and capability contracts are designed and tested.
+
+Do not introduce a group-owned background loop relying on an uncalled Close.
+`tunnel.UpdateProxies` only replaces maps under a mutex. Existing provider
+wrappers close health checks through their finalizers, and ApplyConfig requests
+GC; a new group's lifetime does not gain explicit cancellation automatically.
+Any additional observer work must have demonstrable cancellation on reload.
+
+`config/utils.go:proxyGroupsDagSort` currently builds and traverses only
+`GroupCommonOption.Proxies`. A new runtime fallback to a group must participate
+in graph construction, topological traversal and cycle reporting, not just the
+parser lookup. Forward references, self-cycles and mixed member/fallback cycles
+must work correctly. Keep fallback separate from the candidate pool so its
+members are not accidentally selected as ordinary balanced nodes.
+
+## Bounded implementation sequence
+
+1. Add pure weight/filter/sort/selection functions and differential vectors
+   from the pinned Xray implementation. No Android or app format change yet.
+2. Resolve the observer contract above. Extend the existing check pipeline
+   only as necessary; test sample precision, cadence, isolation, bounded memory,
+   lazy operation, provider refresh and cancellation before wiring selection.
+3. Add the `least-load` strategy inside load-balance, explicit fallback and
+   full graph validation. Reject invalid regex, nonfinite weights/durations,
+   unsupported observer settings and irrelevant strategy options during parsing.
+   Use a distinct failure-ratio field; do not reuse url-test's millisecond
+   hysteresis `tolerance` without a documented mapping.
+4. Add capability reporting and parse/runtime tests proving old cores cannot
+   silently accept unsupported required behavior. Converter integration is a
+   separate app change after both bundled and root-updated cores qualify.
+5. Run focused/race and complete upstream suites, Android API 26 cross-builds,
+   client emulator gates and relevant VPN/TProxy checks before release.
+
+## Acceptance tests
+
+- Stable RTT distribution beats a lower last ping with greater deviation;
+  a single sample never receives an artificial zero deviation.
+- First-match substring/RE2 costs, positive vs auto values, zero, decimals and
+  arbitrary labels reproduce the pinned Xray selection, without tier heuristics.
+- Window liveness differs correctly from the last probe; maxRTT and failure-ratio
+  equality boundaries, zero tolerance and unobserved nodes match Xray.
+- All three baseline/expected modes, oversize expected counts, baseline pool
+  expansion, all five tie-breaks and per-connection pool selection are covered.
+- No eligible node invokes explicit fallback or rejects traffic. Recovery returns
+  to the primary pool. A first-member or implicit DIRECT route cannot pass.
+- Fallback leaf/group forward references work; self and mixed cycles fail.
+- Fake-clock expiry, sample replacement, actual provider cadence, distinct probe
+  policies, lazy wakeup and reload are bounded and deterministic under tests.
+- Concurrent sampling, selection, provider refresh and reload pass the race
+  detector; existing load-balance strategies and REST output remain compatible.

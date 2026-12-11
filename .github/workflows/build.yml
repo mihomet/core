@@ -55,8 +55,50 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 core-build/client_release.py resolve
 
-  build:
+  runtime-tests:
     needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: MetaCubeX/mihomo
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+          path: interop-mihomo
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: XTLS/Xray-core
+          ref: a4a3dff5b20c2faae567b742c172c7b95e75c083 # v26.10.31
+          persist-credentials: false
+          path: interop-xray
+      - name: Apply candidate and run upstream tests with production Go 1.26
+        run: |
+          git -C interop-mihomo apply --check "$PWD/core-patch/mihomo-android-nonroot.patch"
+          git -C interop-mihomo apply "$PWD/core-patch/mihomo-android-nonroot.patch"
+          docker run --rm --init --cpus=2 --memory=3g \
+            -v "$PWD/interop-mihomo:/src" \
+            -v mihomet-core-gomodcache:/gomodcache -v mihomet-core-gocache:/gocache \
+            -v mihomet-core-v2ray-interop:/tmp/mihomo-vmess-interop \
+            -e GOMODCACHE=/gomodcache -e GOCACHE=/gocache -e GOTOOLCHAIN=local \
+            -e GOMAXPROCS=2 -e GOMEMLIMIT=2GiB -e GOFLAGS=-p=2 -w /src golang:1.26 \
+            go test -mod=readonly -p 2 -timeout=20m ./...
+          docker run --rm --init --cpus=2 --memory=3g \
+            -v "$PWD/interop-mihomo:/src" \
+            -v mihomet-core-gomodcache:/gomodcache -v mihomet-core-gocache:/gocache \
+            -v mihomet-core-v2ray-interop:/tmp/mihomo-vmess-interop \
+            -e GOMODCACHE=/gomodcache -e GOCACHE=/gocache -e GOTOOLCHAIN=local \
+            -e GOMAXPROCS=2 -e GOMEMLIMIT=2GiB -e GOFLAGS=-p=2 -w /src golang:1.26 \
+            go test -mod=readonly -tags with_gvisor -p 2 -timeout=20m ./...
+      - name: REALITY handshake with separately built Xray and Mihomo
+        env:
+          MIHOMO_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: ./core-build/test-reality-interop.sh interop-mihomo interop-xray
+
+  build:
+    needs: [resolve, runtime-tests]
     if: needs.resolve.outputs.build == 'true'
     runs-on: ubuntu-latest
     env:
@@ -172,7 +214,7 @@ jobs:
             core-smoke.json
 
   publish:
-    needs: [resolve, build, smoke-apk, smoke]
+    needs: [resolve, runtime-tests, build, smoke-apk, smoke]
     if: needs.resolve.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:

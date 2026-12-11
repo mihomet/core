@@ -1,7 +1,7 @@
 # mihomo-android-nonroot.patch — Mihomet Android integration patches
 #
-# Target:   MetaCubeX/mihomo v1.19.33 and v1.19.34.
-#           Non-root TUN support and initial controller readiness.
+# Target:   MetaCubeX/mihomo v1.19.34.
+#           Non-root TUN, controller readiness and candidate REALITY ML-DSA-65.
 #
 # Problem:  On stock, non-root Android the sing-tun package manager reads
 #           /data/system/packages.xml (sing-tun packages_android.go), which a
@@ -40,13 +40,16 @@
 # The key is validated as unpadded base64url of the ML-DSA-65 public key and
 # is enforced against the first certificate extension over the authenticated
 # ClientHello/ServerHello transcript. Without the option, existing behavior is
-# unchanged. This does not alter X25519MLKEM768 key exchange behavior.
+# unchanged. URI pqv and XHTTP download verification keys are preserved.
+# WebSocket with mandatory ML-DSA verification is rejected because its TLS
+# path bypasses REALITY. Configuring ML-DSA enables the modern hybrid
+# ClientHello share; old configurations retain their existing behavior.
 
 diff --git a/adapter/outbound/reality.go b/adapter/outbound/reality.go
-index 70c7bc7..0356f24 100644
+index 70c7bc7..d8402ea 100644
 --- a/adapter/outbound/reality.go
 +++ b/adapter/outbound/reality.go
-@@ -7,21 +7,38 @@ import (
+@@ -7,20 +7,38 @@ import (
  	"errors"
  	"fmt"
  
@@ -70,8 +73,10 @@ index 70c7bc7..0356f24 100644
 +	}
  	if o.PublicKey != "" {
  		config := new(tlsC.RealityConfig)
- 		config.SupportX25519MLKEM768 = o.SupportX25519MLKEM768
- 
+-		config.SupportX25519MLKEM768 = o.SupportX25519MLKEM768
++		// Modern Xray servers with ML-DSA require the hybrid ClientHello share.
++		config.SupportX25519MLKEM768 = o.SupportX25519MLKEM768 || o.Mldsa65Verify != ""
++
 +		if o.Mldsa65Verify != "" {
 +			key, err := base64.RawURLEncoding.DecodeString(o.Mldsa65Verify)
 +			if err != nil || len(key) != mldsa65.PublicKeySize {
@@ -83,16 +88,15 @@ index 70c7bc7..0356f24 100644
 +			}
 +			config.Mldsa65Verify = key
 +		}
-+
+ 
  		const x25519ScalarSize = 32
  		publicKey, err := base64.RawURLEncoding.DecodeString(o.PublicKey)
- 		if err != nil || len(publicKey) != x25519ScalarSize {
 diff --git a/adapter/outbound/reality_test.go b/adapter/outbound/reality_test.go
 new file mode 100644
-index 0000000..d635cd1
+index 0000000..be3aeba
 --- /dev/null
 +++ b/adapter/outbound/reality_test.go
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,68 @@
 +package outbound
 +
 +import (
@@ -123,6 +127,9 @@ index 0000000..d635cd1
 +	if err != nil {
 +		t.Fatalf("valid ML-DSA-65 verification key rejected: %v", err)
 +	}
++	if !parsed.SupportX25519MLKEM768 {
++		t.Fatal("ML-DSA did not enable the modern Xray hybrid share")
++	}
 +	if string(parsed.Mldsa65Verify) != string(mldsaKey.Bytes()) {
 +		t.Fatal("parsed ML-DSA-65 verification key changed")
 +	}
@@ -131,18 +138,583 @@ index 0000000..d635cd1
 +		t.Fatal("ML-DSA-65 verification was silently ignored without a REALITY public key")
 +	}
 +
-+	for _, invalid := range []string{"not-base64", base64.RawURLEncoding.EncodeToString(make([]byte, mldsa65.PublicKeySize-1))} {
++	for _, invalid := range []string{
++		"not-base64", " ", encodedVerifyKey + "=",
++		base64.StdEncoding.EncodeToString(mldsaKey.Bytes()),
++		base64.RawURLEncoding.EncodeToString(make([]byte, mldsa65.PublicKeySize-1)),
++		base64.RawURLEncoding.EncodeToString(make([]byte, mldsa65.PublicKeySize+1)),
++	} {
 +		options.Mldsa65Verify = invalid
 +		if _, err := options.Parse(); err == nil {
 +			t.Fatalf("invalid ML-DSA-65 verification key accepted: %q", invalid)
 +		}
 +	}
 +}
++
++func TestRealityOptionsParseLegacy(t *testing.T) {
++	if parsed, err := (RealityOptions{}).Parse(); err != nil || parsed != nil {
++		t.Fatalf("non-REALITY options changed: %v, %v", parsed, err)
++	}
++	publicKey := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
++	parsed, err := (RealityOptions{PublicKey: publicKey, ShortID: "0123456789abcdef"}).Parse()
++	if err != nil || parsed == nil || len(parsed.Mldsa65Verify) != 0 || parsed.SupportX25519MLKEM768 {
++		t.Fatalf("legacy REALITY options changed: %v, %v", parsed, err)
++	}
++	verifyKey := base64.RawURLEncoding.EncodeToString(make([]byte, mldsa65.PublicKeySize))
++	if _, err := (RealityOptions{PublicKey: "invalid", Mldsa65Verify: verifyKey}).Parse(); err == nil {
++		t.Fatal("invalid X25519 public key accepted with ML-DSA verification")
++	}
++}
+diff --git a/adapter/outbound/trojan.go b/adapter/outbound/trojan.go
+index d581e80..fae5281 100644
+--- a/adapter/outbound/trojan.go
++++ b/adapter/outbound/trojan.go
+@@ -326,6 +326,10 @@ func NewTrojan(option TrojanOption) (*Trojan, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	// The WebSocket path uses ordinary TLS and cannot enforce REALITY verification.
++	if option.Network == "ws" && option.RealityOpts.Mldsa65Verify != "" {
++		return nil, errors.New("REALITY ML-DSA-65 verification is not supported with WebSocket")
++	}
+ 	securityModes := make([]string, 0, 4)
+ 	if t.shadowTLSConfig != nil {
+ 		securityModes = append(securityModes, "ShadowTLS")
+diff --git a/adapter/outbound/vless.go b/adapter/outbound/vless.go
+index 1e5b168..e46ca7c 100644
+--- a/adapter/outbound/vless.go
++++ b/adapter/outbound/vless.go
+@@ -533,6 +533,10 @@ func NewVless(option VlessOption) (*Vless, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	// The WebSocket path uses ordinary TLS and cannot enforce REALITY verification.
++	if option.Network == "ws" && option.RealityOpts.Mldsa65Verify != "" {
++		return nil, errors.New("REALITY ML-DSA-65 verification is not supported with WebSocket")
++	}
+ 	securityModes := make([]string, 0, 4)
+ 	if v.shadowTLSConfig != nil {
+ 		securityModes = append(securityModes, "ShadowTLS")
+diff --git a/adapter/outbound/vmess.go b/adapter/outbound/vmess.go
+index 04a53af..7a4845c 100644
+--- a/adapter/outbound/vmess.go
++++ b/adapter/outbound/vmess.go
+@@ -536,6 +536,10 @@ func NewVmess(option VmessOption) (*Vmess, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	// The WebSocket path uses ordinary TLS and cannot enforce REALITY verification.
++	if option.Network == "ws" && option.RealityOpts.Mldsa65Verify != "" {
++		return nil, errors.New("REALITY ML-DSA-65 verification is not supported with WebSocket")
++	}
+ 	securityModes := make([]string, 0, 5)
+ 	if v.shadowTLSConfig != nil {
+ 		securityModes = append(securityModes, "ShadowTLS")
+diff --git a/adapter/reality_mldsa_test.go b/adapter/reality_mldsa_test.go
+new file mode 100644
+index 0000000..cff16b8
+--- /dev/null
++++ b/adapter/reality_mldsa_test.go
+@@ -0,0 +1,57 @@
++package adapter_test
++
++import (
++	"encoding/base64"
++	"fmt"
++	"strings"
++	"testing"
++
++	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
++	"github.com/metacubex/mihomo/adapter"
++	"go.yaml.in/yaml/v3"
++)
++
++func TestRealityMLDSAYAML(t *testing.T) {
++	key := base64.RawURLEncoding.EncodeToString(make([]byte, mldsa65.PublicKeySize))
++	pub := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
++	for _, kind := range []string{"vless", "vmess", "trojan"} {
++		for _, network := range []string{"tcp", "ws"} {
++			t.Run(kind+"/"+network, func(t *testing.T) {
++				config := fmt.Sprintf(`name: test
++server: example.com
++port: 443
++type: %s
++network: %s
++tls: true
++uuid: b831381d-6324-4d53-ad4f-8cda48b30811
++password: test-password
++alterId: 0
++cipher: auto
++client-fingerprint: chrome
++reality-opts:
++  public-key: %s
++  mldsa65-verify: %s
++`, kind, network, pub, key)
++				var mapping map[string]any
++				if err := yaml.Unmarshal([]byte(config), &mapping); err != nil {
++					t.Fatal(err)
++				}
++				proxy, err := adapter.ParseProxy(mapping)
++				if network == "ws" {
++					if err == nil || !strings.Contains(err.Error(), "not supported with WebSocket") {
++						t.Fatalf("WebSocket silently ignored ML-DSA verification: %v", err)
++					}
++					return
++				}
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer proxy.Close()
++				mapping["reality-opts"].(map[string]any)["mldsa65-verify"] = "invalid"
++				if _, err := adapter.ParseProxy(mapping); err == nil {
++					t.Fatal("YAML ML-DSA field was ignored")
++				}
++			})
++		}
++	}
++}
+diff --git a/common/convert/converter.go b/common/convert/converter.go
+index 3861c79..5bc331c 100644
+--- a/common/convert/converter.go
++++ b/common/convert/converter.go
+@@ -175,6 +175,9 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+ 			trojan["port"] = urlTrojan.Port()
+ 			trojan["password"] = urlTrojan.User.Username()
+ 			trojan["udp"] = true
++			if query.Get("pqv") != "" {
++				trojan["reality-opts"] = realityOptionsFromQuery(query)
++			}
+ 			trojan["skip-cert-verify"], _ = strconv.ParseBool(query.Get("allowInsecure"))
+ 
+ 			if sni := query.Get("sni"); sni != "" {
+@@ -278,6 +281,25 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+ 			if jsonDc.Decode(&values) != nil {
+ 				continue
+ 			}
++			if mode, ok := values["tls"].(string); ok && strings.EqualFold(mode, "reality") {
++				return nil, fmt.Errorf("VMess JSON REALITY settings are unsupported; use a REALITY URI or native YAML")
++			}
++			for _, field := range []string{"pqv", "mldsa65Verify", "realitySettings"} {
++				// Empty optional fields do not request REALITY verification.
++				switch value := values[field].(type) {
++				case nil:
++					continue
++				case string:
++					if value == "" {
++						continue
++					}
++				case map[string]any:
++					if field == "realitySettings" && len(value) == 0 {
++						continue
++					}
++				}
++				return nil, fmt.Errorf("VMess JSON REALITY settings are unsupported; use a REALITY URI or native YAML")
++			}
+ 			tempName, ok := values["ps"].(string)
+ 			if !ok {
+ 				continue
+diff --git a/common/convert/reality_mldsa_test.go b/common/convert/reality_mldsa_test.go
+new file mode 100644
+index 0000000..7928f5a
+--- /dev/null
++++ b/common/convert/reality_mldsa_test.go
+@@ -0,0 +1,227 @@
++package convert_test
++
++import (
++	"encoding/base64"
++	"encoding/json"
++	"net/url"
++	"testing"
++
++	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/common/convert"
++)
++
++func TestConvertsREALITYMLDSAVerification(t *testing.T) {
++	key := base64.RawURLEncoding.EncodeToString(make([]byte, mldsa65.PublicKeySize))
++	pub := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
++	for _, scheme := range []string{"vless", "vmess", "trojan"} {
++		for _, publicKey := range []string{pub, ""} {
++			for _, verifyKey := range []string{key, "invalid"} {
++				uri := scheme + "://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?security=reality&type=tcp&pbk=" + publicKey + "&pqv=" + verifyKey
++				for _, input := range []string{uri, base64.StdEncoding.EncodeToString([]byte(uri))} {
++					proxies, err := convert.ConvertsV2Ray([]byte(input))
++					if err != nil || len(proxies) != 1 {
++						t.Fatalf("conversion failed: %v", err)
++					}
++					opts := proxies[0]["reality-opts"].(map[string]any)
++					if opts["mldsa65-verify"] != verifyKey {
++						t.Fatal("pqv was silently dropped")
++					}
++					proxy, err := adapter.ParseProxy(proxies[0])
++					if publicKey == "" || verifyKey == "invalid" {
++						if err == nil {
++							proxy.Close()
++							t.Fatal("invalid required verification was accepted")
++						}
++					} else {
++						if err != nil {
++							t.Fatal(err)
++						}
++						proxy.Close()
++					}
++				}
++			}
++		}
++	}
++}
++
++func TestConvertsXHTTPDownloadMLDSAVerification(t *testing.T) {
++	key := base64.RawURLEncoding.EncodeToString(make([]byte, mldsa65.PublicKeySize))
++	pub := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
++	for _, security := range []string{"reality", "tls", "none", ""} {
++		for _, keyField := range []string{"publicKey", "password"} {
++			for _, publicKey := range []string{pub, ""} {
++				reality := map[string]any{keyField: publicKey, "mldsa65Verify": key, "fingerprint": "chrome", "serverName": "download.example.com"}
++				if keyField == "password" && publicKey != "" {
++					reality["publicKey"] = "must-not-win"
++				}
++				extra, err := json.Marshal(map[string]any{"downloadSettings": map[string]any{
++					"address": "download.example.com", "port": 443, "security": security, "realitySettings": reality,
++				}})
++				if err != nil {
++					t.Fatal(err)
++				}
++				uri := "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?type=xhttp&extra=" + url.QueryEscape(string(extra))
++				proxies, err := convert.ConvertsV2Ray([]byte(uri))
++				if publicKey == "" && security == "reality" {
++					if err == nil || len(proxies) != 0 {
++						t.Fatal("REALITY download without a public key was converted")
++					}
++					continue
++				}
++				if err != nil || len(proxies) != 1 {
++					t.Fatalf("conversion failed: %v", err)
++				}
++				xhttp := proxies[0]["xhttp-opts"].(map[string]any)
++				download := xhttp["download-settings"].(map[string]any)
++				opts := download["reality-opts"].(map[string]any)
++				if opts["mldsa65-verify"] != key || download["servername"] != "download.example.com" || download["client-fingerprint"] != "chrome" {
++					t.Fatal("download REALITY fields were lost")
++				}
++				if publicKey != "" && opts["public-key"] != publicKey {
++					t.Fatal("wrong download public key")
++				}
++				proxy, err := adapter.ParseProxy(proxies[0])
++				if publicKey == "" || security != "reality" {
++					if err == nil {
++						proxy.Close()
++						t.Fatal("incomplete/inconsistent download verification was accepted")
++					}
++				} else {
++					if err != nil {
++						t.Fatal(err)
++					}
++					proxy.Close()
++				}
++			}
++		}
++	}
++}
++
++func TestConvertsXHTTPRejectsInvalidExtra(t *testing.T) {
++	uri := "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?type=xhttp&extra=" + url.QueryEscape(`{"downloadSettings":`)
++	proxies, _ := convert.ConvertsV2Ray([]byte(uri))
++	if len(proxies) != 0 {
++		t.Fatal("invalid XHTTP extra was silently discarded")
++	}
++}
++
++func TestVMessJSONCannotDropREALITYVerification(t *testing.T) {
++	for _, field := range []string{"pqv", "mldsa65Verify", "realitySettings"} {
++		data, err := json.Marshal(map[string]any{
++			"ps": "test", "add": "example.com", "port": "443", "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
++			"net": "tcp", "tls": "reality", field: "required-verification",
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		proxies, err := convert.ConvertsV2Ray([]byte("vmess://" + base64.StdEncoding.EncodeToString(data)))
++		if err == nil || len(proxies) != 0 {
++			t.Fatal("VMess JSON silently ignored REALITY verification")
++		}
++	}
++}
++
++func TestVMessJSONLegacyOptionalREALITYFields(t *testing.T) {
++	for _, tt := range []struct {
++		name   string
++		fields map[string]any
++		accept bool
++	}{
++		{"absent", nil, true},
++		{"empty pqv", map[string]any{"pqv": ""}, true},
++		{"null pqv", map[string]any{"pqv": nil}, true},
++		{"empty verify", map[string]any{"mldsa65Verify": ""}, true},
++		{"null verify", map[string]any{"mldsa65Verify": nil}, true},
++		{"empty reality", map[string]any{"realitySettings": ""}, true},
++		{"null reality", map[string]any{"realitySettings": nil}, true},
++		{"empty reality object", map[string]any{"realitySettings": map[string]any{}}, true},
++		{"all empty", map[string]any{"pqv": "", "mldsa65Verify": nil, "realitySettings": map[string]any{}}, true},
++		{"malformed pqv", map[string]any{"pqv": false}, false},
++		{"malformed verify", map[string]any{"mldsa65Verify": 42}, false},
++		{"malformed verify object", map[string]any{"mldsa65Verify": map[string]any{}}, false},
++		{"malformed reality", map[string]any{"realitySettings": []any{}}, false},
++		{"required nested verify", map[string]any{"realitySettings": map[string]any{"mldsa65Verify": "required"}}, false},
++		{"unsupported reality selector", map[string]any{"tls": "reality"}, false},
++		{"unsupported reality", map[string]any{"realitySettings": map[string]any{"publicKey": "required"}}, false},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			values := map[string]any{
++				"ps": "legacy", "add": "example.com", "port": "443", "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
++				"net": "tcp", "tls": "tls",
++			}
++			for field, value := range tt.fields {
++				values[field] = value
++			}
++			data, err := json.Marshal(values)
++			if err != nil {
++				t.Fatal(err)
++			}
++			proxies, err := convert.ConvertsV2Ray([]byte("vmess://" + base64.StdEncoding.EncodeToString(data)))
++			if !tt.accept {
++				if err == nil || len(proxies) != 0 {
++					t.Fatal("required or malformed REALITY settings were silently discarded")
++				}
++				return
++			}
++			if err != nil || len(proxies) != 1 {
++				t.Fatalf("legacy VMess with empty optional fields was rejected: %v", err)
++			}
++			if _, ok := proxies[0]["reality-opts"]; ok {
++				t.Fatal("empty optional fields invented REALITY settings")
++			}
++			proxy, err := adapter.ParseProxy(proxies[0])
++			if err != nil {
++				t.Fatal(err)
++			}
++			proxy.Close()
++		})
++	}
++}
++
++func TestXHTTPDownloadRejectsMalformedREALITY(t *testing.T) {
++	pub := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
++	for _, tt := range []struct {
++		name     string
++		download any
++		accept   bool
++	}{
++		{"boolean key", map[string]any{"security": "reality", "realitySettings": map[string]any{"publicKey": pub, "mldsa65Verify": false}}, false},
++		{"numeric key", map[string]any{"security": "reality", "realitySettings": map[string]any{"publicKey": pub, "mldsa65Verify": 42}}, false},
++		{"array key", map[string]any{"security": "reality", "realitySettings": map[string]any{"publicKey": pub, "mldsa65Verify": []any{}}}, false},
++		{"object key", map[string]any{"security": "reality", "realitySettings": map[string]any{"publicKey": pub, "mldsa65Verify": map[string]any{}}}, false},
++		{"malformed reality", map[string]any{"security": "reality", "realitySettings": "invalid"}, false},
++		{"missing reality", map[string]any{"security": "reality"}, false},
++		{"missing public key", map[string]any{"security": "reality", "realitySettings": map[string]any{}}, false},
++		{"malformed download", "invalid", false},
++		{"null optional key", map[string]any{"security": "reality", "realitySettings": map[string]any{"publicKey": pub, "mldsa65Verify": nil}}, true},
++		{"empty optional key", map[string]any{"security": "reality", "realitySettings": map[string]any{"publicKey": pub, "mldsa65Verify": ""}}, true},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			if download, ok := tt.download.(map[string]any); ok {
++				download["address"] = "download.example.com"
++				download["port"] = 443
++			}
++			extra, err := json.Marshal(map[string]any{"downloadSettings": tt.download})
++			if err != nil {
++				t.Fatal(err)
++			}
++			uri := "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?type=xhttp&extra=" + url.QueryEscape(string(extra))
++			proxies, err := convert.ConvertsV2Ray([]byte(uri))
++			if !tt.accept {
++				if err == nil || len(proxies) != 0 {
++					t.Fatal("malformed required download security was silently accepted")
++				}
++				return
++			}
++			if err != nil || len(proxies) != 1 {
++				t.Fatalf("empty optional key was rejected: %v", err)
++			}
++			proxy, err := adapter.ParseProxy(proxies[0])
++			if err != nil {
++				t.Fatal(err)
++			}
++			proxy.Close()
++		})
++	}
++}
+diff --git a/common/convert/v.go b/common/convert/v.go
+index 2024383..c93fa9c 100644
+--- a/common/convert/v.go
++++ b/common/convert/v.go
+@@ -9,6 +9,26 @@ import (
+ 	"strings"
+ )
+ 
++func realityOptionsFromQuery(query url.Values) map[string]any {
++	realityPublicKey, mldsaVerify := query.Get("pbk"), query.Get("pqv")
++	if realityPublicKey == "" && mldsaVerify == "" {
++		return nil
++	}
++	realityOpts := map[string]any{
++		"public-key": realityPublicKey,
++		"short-id":   query.Get("sid"),
++	}
++	if mldsaVerify != "" {
++		realityOpts["mldsa65-verify"] = mldsaVerify
++	}
++	if value := query.Get("support-x25519mlkem768"); value != "" {
++		if enabled, err := strconv.ParseBool(value); err == nil {
++			realityOpts["support-x25519mlkem768"] = enabled
++		}
++	}
++	return realityOpts
++}
++
+ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy map[string]any) error {
+ 	// Xray VMessAEAD / VLESS share link standard
+ 	// https://github.com/XTLS/Xray-core/discussions/716
+@@ -43,16 +63,7 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
+ 	if sni := query.Get("sni"); sni != "" {
+ 		proxy["servername"] = sni
+ 	}
+-	if realityPublicKey := query.Get("pbk"); realityPublicKey != "" {
+-		realityOpts := map[string]any{
+-			"public-key": realityPublicKey,
+-			"short-id":   query.Get("sid"),
+-		}
+-		if value := query.Get("support-x25519mlkem768"); value != "" {
+-			if enabled, err := strconv.ParseBool(value); err == nil {
+-				realityOpts["support-x25519mlkem768"] = enabled
+-			}
+-		}
++	if realityOpts := realityOptionsFromQuery(query); realityOpts != nil {
+ 		proxy["reality-opts"] = realityOpts
+ 	}
+ 
+@@ -161,8 +172,11 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
+ 
+ 		if extra := query.Get("extra"); extra != "" {
+ 			var extraMap map[string]any
+-			if err := json.Unmarshal([]byte(extra), &extraMap); err == nil {
+-				parseXHTTPExtra(extraMap, xhttpOpts)
++			if err := json.Unmarshal([]byte(extra), &extraMap); err != nil {
++				return errors.New("invalid XHTTP extra JSON")
++			}
++			if err := parseXHTTPExtra(extraMap, xhttpOpts); err != nil {
++				return err
+ 			}
+ 		}
+ 
+@@ -173,7 +187,7 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
+ }
+ 
+ // parseXHTTPExtra maps xray-core extra JSON fields to mihomo xhttp-opts fields.
+-func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
++func parseXHTTPExtra(extra map[string]any, opts map[string]any) error {
+ 	// xmuxToReuse converts an xmux map to mihomo reuse-settings.
+ 	xmuxToReuse := func(xmux map[string]any) map[string]any {
+ 		reuse := make(map[string]any)
+@@ -293,6 +307,11 @@ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
+ 		}
+ 	}
+ 
++	if value := extra["downloadSettings"]; value != nil {
++		if _, ok := value.(map[string]any); !ok {
++			return errors.New("XHTTP downloadSettings must be an object")
++		}
++	}
+ 	if dsAny, ok := extra["downloadSettings"].(map[string]any); ok {
+ 		ds := make(map[string]any)
+ 
+@@ -335,18 +354,51 @@ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
+ 				}
+ 			}
+ 
+-			if sec == "reality" {
+-				if realityAny, ok := dsAny["realitySettings"].(map[string]any); ok {
+-					realityOpts := make(map[string]any)
+-					if pk, ok := realityAny["publicKey"].(string); ok && pk != "" {
+-						realityOpts["public-key"] = pk
+-					}
+-					if sid, ok := realityAny["shortId"].(string); ok && sid != "" {
+-						realityOpts["short-id"] = sid
+-					}
+-					if len(realityOpts) > 0 {
+-						ds["reality-opts"] = realityOpts
+-					}
++		}
++
++		if value := dsAny["realitySettings"]; value != nil {
++			if _, ok := value.(map[string]any); !ok {
++				return errors.New("XHTTP download realitySettings must be an object")
++			}
++		}
++		realityAny, hasReality := dsAny["realitySettings"].(map[string]any)
++		if sec == "reality" && !hasReality {
++			return errors.New("XHTTP REALITY download requires realitySettings")
++		}
++		if hasReality {
++			realityOpts := make(map[string]any)
++			pk, _ := realityAny["password"].(string)
++			if pk == "" {
++				pk, _ = realityAny["publicKey"].(string)
++			}
++			if sec == "reality" && pk == "" {
++				return errors.New("XHTTP REALITY download requires a public key")
++			}
++			if pk != "" {
++				realityOpts["public-key"] = pk
++			}
++			if value := realityAny["mldsa65Verify"]; value != nil {
++				verify, ok := value.(string)
++				if !ok {
++					return errors.New("XHTTP download mldsa65Verify must be a string")
++				}
++				if verify != "" {
++					realityOpts["mldsa65-verify"] = verify
++				}
++			}
++			if sid, ok := realityAny["shortId"].(string); ok && sid != "" {
++				realityOpts["short-id"] = sid
++			}
++			if sn, ok := realityAny["serverName"].(string); ok && sn != "" {
++				ds["servername"] = sn
++			}
++			if fp, ok := realityAny["fingerprint"].(string); ok && fp != "" {
++				ds["client-fingerprint"] = fp
++			}
++			if len(realityOpts) > 0 {
++				ds["reality-opts"] = realityOpts
++				if sec != "reality" {
++					ds["tls"] = false
+ 				}
+ 			}
+ 		}
+@@ -376,6 +428,7 @@ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
+ 			opts["download-settings"] = ds
+ 		}
+ 	}
++	return nil
+ }
+ 
+ func buildRealmOpts(serverURL, token, realmID string, stunServers []string) map[string]any {
 diff --git a/component/tls/reality.go b/component/tls/reality.go
-index ff6a0a3..2f46412 100644
+index ff6a0a3..0df4cfc 100644
 --- a/component/tls/reality.go
 +++ b/component/tls/reality.go
-@@ -17,6 +17,8 @@ import (
+@@ -1,7 +1,6 @@
+ package tls
+ 
+ import (
+-	"bytes"
+ 	"context"
+ 	"crypto/aes"
+ 	"crypto/cipher"
+@@ -17,6 +16,8 @@ import (
  	"strings"
  	"time"
  
@@ -151,7 +723,7 @@ index ff6a0a3..2f46412 100644
  	"github.com/metacubex/mihomo/log"
  	"github.com/metacubex/mihomo/ntp"
  
-@@ -32,13 +34,18 @@ type RealityConfig struct {
+@@ -32,13 +33,18 @@ type RealityConfig struct {
  	PublicKey *ecdh.PublicKey
  	ShortID   [RealityMaxShortIDLen]byte
  
@@ -171,7 +743,7 @@ index ff6a0a3..2f46412 100644
  		}
  		uConfig := &utls.Config{
  			Time:                   ntp.Now,
-@@ -166,9 +173,30 @@ func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.C
+@@ -166,20 +172,58 @@ func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.C
  
  type realityVerifier struct {
  	*utls.UConn
@@ -190,9 +762,12 @@ index ff6a0a3..2f46412 100644
 +	authKey []byte, certPublicKey ed25519.PublicKey, helloRaw, serverHelloRaw,
 +	certSignature, certExtension, verificationKey []byte,
 +) bool {
++	if len(authKey) == 0 || len(helloRaw) == 0 || len(serverHelloRaw) == 0 {
++		return false
++	}
 +	h := hmac.New(sha512.New, authKey)
 +	h.Write(certPublicKey)
-+	if !bytes.Equal(h.Sum(nil), certSignature) {
++	if !hmac.Equal(h.Sum(nil), certSignature) {
 +		return false
 +	}
 +	h.Write(helloRaw)
@@ -205,12 +780,20 @@ index ff6a0a3..2f46412 100644
  }
  
  func (c *realityVerifier) VerifyConnection(state utls.ConnectionState) error {
-@@ -178,8 +206,17 @@ func (c *realityVerifier) VerifyConnection(state utls.ConnectionState) error {
++	c.verified = false
++	if c.UConn == nil || c.HandshakeState.Hello == nil || c.HandshakeState.ServerHello == nil ||
++		len(state.PeerCertificates) == 0 || state.PeerCertificates[0] == nil {
++		return errors.New("incomplete REALITY handshake state")
++	}
+ 	log.Debugln("REALITY localAddr: %v is using X25519MLKEM768 for TLS' communication: %v", c.RemoteAddr(), c.HandshakeState.ServerHello.ServerShare.Group == utls.X25519MLKEM768)
+ 	certs := state.PeerCertificates
+ 	if pub, ok := certs[0].PublicKey.(ed25519.PublicKey); ok {
  		h := hmac.New(sha512.New, c.authKey)
  		h.Write(pub)
- 		if bytes.Equal(h.Sum(nil), certs[0].Signature) {
+-		if bytes.Equal(h.Sum(nil), certs[0].Signature) {
 -			c.verified = true
 -			return nil
++		if hmac.Equal(h.Sum(nil), certs[0].Signature) {
 +			if len(c.mldsa65Verify) == 0 {
 +				c.verified = true
 +				return nil
@@ -227,10 +810,10 @@ index ff6a0a3..2f46412 100644
  	opts := x509.VerifyOptions{
 diff --git a/component/tls/reality_test.go b/component/tls/reality_test.go
 new file mode 100644
-index 0000000..8b943cc
+index 0000000..c103c46
 --- /dev/null
 +++ b/component/tls/reality_test.go
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,151 @@
 +package tls
 +
 +import (
@@ -238,9 +821,14 @@ index 0000000..8b943cc
 +	"crypto/hmac"
 +	"crypto/rand"
 +	"crypto/sha512"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/asn1"
++	"net"
 +	"testing"
 +
 +	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
++	utls "github.com/metacubex/utls"
 +)
 +
 +func TestVerifyRealityMLDSA65(t *testing.T) {
@@ -306,6 +894,75 @@ index 0000000..8b943cc
 +	if verifyRealityMLDSA65(authKey, signingKey.Public().(ed25519.PublicKey), helloRaw, serverHelloRaw,
 +		certSignature, nil, verificationKey) {
 +		t.Fatal("missing ML-DSA certificate extension was accepted")
++	}
++}
++
++func TestRealityVerifyConnection(t *testing.T) {
++	pub, _, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	verifyKey, signingKey, err := mldsa65.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	authKey := []byte("reality-auth-key")
++	hello, serverHello := []byte("client hello"), []byte("server hello")
++	h := hmac.New(sha512.New, authKey)
++	h.Write(pub)
++	certSignature := h.Sum(nil)
++	h.Write(hello)
++	h.Write(serverHello)
++	signature := make([]byte, mldsa65.SignatureSize)
++	if err := mldsa65.SignTo(signingKey, h.Sum(nil), nil, false, signature); err != nil {
++		t.Fatal(err)
++	}
++
++	tests := []struct {
++		name   string
++		change func(*realityVerifier, *utls.ConnectionState)
++		want   bool
++	}{
++		{"valid", func(*realityVerifier, *utls.ConnectionState) {}, true},
++		{"legacy signed server", func(v *realityVerifier, _ *utls.ConnectionState) { v.mldsa65Verify = nil }, true},
++		{"legacy unsigned server", func(v *realityVerifier, s *utls.ConnectionState) {
++			v.mldsa65Verify = nil
++			s.PeerCertificates[0].Extensions = nil
++		}, true},
++		{"missing extension", func(_ *realityVerifier, s *utls.ConnectionState) { s.PeerCertificates[0].Extensions = nil }, false},
++		{"tampered extension", func(_ *realityVerifier, s *utls.ConnectionState) { s.PeerCertificates[0].Extensions[0].Value[0] ^= 1 }, false},
++		{"wrong HMAC", func(_ *realityVerifier, s *utls.ConnectionState) { s.PeerCertificates[0].Signature[0] ^= 1 }, false},
++		{"changed ClientHello", func(v *realityVerifier, _ *utls.ConnectionState) { v.HandshakeState.Hello.Raw = []byte("changed") }, false},
++		{"changed ServerHello", func(v *realityVerifier, _ *utls.ConnectionState) {
++			v.HandshakeState.ServerHello.Raw = []byte("changed")
++		}, false},
++		{"missing ClientHello bytes", func(v *realityVerifier, _ *utls.ConnectionState) { v.HandshakeState.Hello.Raw = nil }, false},
++		{"missing ServerHello bytes", func(v *realityVerifier, _ *utls.ConnectionState) { v.HandshakeState.ServerHello.Raw = nil }, false},
++		{"missing auth key", func(v *realityVerifier, _ *utls.ConnectionState) { v.authKey = nil }, false},
++		{"missing connection", func(v *realityVerifier, _ *utls.ConnectionState) { v.UConn = nil }, false},
++		{"missing ClientHello", func(v *realityVerifier, _ *utls.ConnectionState) { v.HandshakeState.Hello = nil }, false},
++		{"missing ServerHello", func(v *realityVerifier, _ *utls.ConnectionState) { v.HandshakeState.ServerHello = nil }, false},
++		{"missing certificates", func(_ *realityVerifier, s *utls.ConnectionState) { s.PeerCertificates = nil }, false},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			conn, peer := net.Pipe()
++			defer conn.Close()
++			defer peer.Close()
++			uconn := utls.UClient(conn, &utls.Config{}, utls.HelloChrome_Auto)
++			uconn.HandshakeState.Hello = &utls.PubClientHelloMsg{Raw: hello}
++			uconn.HandshakeState.ServerHello = &utls.PubServerHelloMsg{Raw: serverHello}
++			verifier := &realityVerifier{UConn: uconn, authKey: authKey, mldsa65Verify: verifyKey.Bytes(), verified: true}
++			state := utls.ConnectionState{PeerCertificates: []*x509.Certificate{{
++				PublicKey: pub, Signature: append([]byte(nil), certSignature...),
++				Extensions: []pkix.Extension{{Id: asn1.ObjectIdentifier{0, 0}, Value: append([]byte(nil), signature...)}},
++			}}}
++			tt.change(verifier, &state)
++			err := verifier.VerifyConnection(state)
++			if verifier.verified != tt.want || (err == nil) != tt.want {
++				t.Fatalf("verified=%v, err=%v; want authenticated=%v", verifier.verified, err, tt.want)
++			}
++		})
 +	}
 +}
 diff --git a/go.mod b/go.mod

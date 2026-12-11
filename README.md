@@ -34,13 +34,26 @@ the connection as authenticated, and the option requires the existing X25519
 released capability and must remain gated in Mihomet's converter until both
 bundled and root-updatable cores advertise support.
 
+The core's own URI converter also preserves `pqv` and XHTTP download
+`realitySettings.mldsa65Verify`. Invalid XHTTP `extra` JSON, malformed
+verification types, missing REALITY keys and inconsistent download security
+are rejected. Download settings accept Xray's `password`
+public-key alias and preserve `serverName` and `fingerprint`. Extended VMess
+JSON carrying REALITY verification is rejected: use a REALITY URI or native
+YAML instead; empty optional fields preserve legacy compatibility. WebSocket with a required ML-DSA key is rejected because that
+transport's TLS path cannot enforce REALITY. Existing configurations without
+an ML-DSA key retain their current behavior; with a key, the parser enables the
+hybrid ClientHello share required by modern Xray automatically.
+
 Patch idea credited to [Tropa](https://github.com/nvsbunny/tropa)
 (`tools/mihomo-android-nonroot.patch` @ v0.2.5), adapted for mihomo v1.19.33 (the TUN change). Controller startup ordering is a Mihomet fix.
 
 ## Layout
 
 - `core-patch/mihomo-android-nonroot.patch` — Android non-root TUN, controller readiness, and candidate REALITY ML-DSA-65 verification patch (GPL-3.0)
+- `core-build/reality-interop/` and `test-reality-interop.sh` — loopback handshake tests with independently built Mihomo/Go 1.26 and Xray/Go 1.27 processes
 - `docs/xray-runtime-compatibility-plan.md` — compatibility roadmap and current verification checkpoint
+- `docs/least-load-compatibility-plan.md` — reviewed balancer semantics and measurement/lifecycle gates for the next stage
 - `core-build/build-core.sh` — reproducible build: clones mihomo at the pinned
   tag, applies the patch, cross-compiles for arm64-v8a / armeabi-v7a / x86_64
   via the Android NDK (targeting android-26 — Mihomet's minSdk), prints sha256
@@ -58,6 +71,43 @@ workflow builds the same artifacts on tag push (`core-*`). The ML-DSA patch
 uses Cloudflare CIRCL v1.6.3 (pinned through the upstream patch's `go.mod` and
 `go.sum`) and raises the module's Go directive to 1.22.0; the production build
 image remains Go 1.26.
+
+## REALITY interoperability check
+
+Use Git checkouts containing Mihomo commit
+`0455d0d28c4526937380505153e65a843d8612e8` (v1.19.34) and Xray commit
+`a4a3dff5b20c2faae567b742c172c7b95e75c083` (v26.10.31):
+
+```sh
+./core-build/test-reality-interop.sh /path/to/mihomo /path/to/Xray-core
+# Optional: use an already installed Go 1.27 for the reference server.
+REALITY_SERVER_GO=/path/to/go1.27/bin/go \
+  ./core-build/test-reality-interop.sh /path/to/mihomo /path/to/Xray-core
+```
+
+The runner exports clean copies of those commits, applies this repository's
+patch and builds a client with `golang:1.26` in Mihomo's module. The reference
+server test builds separately in Xray's module using Go 1.27 (or
+`golang:1.27`). Each keeps its own dependency graph and `-mod=readonly`;
+production Mihomo does not acquire Xray's newer dependencies. Checkouts and
+user files are not modified. A resolved `MIHOMO_COMMIT` can select another
+full upstream commit for CI patch checks; the Xray reference stays pinned.
+
+All network traffic is loopback after build dependencies have been obtained.
+Each subprocess and socket has a deadline. Positive cases require
+bidirectional authenticated application bytes. Negative cases require failure
+at the handshake stage with the expected cause and a matching server outcome;
+an unrelated parse, dial, timeout or application EOF cannot pass them. Cases
+include legacy clients, wrong/missing ML-DSA signatures, modern hybrid-share
+selection, ordinary trusted TLS and server-side fallback with a wrong short ID.
+The script never uses ADB or a physical device.
+
+The Build core workflow requires the upstream Go suites (ordinary and
+`with_gvisor`) and this handshake fixture before Android artifact builds.
+The existing signed-manifest and four Android emulator gates remain required.
+This transport test does not replace Android VPN or root/TProxy validation.
+The [candidate verification record](docs/reality-mldsa65-verification.md) lists
+the tested patch, cache scope, Android build evidence and remaining gates.
 
 ## License
 
