@@ -12092,3 +12092,3386 @@ index 0000000..eb7037e
 +		t.Fatalf("unused observer=%v", err)
 +	}
 +}
+diff --git a/adapter/outboundgroup/leastload_runtime.go b/adapter/outboundgroup/leastload_runtime.go
+index c97202a..51e4232 100644
+--- a/adapter/outboundgroup/leastload_runtime.go
++++ b/adapter/outboundgroup/leastload_runtime.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"math/rand"
+ 	"sync"
++	"sync/atomic"
+ 
+ 	"github.com/metacubex/mihomo/adapter"
+ 	"github.com/metacubex/mihomo/adapter/outbound"
+@@ -77,24 +78,43 @@ func (b *LeastLoadBudget) reserve(providers []P.ProxyProvider, sampling int) (fu
+ func (b *LeastLoadBudget) BindXrayObservatories(registry *provider.XrayObservatoryRegistry) error {
+ 	b.mu.Lock()
+ 	defer b.mu.Unlock()
+-	if b.groups != 0 || b.xray != nil {
++	if registry == nil || b.groups != 0 || b.xray != nil {
+ 		return fmt.Errorf("least-load: observatories must bind before groups")
+ 	}
++	slots := registry.SampleSlots()
++	if b.slots+slots > LeastLoadConfigMaxSampleSlots {
++		return fmt.Errorf("least-load: combined per-config sample reservation exceeded")
++	}
++	b.slots += slots
++	err := registry.ReleaseOnRetirement(func() {
++		b.mu.Lock()
++		defer b.mu.Unlock()
++		b.slots -= slots
++		if b.xray == registry {
++			b.xray = nil
++		}
++	})
++	if err != nil {
++		b.slots -= slots
++		return err
++	}
+ 	b.xray = registry
+ 	return nil
+ }
+ 
+ type leastLoadRuntime struct {
+-	mu        sync.RWMutex
+-	once      sync.Once
+-	closed    bool
+-	model     leastLoadModel
+-	xray      *provider.XrayObservationLease
+-	selector  []string
+-	observers []*provider.LeastLoadObserver
+-	fallback  C.Proxy
+-	release   func()
+-	roll      func(int) int
++	graphRetired atomic.Bool // Graph walks cannot recursively lock an admitting group.
++	mu           sync.RWMutex
++	once         sync.Once
++	closed       bool
++	model        leastLoadModel
++	xray         *provider.XrayObservationLease
++	selector     []string
++	observatory  string
++	observers    []*provider.LeastLoadObserver
++	fallback     C.Proxy
++	release      func()
++	roll         func(int) int
+ }
+ 
+ func (lb *LoadBalance) enableLeastLoad(cfg *leastLoadNativeConfig, budget *LeastLoadBudget, fallback C.Proxy) error {
+@@ -111,8 +131,8 @@ func (lb *LoadBalance) enableLeastLoad(cfg *leastLoadNativeConfig, budget *Least
+ 			release()
+ 			return err
+ 		}
+-		lb.least = &leastLoadRuntime{model: cfg.model, fallback: fallback, release: release, roll: rand.Intn, xray: lease, selector: append([]string(nil), cfg.Selector...)}
+-		if _, err := lb.leastLoadXraySnapshots(); err != nil {
++		lb.least = &leastLoadRuntime{model: cfg.model, fallback: fallback, release: release, roll: rand.Intn, xray: lease, selector: append([]string(nil), cfg.Selector...), observatory: cfg.Observatory}
++		if err := lease.ValidateSelection(cfg.Selector, fallback); err != nil {
+ 			_ = lb.Close()
+ 			return err
+ 		}
+@@ -150,6 +170,7 @@ func (lb *LoadBalance) Close() error {
+ 	}
+ 	s := lb.least
+ 	s.once.Do(func() {
++		s.graphRetired.Store(true)
+ 		s.mu.Lock()
+ 		s.closed = true
+ 		s.mu.Unlock()
+@@ -171,10 +192,23 @@ func (lb *LoadBalance) leastLoadProxy(touch bool) (C.Proxy, error) {
+ 	if s.closed {
+ 		return nil, fmt.Errorf("least-load %s: group closed", lb.Name())
+ 	}
++	if s.xray != nil {
++		if err := s.xray.ValidateRoute(); err != nil {
++			return nil, fmt.Errorf("least-load %s: %w", lb.Name(), err)
++		}
++	}
+ 	proxy, err := lb.leastLoadPool(touch)
+ 	if err == nil && len(proxy) > 0 {
+ 		return proxy[s.roll(len(proxy))], nil
+ 	}
++	if provider.IsXrayGraphError(err) {
++		return nil, fmt.Errorf("least-load %s: %w", lb.Name(), err)
++	}
++	if s.xray != nil {
++		if err := s.xray.ValidateRoute(); err != nil {
++			return nil, fmt.Errorf("least-load %s: %w", lb.Name(), err)
++		}
++	}
+ 	if s.fallback != nil {
+ 		return s.fallback, nil
+ 	}
+@@ -286,7 +320,13 @@ func (lb *LoadBalance) leastLoadL3(metadata *C.Metadata) bool {
+ 	if s.closed {
+ 		return false
+ 	}
++	if s.xray != nil && s.xray.ValidateRoute() != nil {
++		return false
++	}
+ 	pool, err := lb.leastLoadPool(false)
++	if provider.IsXrayGraphError(err) {
++		return false
++	}
+ 	if err != nil || len(pool) == 0 {
+ 		return s.fallback != nil && s.fallback.IsL3Protocol(metadata)
+ 	}
+diff --git a/adapter/outboundgroup/leastload_xray.go b/adapter/outboundgroup/leastload_xray.go
+index c8363ef..8346861 100644
+--- a/adapter/outboundgroup/leastload_xray.go
++++ b/adapter/outboundgroup/leastload_xray.go
+@@ -67,3 +67,22 @@ func (lb *LoadBalance) GetProxies(touch bool) []C.Proxy {
+ 	}
+ 	return proxies
+ }
++
++// Immutable graph definitions avoid reading observer snapshots recursively
++// while validating a provider membership publication.
++func (lb *LoadBalance) XrayGraphSelection() (string, []string, bool) {
++	if lb.least == nil || lb.least.xray == nil {
++		return "", nil, false
++	}
++	return lb.least.observatory, append([]string(nil), lb.least.selector...), true
++}
++func (lb *LoadBalance) LeastLoadGraphFallback() C.Proxy {
++	if lb.least == nil {
++		return nil
++	}
++	return lb.least.fallback
++}
++
++func (lb *LoadBalance) XrayGraphRetired() bool {
++	return lb.least != nil && lb.least.graphRetired.Load()
++}
+diff --git a/adapter/outboundgroup/leastload_xray_graph_test.go b/adapter/outboundgroup/leastload_xray_graph_test.go
+new file mode 100644
+index 0000000..3f07b36
+--- /dev/null
++++ b/adapter/outboundgroup/leastload_xray_graph_test.go
+@@ -0,0 +1,140 @@
++package outboundgroup
++
++import (
++	"context"
++	"fmt"
++	"path/filepath"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/adapter/provider"
++	"github.com/metacubex/mihomo/component/resource"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++type graphRuntimeNode struct {
++	*runtimeProxy
++	dialer string
++	probes atomic.Int32
++}
++
++func (p *graphRuntimeNode) ProxyInfo() C.ProxyInfo { return C.ProxyInfo{DialerProxy: p.dialer} }
++func (p *graphRuntimeNode) DialContext(ctx context.Context, m *C.Metadata) (C.Conn, error) {
++	if m.Type == C.INNER {
++		p.probes.Add(1)
++		<-ctx.Done()
++		return nil, ctx.Err()
++	}
++	return p.runtimeProxy.DialContext(ctx, m)
++}
++func TestXrayNativeActualProviderRefreshBlocksGraphBeforeFallbackTCPUDP(t *testing.T) {
++	for _, mode := range []string{provider.XrayBasic, provider.XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			safe := &graphRuntimeNode{runtimeProxy: testRuntimeProxy("arbitrary/東京", 0), dialer: "transport-hop"}
++			cyclic := &graphRuntimeNode{runtimeProxy: testRuntimeProxy("arbitrary/東京", 0), dialer: "native"}
++			source, err := provider.NewProxySetProvider("actual", 0, nil, func(b []byte) ([]C.Proxy, error) {
++				if string(b) == "cycle" {
++					return []C.Proxy{cyclic}, nil
++				}
++				return []C.Proxy{safe}, nil
++			}, resource.NewFileVehicle(filepath.Join(t.TempDir(), "payload")), provider.NewHealthCheck(nil, "", 5000, 0, false, nil))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer source.Close()
++			if _, _, err = source.SideUpdate([]byte("safe")); err != nil {
++				t.Fatal(err)
++			}
++			policy := provider.XrayObserverPolicy{Measurement: provider.XrayMeasurement{Mode: mode, URL: "http://127.0.0.1:1"}, SubjectSelector: []string{"arbitrary/"}, Interval: time.Hour, MaxNodes: 4}
++			registry, err := provider.NewXrayObservatoryRegistry(map[string]provider.XrayObserverPolicy{"named": policy}, nil, []P.ProxyProvider{source}, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer registry.Close()
++			budget := NewLeastLoadBudget()
++			if err = budget.BindXrayObservatories(registry); err != nil {
++				t.Fatal(err)
++			}
++			backup := testRuntimeProxy("backup", 0)
++			direct := adapter.NewProxy(outbound.NewDirect())
++			roots := map[string]C.Proxy{"DIRECT": direct, "COMPATIBLE": adapter.NewProxy(outbound.NewCompatible()), "backup": backup}
++			owners := map[string]P.ProxyProvider{}
++			defer func() {
++				for _, p := range owners {
++					if closeable, ok := p.(interface{ Close() error }); ok {
++						_ = closeable.Close()
++					}
++				}
++			}()
++			hop, err := ParseProxyGroup(map[string]any{"name": "transport-hop", "type": "select", "proxies": []string{"DIRECT"}}, roots, owners, nil, nil, budget)
++			if err != nil {
++				t.Fatal(err)
++			}
++			roots["transport-hop"] = adapter.NewProxy(hop)
++			groups := []*LoadBalance{}
++			for _, name := range []string{"native", "shared"} {
++				mapping := xrayRuntimeMapping(name, "named", []string{"arbitrary/"}, nil)
++				mapping["fallback"] = "backup"
++				parsed, err := ParseProxyGroup(mapping, roots, owners, nil, nil, budget)
++				if err != nil {
++					t.Fatal(err)
++				}
++				group := parsed.(*LoadBalance)
++				groups = append(groups, group)
++				roots[name] = adapter.NewProxy(group)
++				defer group.Close()
++			}
++			if err = registry.ValidateGraph(roots, []P.ProxyProvider{source}); err != nil {
++				t.Fatal(err)
++			}
++			for _, p := range registry.Providers() {
++				if err = p.Initial(); err != nil {
++					t.Fatal(err)
++				}
++			}
++			waitRuntime(t, func() bool { return safe.probes.Load() > 0 })
++			// While the legitimate observation is in flight the explicit fallback works.
++			if selected, err := groups[0].leastLoadProxy(false); err != nil || selected != backup {
++				t.Fatal("valid graph fallback", selected, err)
++			}
++			if _, _, err = source.SideUpdate([]byte("cycle")); err != nil {
++				t.Fatal(err)
++			}
++			for _, group := range groups {
++				if _, err = group.leastLoadProxy(false); !provider.IsXrayGraphError(err) {
++					t.Fatal("structural graph error took fallback", err)
++				}
++				metadata := &C.Metadata{NetWork: C.TCP, Host: "no-network.invalid", DstPort: 9}
++				if _, err = group.DialContext(context.Background(), metadata); !provider.IsXrayGraphError(err) {
++					t.Fatal("TCP admitted cycle", err)
++				}
++				metadata.NetWork = C.UDP
++				if _, err = group.ListenPacketContext(context.Background(), metadata); !provider.IsXrayGraphError(err) {
++					t.Fatal("UDP admitted cycle", err)
++				}
++			}
++			if cyclic.probes.Load() != 0 || backup.tcp.Load() != 0 || backup.udp.Load() != 0 {
++				t.Fatalf("unsafe work: probes=%d fallback=%d/%d", cyclic.probes.Load(), backup.tcp.Load(), backup.udp.Load())
++			}
++			if _, _, err = source.SideUpdate([]byte("recovered")); err != nil {
++				t.Fatal(err)
++			}
++			waitRuntime(t, func() bool { return safe.probes.Load() > 1 })
++			_ = groups[0].Close() // Other group retains the registry and actual source.
++			if selected, err := groups[1].leastLoadProxy(false); err != nil || selected != backup {
++				t.Fatal("shared owner failed after group removal", selected, err)
++			}
++			// A later provider publication cannot use a removed group as a dialer target.
++			if _, _, err = source.SideUpdate([]byte("cycle")); err != nil {
++				t.Fatal(err)
++			}
++			if _, err = groups[1].leastLoadProxy(false); !provider.IsXrayGraphError(err) {
++				t.Fatal(fmt.Errorf("retired graph target admitted: %w", err))
++			}
++		})
++	}
++}
+diff --git a/adapter/outboundgroup/leastload_xray_test.go b/adapter/outboundgroup/leastload_xray_test.go
+index 5dd5cff..feb83b5 100644
+--- a/adapter/outboundgroup/leastload_xray_test.go
++++ b/adapter/outboundgroup/leastload_xray_test.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/metacubex/mihomo/adapter"
+ 	"github.com/metacubex/mihomo/adapter/outbound"
+ 	"github.com/metacubex/mihomo/adapter/provider"
++	"github.com/metacubex/mihomo/common/utils"
+ 	C "github.com/metacubex/mihomo/constant"
+ 	P "github.com/metacubex/mihomo/constant/provider"
+ )
+@@ -180,3 +181,119 @@ func TestXrayNativeParserRejectsConflictingGroupInputs(t *testing.T) {
+ 		t.Fatal("missing observatory accepted")
+ 	}
+ }
++
++func TestXrayNativeCombinedBudgetAndRetirementReuse(t *testing.T) {
++	registry, err := provider.NewXrayObservatoryRegistry(map[string]provider.XrayObserverPolicy{"shared": {Measurement: provider.XrayMeasurement{Mode: provider.XrayBasic}, SubjectSelector: []string{""}, MaxNodes: 4}}, nil, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer registry.Close()
++	budget := NewLeastLoadBudget()
++	if err = budget.BindXrayObservatories(registry); err != nil {
++		t.Fatal(err)
++	}
++	var sources []P.ProxyProvider
++	for i := range LeastLoadConfigMaxProviders {
++		source, err := provider.NewInlineProvider(fmt.Sprint(i), nil, func([]byte) ([]C.Proxy, error) { return nil, nil }, provider.NewHealthCheck(nil, "", 5000, 0, false, nil))
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer source.Close()
++		sources = append(sources, source)
++	}
++	// The old reservation alone exactly consumes 65536 slots. New basic slots
++	// must not disappear merely because its group has zero ordinary providers.
++	if release, err := budget.reserve(sources, 16); err == nil {
++		release()
++		t.Fatal("old and new sample reservations were separate")
++	}
++	release, err := budget.reserve(sources, 15)
++	if err != nil {
++		t.Fatal(err)
++	}
++	release()
++	if budget.slots != 4 {
++		t.Fatalf("old release consumed new observation reservation: %d", budget.slots)
++	}
++	lease, err := registry.Acquire("shared")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = lease.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if budget.slots != 0 || budget.groups != 0 || budget.xray != nil {
++		t.Fatalf("retirement leaked budget: slots=%d groups=%d registry=%v", budget.slots, budget.groups, budget.xray)
++	}
++	replacement, err := provider.NewXrayObservatoryRegistry(map[string]provider.XrayObserverPolicy{"replacement": {Measurement: provider.XrayMeasurement{Mode: provider.XrayBasic}, SubjectSelector: []string{""}, MaxNodes: 4}}, nil, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = budget.BindXrayObservatories(replacement); err != nil {
++		t.Fatal("retired config budget could not be reused", err)
++	}
++	_ = replacement.Close()
++	if budget.slots != 0 || budget.xray != nil {
++		t.Fatal("parse failure cleanup retained registry reservation")
++	}
++}
++
++func TestXrayNativeMeasurementIsIndependentOfLegacyHistoryAndUnifiedDelay(t *testing.T) {
++	methods := make(chan string, 8)
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { methods <- r.Method; w.WriteHeader(503) }))
++	defer server.Close()
++	oldUnified := adapter.UnifiedDelay.Load()
++	defer adapter.UnifiedDelay.Store(oldUnified)
++	adapter.UnifiedDelay.Store(false)
++	node := adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "node/manual-history"}))
++	expected, _ := utils.NewUnsignedRanges[uint16]("204")
++	if _, err := node.URLTest(context.Background(), server.URL, expected); err != nil {
++		t.Fatal(err)
++	}
++	if method := <-methods; method != "HEAD" {
++		t.Fatal("legacy URLTest method changed", method)
++	}
++	before := len(node.DelayHistoryForTestUrl(server.URL))
++	if before != 1 || node.AliveForTestUrl(server.URL) {
++		t.Fatal("fixture did not mark the legacy expected-status history dead")
++	}
++	adapter.UnifiedDelay.Store(true)
++	registry, err := provider.NewXrayObservatoryRegistry(map[string]provider.XrayObserverPolicy{"named": {Measurement: provider.XrayMeasurement{Mode: provider.XrayBasic, URL: server.URL}, SubjectSelector: []string{"node/"}, MaxNodes: 1, Interval: time.Hour}}, []C.Proxy{node}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer registry.Close()
++	budget := NewLeastLoadBudget()
++	if err = budget.BindXrayObservatories(registry); err != nil {
++		t.Fatal(err)
++	}
++	parsed, err := ParseProxyGroup(xrayRuntimeMapping("native", "named", []string{"node/"}, nil), nil, map[string]P.ProxyProvider{}, nil, nil, budget)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer parsed.Close()
++	for _, p := range registry.Providers() {
++		if err = p.Initial(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	group := parsed.(*LoadBalance)
++	waitRuntime(t, func() bool { pool, err := runtimePool(group); return err == nil && len(pool) == 1 && pool[0] == node })
++	if method := <-methods; method != "GET" {
++		t.Fatal("basic measurement reused legacy HEAD", method)
++	}
++	if len(methods) != 0 {
++		t.Fatal("unified-delay doubled new observatory requests")
++	}
++	if len(node.DelayHistoryForTestUrl(server.URL)) != before || node.AliveForTestUrl(server.URL) {
++		t.Fatal("native observer rewrote or consumed legacy history")
++	}
++	snapshots, err := group.least.xray.Snapshot()
++	if err != nil || len(snapshots) != 1 || !snapshots[0].Alive || !snapshots[0].Basic {
++		t.Fatalf("new observation did not accept independent HTTP 503: %+v/%v", snapshots, err)
++	}
++	observations := leastLoadObservations(snapshots)
++	if len(observations) != 1 || observations[0].stats != nil {
++		t.Fatal("basic snapshot was converted to burst statistics")
++	}
++}
+diff --git a/adapter/provider/coordinator_selection_coherent_sources_test.go b/adapter/provider/coordinator_selection_coherent_sources_test.go
+new file mode 100644
+index 0000000..59942fe
+--- /dev/null
++++ b/adapter/provider/coordinator_selection_coherent_sources_test.go
+@@ -0,0 +1,106 @@
++package provider
++
++import (
++    "sync"
++    "sync/atomic"
++    "testing"
++    "time"
++
++    C "github.com/metacubex/mihomo/constant"
++    P "github.com/metacubex/mihomo/constant/provider"
++)
++
++// All storage/publication/subscription work is the actual provider. Only pause
++// the returned immutable A snapshot so two real provider publishers can run.
++type coordinatorPausedSource struct {
++    *CompatibleProvider
++    armed atomic.Bool
++    paused atomic.Bool
++    read chan struct{}
++    release chan struct{}
++}
++
++func (p *coordinatorPausedSource) xrayGraphSnapshot() ([]C.Proxy, uint64, bool) {
++    proxies, revision, closed := p.CompatibleProvider.xrayGraphSnapshot()
++    if p.armed.Load() && p.paused.CompareAndSwap(false, true) {
++        close(p.read)
++        <-p.release
++    }
++    return proxies, revision, closed
++}
++
++func TestCoordinatorXraySelectionCannotAdmitMixedSourcePublication(t *testing.T) {
++    for _, mode := range []string{XrayBasic, XrayBurst} {
++        t.Run(mode, func(t *testing.T) {
++            excluded := &observerTestProxy{name: "excluded/static"}
++            fallback := &observerTestProxy{name: "arbitrary/fallback"}
++            actualA, err := NewCompatibleProvider("A", []C.Proxy{excluded}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++            if err != nil { t.Fatal(err) }
++            defer actualA.Close()
++            actualB, err := NewCompatibleProvider("B", []C.Proxy{fallback}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++            if err != nil { t.Fatal(err) }
++            defer actualB.Close()
++            sourceA := &coordinatorPausedSource{CompatibleProvider: actualA, read: make(chan struct{}), release: make(chan struct{})}
++            owner, err := NewXrayObservatory(XrayObserverPolicy{
++                Measurement: XrayMeasurement{Mode: mode, URL: "http://127.0.0.1:1"},
++                SubjectSelector: []string{"arbitrary/"}, MaxNodes: 2,
++            }, nil, []P.ProxyProvider{sourceA, actualB}, nil)
++            if err != nil { t.Fatal(err) }
++            defer owner.Close()
++            lease, err := owner.Acquire()
++            if err != nil { t.Fatal(err) }
++            defer lease.Close()
++            var releaseOnce sync.Once
++            release := func() { releaseOnce.Do(func() { close(sourceA.release) }) }
++            defer release()
++            sourceA.armed.Store(true)
++            result := make(chan error, 1)
++            go func() { result <- lease.ValidateSelection([]string{"arbitrary/"}, fallback) }()
++            select {
++            case <-sourceA.read:
++            case err := <-result:
++                if err == nil { t.Fatal("selected fallback admitted without coherent source read") }
++                return // Refusing the already-selected initial fallback is safe.
++            case <-time.After(5*time.Second):
++                t.Fatal("validator neither read the source nor refused")
++            }
++            doneA, doneB := make(chan struct{}), make(chan struct{})
++            defer func() {
++                release()
++                for _, done := range []chan struct{}{doneA, doneB} {
++                    select { case <-done: case <-time.After(5*time.Second): t.Error("actual provider publication did not retire") }
++                }
++            }()
++            go func() { defer close(doneA); actualA.setProxies([]C.Proxy{fallback}) }()
++            deadline := time.Now().Add(5*time.Second)
++            for {
++                current, _, _ := actualA.xrayGraphSnapshot()
++                if len(current)==1 && current[0]==fallback { break }
++                if time.Now().After(deadline) { t.Fatal("A did not actually publish fallback") }
++                time.Sleep(time.Millisecond)
++            }
++            // Move F only after A published it: F is selected throughout this
++            // validation, first in B, then in both, finally in A alone.
++            go func() { defer close(doneB); actualB.setProxies(nil) }()
++            deadline = time.Now().Add(5*time.Second)
++            for {
++                current, _, _ := actualB.xrayGraphSnapshot()
++                if len(current)==0 { break }
++                if time.Now().After(deadline) { t.Fatal("B did not actually remove fallback") }
++                time.Sleep(time.Millisecond)
++            }
++            release()
++            select {
++            case err := <-result:
++                if err == nil { t.Fatal("mixed A-old/B-new snapshots admitted fallback selected throughout validation") }
++            case <-time.After(5*time.Second):
++                t.Fatal("validator did not finish or explicitly refuse changing publication")
++            }
++            for _, done := range []chan struct{}{doneA, doneB} {
++                select { case <-done: case <-time.After(5*time.Second): t.Fatal("actual publication callback did not finish") }
++            }
++            if err = lease.ValidateSelection([]string{"arbitrary/"}, fallback); err == nil { t.Fatal("stable selected fallback accepted") }
++            if err = lease.ValidateSelection([]string{"unselected/"}, fallback); err != nil { t.Fatal("stable nonselected fallback rejected", err) }
++        })
++    }
++}
+diff --git a/adapter/provider/coordinator_selection_publication_test.go b/adapter/provider/coordinator_selection_publication_test.go
+new file mode 100644
+index 0000000..ed28f09
+--- /dev/null
++++ b/adapter/provider/coordinator_selection_publication_test.go
+@@ -0,0 +1,102 @@
++package provider
++
++import (
++	"sync"
++	"testing"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++// Pause the actual subscription callback AFTER the actual provider has published.
++// This is a valid scheduler interleaving, not a replacement membership algorithm.
++func TestCoordinatorXraySelectionAdmissionCannotUseUnappliedPublication(t *testing.T) {
++	for _, mode := range []string{XrayBasic, XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			old := &observerTestProxy{name: "arbitrary/old"}
++			next := &observerTestProxy{name: "arbitrary/new"}
++			source, err := NewCompatibleProvider("actual-source", []C.Proxy{old}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer source.Close()
++			owner, err := NewXrayObservatory(XrayObserverPolicy{
++				Measurement:     XrayMeasurement{Mode: mode, URL: "http://127.0.0.1:1"},
++				SubjectSelector: []string{"arbitrary/"}, MaxNodes: 2,
++			}, nil, []P.ProxyProvider{source}, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer owner.Close()
++			lease, err := owner.Acquire()
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer lease.Close()
++			published, release, updated := make(chan struct{}), make(chan struct{}), make(chan struct{})
++			var releaseOnce sync.Once
++			finish := func() { releaseOnce.Do(func() { close(release) }) }
++			source.updateMutex.Lock()
++			if len(source.xraySubscribers) != 1 {
++				source.updateMutex.Unlock()
++				t.Fatal("expected actual single subscriber")
++			}
++			for id, notify := range source.xraySubscribers {
++				original := notify
++				source.xraySubscribers[id] = func(proxies []C.Proxy, revision uint64) {
++					close(published)
++					<-release
++					original(proxies, revision)
++				}
++			}
++			source.updateMutex.Unlock()
++			go func() { defer close(updated); source.setProxies([]C.Proxy{next}) }()
++			defer func() {
++				finish()
++				select {
++				case <-updated:
++				case <-time.After(5 * time.Second):
++					t.Error("actual publication did not finish")
++				}
++			}()
++			select {
++			case <-published:
++			case <-time.After(5 * time.Second):
++				t.Fatal("actual publication did not reach callback")
++			}
++			actual, _, closed := source.xrayGraphSnapshot()
++			if closed || len(actual) != 1 || actual[0] != next {
++				t.Fatal("new actual publication was not visible")
++			}
++			result := make(chan error, 1)
++			go func() { result <- lease.ValidateSelection([]string{"arbitrary/"}, next) }()
++			// A structural collision in the already-published membership must not
++			// be admitted from the older applied owner snapshot. Waiting or an
++			// explicit refusal is safe; immediate nil is the original defect.
++			select {
++			case err = <-result:
++				if err == nil {
++					t.Fatal("parser admitted fallback selected by an unapplied actual publication")
++				}
++			case <-time.After(time.Second):
++				// The validator may correctly join the pending publication.
++			}
++			finish()
++			select {
++			case <-updated:
++			case <-time.After(5 * time.Second):
++				t.Fatal("callback did not apply")
++			}
++			if err = lease.ValidateSelection([]string{"arbitrary/"}, next); err == nil {
++				t.Fatal("current selected fallback collision accepted")
++			}
++			if err = lease.ValidateSelection([]string{"unselected/"}, next); err != nil {
++				t.Fatal("valid nonselected fallback rejected", err)
++			}
++			if err = lease.ValidateSelection([]string{"arbitrary/"}, old); err != nil {
++				t.Fatal("removed fallback remained incorrectly selected", err)
++			}
++		})
++	}
++}
+diff --git a/adapter/provider/coordinator_unselected_refresh_test.go b/adapter/provider/coordinator_unselected_refresh_test.go
+new file mode 100644
+index 0000000..e5f7364
+--- /dev/null
++++ b/adapter/provider/coordinator_unselected_refresh_test.go
+@@ -0,0 +1,45 @@
++package provider
++
++import (
++ "context"
++ "sync/atomic"
++ "testing"
++ "time"
++ C "github.com/metacubex/mihomo/constant"
++ P "github.com/metacubex/mihomo/constant/provider"
++)
++
++// A completely excluded provider must not reset shared measurements of a stable
++// selected provider. Measure uses the real scheduler; no network I/O occurs.
++func TestCoordinatorXrayExcludedSourceRefreshKeepsSelectedObservation(t *testing.T) {
++ selected:=&observerTestProxy{name:"chosen/東京"}
++ source,err:=NewCompatibleProvider("selected-source",[]C.Proxy{selected},NewHealthCheck(nil,"",5000,0,false,nil))
++ if err!=nil {t.Fatal(err)}
++ defer source.Close()
++ other,err:=NewCompatibleProvider("excluded-source",[]C.Proxy{&observerTestProxy{name:"unrelated/a"}},NewHealthCheck(nil,"",5000,0,false,nil))
++ if err!=nil {t.Fatal(err)}
++ defer other.Close()
++ owner,err:=NewXrayObservatory(XrayObserverPolicy{Measurement:XrayMeasurement{Mode:XrayBasic,URL:"http://127.0.0.1:1"},SubjectSelector:[]string{"chosen/"},Interval:10*time.Second,MaxNodes:4},nil,[]P.ProxyProvider{source,other},nil)
++ if err!=nil {t.Fatal(err)}
++ defer owner.Close()
++ clock:=newFakeHealthClock();owner.hc.clock=clock
++ owner.hc.xray.stream.cancel();owner.hc.resetXrayStream(owner.hc.xray)
++ var calls atomic.Int32
++ owner.hc.xray.measure=func(ctx context.Context,_ XrayMeasurement,_ C.Proxy)(time.Duration,error){
++  if calls.Add(1)==1{return 12*time.Millisecond,nil}
++  <-ctx.Done();return 0,ctx.Err()
++ }
++ lease,err:=owner.Acquire();if err!=nil{t.Fatal(err)}
++ defer lease.Close()
++ if err=owner.Activate();err!=nil{t.Fatal(err)}
++ waitHealth(t,clock,func()bool{
++  s,e:=lease.Snapshot();return e==nil&&len(s)==1&&s[0].Alive&&clock.ActiveTimers()==1
++ })
++ before,err:=lease.Snapshot();if err!=nil{t.Fatal(err)}
++ other.setProxies([]C.Proxy{&observerTestProxy{name:"unrelated/b"}})
++ after,err:=lease.Snapshot();if err!=nil{t.Fatal(err)}
++ if len(after)!=1 || after[0].Proxy!=selected || !after[0].Alive || after[0].DelayMillis!=before[0].DelayMillis || after[0].Generation!=before[0].Generation {
++  t.Fatalf("excluded refresh destroyed selected observation: before=%+v after=%+v measurements=%d",before,after,calls.Load())
++ }
++ if calls.Load()!=1 {t.Fatalf("excluded refresh rescheduled selected node: calls=%d",calls.Load())}
++}
+diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
+index cc4371b..10ca7ac 100644
+--- a/adapter/provider/healthcheck.go
++++ b/adapter/provider/healthcheck.go
+@@ -153,7 +153,9 @@ func (hc *HealthCheck) scheduleLegacy(now time.Time, deadline *time.Time) {
+ 	}
+ }
+ 
+-func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
++func (hc *HealthCheck) setProxies(proxies []C.Proxy) { hc.replaceProxies(proxies, nil) }
++
++func (hc *HealthCheck) replaceProxies(proxies []C.Proxy, publications []uint64) {
+ 	hc.refreshMu.Lock()
+ 	defer hc.refreshMu.Unlock()
+ 	hc.mu.Lock()
+@@ -188,6 +190,9 @@ func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+ 		hc.mu.Lock()
+ 		if !hc.closed {
+ 			hc.resetXrayStream(hc.xray)
++			if publications != nil {
++				hc.xray.stream.publications = append([]uint64(nil), publications...)
++			}
+ 		}
+ 		hc.mu.Unlock()
+ 		hc.notify()
+diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
+index f7112ef..2d2a0f2 100644
+--- a/adapter/provider/provider.go
++++ b/adapter/provider/provider.go
+@@ -60,6 +60,13 @@ func (bp *baseProvider) Name() string {
+ 	return bp.name
+ }
+ 
++// The graph reads the same immutable membership publication as observers.
++func (bp *baseProvider) xrayGraphSnapshot() ([]C.Proxy, uint64, bool) {
++	bp.mutex.RLock()
++	defer bp.mutex.RUnlock()
++	return bp.proxies, bp.xrayRevision, bp.closed
++}
++
+ func (bp *baseProvider) Version() uint32 {
+ 	bp.mutex.RLock()
+ 	defer bp.mutex.RUnlock()
+diff --git a/adapter/provider/xray_graph.go b/adapter/provider/xray_graph.go
+new file mode 100644
+index 0000000..ed41355
+--- /dev/null
++++ b/adapter/provider/xray_graph.go
+@@ -0,0 +1,315 @@
++package provider
++
++import (
++	"errors"
++	"reflect"
++	"slices"
++	"sync"
++
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++const (
++	XrayMaxGraphVertices = 8192
++	XrayMaxGraphEdges    = 32768
++)
++
++type xrayGraphError struct{ reason string }
++
++func (e *xrayGraphError) Error() string    { return "xray observatory: " + e.reason }
++func xrayGraphFailure(reason string) error { return &xrayGraphError{reason: reason} }
++
++// A structurally invalid route must not take even an explicit fallback: that
++// fallback can be another edge of the same cycle.
++func IsXrayGraphError(err error) bool {
++	var graphError *xrayGraphError
++	return errors.As(err, &graphError)
++}
++
++type xrayGraphSubject struct {
++	retired bool
++	static  []C.Proxy
++	policy  XrayObserverPolicy
++}
++
++type xrayGraph struct {
++	mu        sync.Mutex
++	roots     map[string]C.Proxy
++	sources   []P.ProxyProvider
++	observers map[string]xrayGraphSubject
++	versions  []uint64
++	checked   bool
++	err       error
++}
++
++func (r *XrayObservatoryRegistry) ValidateGraph(roots map[string]C.Proxy, sources []P.ProxyProvider) error {
++	if len(roots) > XrayMaxGraphVertices || len(sources) > 16 {
++		return xrayGraphFailure("dependency graph input budget exceeded")
++	}
++	guard := &xrayGraph{roots: make(map[string]C.Proxy, len(roots)), sources: append([]P.ProxyProvider(nil), sources...), observers: map[string]xrayGraphSubject{}}
++	for name, root := range roots {
++		guard.roots[name] = root
++	}
++	for name, owner := range r.observers {
++		owner.mu.Lock()
++		guard.observers[name] = xrayGraphSubject{static: append([]C.Proxy(nil), owner.sources[-1].proxies...), policy: owner.hc.xray.policy}
++		owner.mu.Unlock()
++	}
++	if err := guard.validate(); err != nil {
++		return err
++	}
++	for name, owner := range r.observers {
++		owner.mu.Lock()
++		owner.graph = guard
++		owner.graphName = name
++		owner.hc.mu.Lock()
++		owner.hc.xray.graph = guard
++		owner.hc.mu.Unlock()
++		owner.mu.Unlock()
++	}
++	return nil
++}
++
++func (g *xrayGraph) invalidate() {
++	if g == nil {
++		return
++	}
++	g.mu.Lock()
++	g.checked = false
++	g.mu.Unlock()
++}
++func (g *xrayGraph) retireObserver(name string) {
++	if g == nil {
++		return
++	}
++	g.mu.Lock()
++	observer := g.observers[name]
++	observer.static, observer.retired = nil, true
++	g.observers[name] = observer
++	g.checked = false
++	g.mu.Unlock()
++}
++
++func (g *xrayGraph) validate() error { return g.validateFor(nil, false) }
++func (g *xrayGraph) validatePublication(publications []uint64) error {
++	return g.validateFor(publications, true)
++}
++func (g *xrayGraph) validateFor(publications []uint64, requirePublication bool) error {
++	if g == nil {
++		return nil
++	}
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if requirePublication && len(publications) != len(g.sources) {
++		return xrayGraphFailure("observer has not applied the dependency publication")
++	}
++	versions := make([]uint64, len(g.sources))
++	memberships := make([][]C.Proxy, len(g.sources))
++	for i, source := range g.sources {
++		snapshot, ok := source.(interface {
++			xrayGraphSnapshot() ([]C.Proxy, uint64, bool)
++		})
++		if !ok {
++			return xrayGraphFailure("dependency provider has no owned snapshot")
++		}
++		proxies, revision, closed := snapshot.xrayGraphSnapshot()
++		if closed {
++			return xrayGraphFailure("dependency provider is retired")
++		}
++		if len(proxies) > XrayMaxGraphVertices {
++			return xrayGraphFailure("dependency provider vertex budget exceeded")
++		}
++		if requirePublication && publications[i] != revision {
++			return xrayGraphFailure("observer has not applied the dependency publication")
++		}
++		memberships[i], versions[i] = proxies, revision
++	}
++	if g.checked && slices.Equal(g.versions, versions) {
++		return g.err
++	}
++	subjects := map[string][]C.Proxy{}
++	for name, observer := range g.observers {
++		if observer.retired {
++			subjects[name] = nil
++			continue
++		}
++		byName := map[string]C.Proxy{}
++		add := func(proxies []C.Proxy) error {
++			for _, proxy := range proxies {
++				if !xrayValidVertex(proxy) {
++					return xrayGraphFailure("invalid dependency subject")
++				}
++				if !xrayPrefixMatch(proxy.Name(), observer.policy.SubjectSelector) {
++					continue
++				}
++				if old := byName[proxy.Name()]; old != nil && old != proxy {
++					return xrayGraphFailure("ambiguous dependency subject")
++				}
++				byName[proxy.Name()] = proxy
++				if len(byName) > observer.policy.MaxNodes {
++					return xrayGraphFailure("dependency subjects exceed max-nodes")
++				}
++			}
++			return nil
++		}
++		if err := add(observer.static); err != nil {
++			return err
++		}
++		for _, membership := range memberships {
++			if err := add(membership); err != nil {
++				return err
++			}
++		}
++		for _, subject := range byName {
++			subjects[name] = append(subjects[name], subject)
++		}
++		if subjects[name] == nil {
++			subjects[name] = []C.Proxy{}
++		}
++	}
++	err := g.walk(subjects)
++	// Providers publish before calling owner callbacks. Derive subjects from the
++	// actual publication, not those callbacks, and never cache a mixed revision.
++	for i, source := range g.sources {
++		_, revision, closed := source.(interface {
++			xrayGraphSnapshot() ([]C.Proxy, uint64, bool)
++		}).xrayGraphSnapshot()
++		if closed || revision != versions[i] {
++			return xrayGraphFailure("dependency membership changed during validation")
++		}
++	}
++	g.versions, g.checked, g.err = versions, true, err
++	return err
++}
++
++func xrayValidVertex(proxy C.ProxyAdapter) bool {
++	if proxy == nil {
++		return false
++	}
++	value := reflect.ValueOf(proxy)
++	return value.Comparable() && !(value.Kind() == reflect.Pointer && value.IsNil())
++}
++
++func (g *xrayGraph) walk(subjects map[string][]C.Proxy) error {
++	type vertex struct {
++		proxy C.ProxyAdapter
++		edges []int
++	}
++	var vertices []vertex
++	indices := map[C.ProxyAdapter]int{}
++	add := func(proxy C.ProxyAdapter) (int, error) {
++		if !xrayValidVertex(proxy) {
++			return 0, xrayGraphFailure("invalid dependency vertex")
++		}
++		if index, ok := indices[proxy]; ok {
++			return index, nil
++		}
++		if len(vertices) >= XrayMaxGraphVertices {
++			return 0, xrayGraphFailure("dependency vertex budget exceeded")
++		}
++		index := len(vertices)
++		indices[proxy] = index
++		vertices = append(vertices, vertex{proxy: proxy})
++		return index, nil
++	}
++	for _, root := range g.roots {
++		if _, err := add(root); err != nil {
++			return err
++		}
++	}
++	for _, selection := range subjects {
++		for _, subject := range selection {
++			if _, err := add(subject); err != nil {
++				return err
++			}
++		}
++	}
++	edgeCount := 0
++	for index := 0; index < len(vertices); index++ {
++		proxy := vertices[index].proxy
++		underlying := proxy
++		if wrapper, ok := proxy.(interface{ Adapter() C.ProxyAdapter }); ok {
++			underlying = wrapper.Adapter()
++		}
++		if retired, ok := underlying.(interface{ XrayGraphRetired() bool }); ok && retired.XrayGraphRetired() {
++			continue
++		}
++		var next []C.Proxy
++		if dialer := proxy.ProxyInfo().DialerProxy; dialer != "" {
++			target := g.roots[dialer]
++			if target == nil {
++				return xrayGraphFailure("dependency dialer-proxy does not exist")
++			}
++			if retired, ok := target.Adapter().(interface{ XrayGraphRetired() bool }); ok && retired.XrayGraphRetired() {
++				return xrayGraphFailure("dependency dialer-proxy group is retired")
++			}
++			next = append(next, target)
++		}
++		if named, ok := underlying.(interface {
++			XrayGraphSelection() (string, []string, bool)
++		}); ok {
++			name, prefixes, enabled := named.XrayGraphSelection()
++			if enabled {
++				selection, exists := subjects[name]
++				if !exists {
++					return xrayGraphFailure("graph observer does not exist")
++				}
++				for _, subject := range selection {
++					if xrayPrefixMatch(subject.Name(), prefixes) {
++						next = append(next, subject)
++					}
++				}
++			} else if group, ok := underlying.(interface{ Proxies() []C.Proxy }); ok {
++				next = append(next, group.Proxies()...)
++			}
++		} else if group, ok := underlying.(interface{ Proxies() []C.Proxy }); ok {
++			next = append(next, group.Proxies()...)
++		}
++		if group, ok := underlying.(interface{ LeastLoadGraphFallback() C.Proxy }); ok {
++			if fallback := group.LeastLoadGraphFallback(); fallback != nil {
++				next = append(next, fallback)
++			}
++		}
++		for _, dependency := range next {
++			edgeCount++
++			if edgeCount > XrayMaxGraphEdges {
++				return xrayGraphFailure("dependency edge budget exceeded")
++			}
++			target, err := add(dependency)
++			if err != nil {
++				return err
++			}
++			vertices[index].edges = append(vertices[index].edges, target)
++		}
++	}
++	// Iterate actual vertices; labels, shared DAGs and deep acyclic chains never
++	// become a false "no native group" result from a depth heuristic.
++	type frame struct{ node, next int }
++	color := make([]uint8, len(vertices))
++	for start := range vertices {
++		if color[start] != 0 {
++			continue
++		}
++		stack := []frame{{node: start}}
++		color[start] = 1
++		for len(stack) > 0 {
++			top := &stack[len(stack)-1]
++			if top.next == len(vertices[top.node].edges) {
++				color[top.node] = 2
++				stack = stack[:len(stack)-1]
++				continue
++			}
++			next := vertices[top.node].edges[top.next]
++			top.next++
++			if color[next] == 1 {
++				return xrayGraphFailure("circular subject/group/fallback/dialer-proxy dependency")
++			}
++			if color[next] == 0 {
++				color[next] = 1
++				stack = append(stack, frame{node: next})
++			}
++		}
++	}
++	return nil
++}
+diff --git a/adapter/provider/xray_graph_test.go b/adapter/provider/xray_graph_test.go
+new file mode 100644
+index 0000000..d21b96a
+--- /dev/null
++++ b/adapter/provider/xray_graph_test.go
+@@ -0,0 +1,312 @@
++package provider
++
++import (
++	"context"
++	"fmt"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++type graphTestProxy struct {
++	C.Proxy
++	dialer   string
++	members  func() []C.Proxy
++	observer string
++	fallback C.Proxy
++}
++
++func graphTestNode(name, dialer string) *graphTestProxy {
++	return &graphTestProxy{Proxy: adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: name})), dialer: dialer}
++}
++func (p *graphTestProxy) Adapter() C.ProxyAdapter { return p }
++func (p *graphTestProxy) ProxyInfo() C.ProxyInfo  { return C.ProxyInfo{DialerProxy: p.dialer} }
++func (p *graphTestProxy) Proxies() []C.Proxy {
++	if p.members == nil {
++		return nil
++	}
++	return p.members()
++}
++func (p *graphTestProxy) XrayGraphSelection() (string, []string, bool) {
++	return p.observer, []string{"chosen/"}, p.observer != ""
++}
++func (p *graphTestProxy) LeastLoadGraphFallback() C.Proxy { return p.fallback }
++
++func TestXrayObserverGraphRefreshBlocksBothSharedOwnersAndRecovers(t *testing.T) {
++	for _, mode := range []string{XrayBasic, XrayBurst} {
++		for _, dependencyOnly := range []bool{false, true} {
++			t.Run(fmt.Sprintf("%s/dependency-only=%v", mode, dependencyOnly), func(t *testing.T) {
++				chosen := graphTestNode("chosen/東京", "")
++				safe := graphTestNode("unrelated/transport", "")
++				source, _ := NewCompatibleProvider("actual-source", []C.Proxy{chosen, safe}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++				defer source.Close()
++				policies := map[string]XrayObserverPolicy{}
++				for _, name := range []string{"one", "two"} {
++					policies[name] = XrayObserverPolicy{Measurement: XrayMeasurement{Mode: mode, URL: "http://127.0.0.1:1"}, SubjectSelector: []string{"chosen/"}, MaxNodes: 4}
++				}
++				var static []C.Proxy
++				if dependencyOnly {
++					chosen = graphTestNode("chosen/東京", "transport")
++					static = []C.Proxy{chosen}
++					source.setProxies([]C.Proxy{safe})
++				}
++				registry, err := NewXrayObservatoryRegistry(policies, static, []P.ProxyProvider{source}, nil)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer registry.Close()
++				root := graphTestNode("native", "")
++				root.observer = "one"
++				root.fallback = graphTestNode("fallback", "")
++				secondRoot := graphTestNode("second", "")
++				secondRoot.observer = "two"
++				transport := graphTestNode("transport", "")
++				transport.members = source.Proxies
++				roots := map[string]C.Proxy{"native": root, "second": secondRoot, "transport": transport}
++				if err = registry.ValidateGraph(roots, []P.ProxyProvider{source}); err != nil {
++					t.Fatal(err)
++				}
++				leases := map[string]*XrayObservationLease{}
++				clocks := map[string]*fakeHealthClock{}
++				calls := make(chan xrayCall, 64)
++				for name, owner := range registry.observers {
++					lease, _ := owner.Acquire()
++					leases[name] = lease
++					clock := newFakeHealthClock()
++					clocks[name] = clock
++					owner.hc.clock = clock
++					owner.hc.xray.stream.cancel()
++					owner.hc.resetXrayStream(owner.hc.xray)
++					owner.hc.xray.measure = func(ctx context.Context, _ XrayMeasurement, p C.Proxy) (time.Duration, error) {
++						call := xrayCall{proxy: p, ctx: ctx, release: make(chan bool, 1)}
++						calls <- call
++						clock.signal()
++						select {
++						case <-call.release:
++							return 12 * time.Millisecond, nil
++						case <-ctx.Done():
++							// A real transport may reenter its balancer while cancellation joins it.
++							// This read must not deadlock against refreshSource's snapshot mutex.
++							_, _ = lease.Snapshot()
++							return 0, ctx.Err()
++						}
++					}
++					if err = owner.Activate(); err != nil {
++						t.Fatal(err)
++					}
++				}
++				initial := []xrayCall{xrayNext(t, calls), xrayNext(t, calls)}
++				bad := graphTestNode("chosen/東京", "native")
++				if dependencyOnly {
++					bad = graphTestNode("unrelated/transport", "transport")
++				}
++				source.setProxies([]C.Proxy{bad})
++				for _, call := range initial {
++					if call.ctx.Err() == nil {
++						t.Fatal("graph refresh did not cancel/join in-flight generation")
++					}
++				}
++				for name, lease := range leases {
++					if _, err := lease.Snapshot(); !IsXrayGraphError(err) {
++						t.Fatalf("%s unsafe graph snapshot: %v", name, err)
++					}
++					if err := lease.ValidateRoute(); !IsXrayGraphError(err) {
++						t.Fatal("fallback path did not fail closed", err)
++					}
++					owner := registry.observers[name]
++					waitHealth(t, clocks[name], func() bool {
++						owner.hc.mu.Lock()
++						defer owner.hc.mu.Unlock()
++						return owner.hc.xray.stream.inflight == 0 && clocks[name].ActiveTimers() == 0
++					})
++					clocks[name].Advance(time.Hour)
++				}
++				if len(calls) != 0 {
++					t.Fatal("cyclic refresh started a measurement")
++				}
++				replacement := graphTestNode("chosen/東京", "")
++				if dependencyOnly {
++					replacement = safe
++				}
++				source.setProxies([]C.Proxy{replacement})
++				a, b := xrayNext(t, calls), xrayNext(t, calls)
++				a.release <- true
++				b.release <- true
++				for name, lease := range leases {
++					owner := registry.observers[name]
++					xrayIdle(t, owner, clocks[name])
++					snapshots, err := lease.Snapshot()
++					if err != nil || len(snapshots) != 1 || !snapshots[0].Alive || snapshots[0].DelayMillis != 12 {
++						t.Fatalf("valid recovery %+v/%v", snapshots, err)
++					}
++				}
++				// Exercise dynamic graph checking and source publication together with reads
++				// and teardown, rather than racing only immutable snapshots.
++				var workers sync.WaitGroup
++				workers.Add(3)
++				go func() {
++					defer workers.Done()
++					for range 20 {
++						source.setProxies([]C.Proxy{bad})
++						source.setProxies([]C.Proxy{replacement})
++					}
++				}()
++				go func() {
++					defer workers.Done()
++					for range 60 {
++						for _, lease := range leases {
++							_, _ = lease.Snapshot()
++							_ = lease.ValidateRoute()
++						}
++					}
++				}()
++				go func() { defer workers.Done(); _ = registry.Close() }()
++				workers.Wait()
++				for _, clock := range clocks {
++					if clock.ActiveTimers() != 0 {
++						t.Fatal("graph teardown retained timer")
++					}
++				}
++				source.updateMutex.Lock()
++				subscriptions := len(source.xraySubscribers)
++				source.updateMutex.Unlock()
++				if subscriptions != 0 {
++					t.Fatal("graph teardown retained subscriptions")
++				}
++			})
++		}
++	}
++}
++
++func TestXrayObserverGraphBoundedActualVerticesAndSharedDAG(t *testing.T) {
++	leaf := graphTestNode("leaf", "")
++	previous := C.Proxy(leaf)
++	for i := range 1024 {
++		child := previous
++		p := graphTestNode(fmt.Sprintf("任意/%d", i), "")
++		p.members = func() []C.Proxy { return []C.Proxy{child, leaf} }
++		previous = p
++	}
++	graph := &xrayGraph{roots: map[string]C.Proxy{"deep": previous}}
++	if err := graph.walk(nil); err != nil {
++		t.Fatal("deep acyclic shared DAG rejected", err)
++	}
++	roots := map[string]C.Proxy{}
++	for i := range XrayMaxGraphVertices + 1 {
++		p := graphTestNode(fmt.Sprint(i), "")
++		roots[p.Name()] = p
++	}
++	if err := (&xrayGraph{roots: roots}).walk(nil); !IsXrayGraphError(err) {
++		t.Fatal("unbounded vertex graph", err)
++	}
++	fanout := graphTestNode("fanout", "")
++	fanout.members = func() []C.Proxy {
++		dependencies := make([]C.Proxy, XrayMaxGraphEdges+1)
++		for i := range dependencies {
++			dependencies[i] = leaf
++		}
++		return dependencies
++	}
++	if err := (&xrayGraph{roots: map[string]C.Proxy{"fanout": fanout}}).walk(nil); !IsXrayGraphError(err) {
++		t.Fatal("unbounded edge graph", err)
++	}
++}
++
++func TestXrayObserverGraphPublicationBeforeCallbackCannotStartStaleSubject(t *testing.T) {
++	for _, mode := range []string{XrayBasic, XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			safe, bad := graphTestNode("chosen/東京", ""), graphTestNode("chosen/東京", "native")
++			source, _ := NewCompatibleProvider("source", []C.Proxy{safe}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++			defer source.Close()
++			registry, err := NewXrayObservatoryRegistry(map[string]XrayObserverPolicy{"named": {Measurement: XrayMeasurement{Mode: mode, URL: "http://127.0.0.1:1"}, SubjectSelector: []string{"chosen/"}, MaxNodes: 4}}, nil, []P.ProxyProvider{source}, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer registry.Close()
++			root := graphTestNode("native", "")
++			root.observer = "named"
++			if err = registry.ValidateGraph(map[string]C.Proxy{"native": root}, []P.ProxyProvider{source}); err != nil {
++				t.Fatal(err)
++			}
++			owner := registry.observers["named"]
++			clock := newFakeHealthClock()
++			owner.hc.clock = clock
++			owner.hc.xray.stream.cancel()
++			owner.hc.resetXrayStream(owner.hc.xray)
++			calls := make(chan C.Proxy, 16)
++			owner.hc.xray.measure = func(ctx context.Context, _ XrayMeasurement, p C.Proxy) (time.Duration, error) {
++				calls <- p
++				<-ctx.Done()
++				return 0, ctx.Err()
++			}
++			lease, _ := owner.Acquire()
++			if err = owner.Activate(); err != nil {
++				t.Fatal(err)
++			}
++			select {
++			case p := <-calls:
++				if p != safe {
++					t.Fatal("wrong initial subject")
++				}
++			case <-time.After(time.Second):
++				t.Fatal("no warmup")
++			}
++			source.setProxies([]C.Proxy{bad})
++			owner.membershipMu.Lock() // Hold the actual callback after actual publication.
++			updated := make(chan struct{})
++			released := false
++			defer func() {
++				if !released {
++					owner.membershipMu.Unlock()
++				}
++				<-updated
++			}()
++			go func() { defer close(updated); source.setProxies([]C.Proxy{safe}) }()
++			deadline := time.NewTimer(time.Second)
++			defer deadline.Stop()
++			tick := time.NewTicker(time.Millisecond)
++			defer tick.Stop()
++			for {
++				_, revision, _ := source.xrayGraphSnapshot()
++				if revision == 2 {
++					break
++				}
++				select {
++				case <-tick.C:
++				case <-deadline.C:
++					t.Fatal("actual provider did not publish")
++				}
++			}
++			owner.hc.mu.Lock()
++			var next time.Time
++			owner.hc.scheduleXray(clock.Now(), &next)
++			inflight := owner.hc.xray.stream.inflight
++			owner.hc.mu.Unlock()
++			if inflight != 0 || len(calls) != 0 {
++				t.Fatal("new valid graph started an unapplied stale subject")
++			}
++			if _, err = lease.Snapshot(); !IsXrayGraphError(err) {
++				t.Fatal("unapplied publication snapshot admitted", err)
++			}
++			if err = lease.ValidateRoute(); !IsXrayGraphError(err) {
++				t.Fatal("unapplied publication route admitted", err)
++			}
++			owner.membershipMu.Unlock()
++			released = true
++			<-updated
++			select {
++			case p := <-calls:
++				if p != safe {
++					t.Fatal("stale adapter used after callback")
++				}
++			case <-time.After(time.Second):
++				t.Fatal("applied valid publication did not wake")
++			}
++		})
++	}
++}
+diff --git a/adapter/provider/xray_observer.go b/adapter/provider/xray_observer.go
+index 8604e89..f6d2d7d 100644
+--- a/adapter/provider/xray_observer.go
++++ b/adapter/provider/xray_observer.go
+@@ -4,6 +4,8 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"reflect"
++	"runtime"
++	"slices"
+ 	"sort"
+ 	"sync"
+ 	"time"
+@@ -23,12 +25,21 @@ type xrayMembership struct {
+ // twice. Provider refreshes synchronously retire the old measurement generation.
+ type XrayObservatory struct {
+ 	mu             sync.Mutex
++	membershipMu   sync.Mutex
++	updating       bool
++	graphName      string
++	graph          *xrayGraph
++	graphErr       error
+ 	hc             *HealthCheck
++	sourceCount    int
++	sourceViews    []func() ([]C.Proxy, uint64, bool)
+ 	sources        map[int]xrayMembership
++	effective      []C.Proxy
+ 	unsubscribers  []func()
+ 	refs           int
+ 	active, closed bool
+ 	closeDone      chan struct{}
++	onRetired      func()
+ 	err            error
+ }
+ type XrayObservationLease struct {
+@@ -51,7 +62,7 @@ func NewXrayObservatory(policy XrayObserverPolicy, static []C.Proxy, sources []P
+ 	}, connectivity: measureXrayConnectivity}
+ 	hc.xray = state
+ 	hc.resetXrayStream(state)
+-	owner := &XrayObservatory{hc: hc, sources: map[int]xrayMembership{}, closeDone: make(chan struct{})}
++	owner := &XrayObservatory{hc: hc, sourceCount: len(sources), sources: map[int]xrayMembership{}, closeDone: make(chan struct{})}
+ 	owner.refreshSource(-1, static, 1)
+ 	seenSources := map[P.ProxyProvider]bool{}
+ 	for index, source := range sources {
+@@ -62,17 +73,22 @@ func NewXrayObservatory(policy XrayObserverPolicy, static []C.Proxy, sources []P
+ 		seenSources[source] = true
+ 		subscribable, ok := source.(interface {
+ 			xraySubscribe(func([]C.Proxy, uint64)) ([]C.Proxy, uint64, func(), error)
++			xrayGraphSnapshot() ([]C.Proxy, uint64, bool)
+ 		})
+ 		if !ok {
+ 			_ = owner.Close()
+ 			return nil, fmt.Errorf("xray observatory: provider has no owned membership subscription")
+ 		}
++		owner.sourceViews = append(owner.sourceViews, subscribable.xrayGraphSnapshot)
+ 		initial, revision, unsubscribe, err := subscribable.xraySubscribe(func(proxies []C.Proxy, revision uint64) { owner.refreshSource(index, proxies, revision) })
+ 		if err != nil {
+ 			_ = owner.Close()
+ 			return nil, err
+ 		}
+-		owner.unsubscribers = append(owner.unsubscribers, unsubscribe)
++		owner.unsubscribers = append(owner.unsubscribers, func() {
++			unsubscribe()
++			runtime.KeepAlive(source) // Keep wrappers/finalizers alive through lease retirement.
++		})
+ 		owner.refreshSource(index, initial, revision)
+ 	}
+ 	owner.mu.Lock()
+@@ -86,17 +102,21 @@ func NewXrayObservatory(policy XrayObserverPolicy, static []C.Proxy, sources []P
+ }
+ 
+ func (o *XrayObservatory) refreshSource(index int, proxies []C.Proxy, revision uint64) {
++	o.membershipMu.Lock()
++	defer o.membershipMu.Unlock()
++	defer o.hc.notify()
+ 	o.mu.Lock()
+-	defer o.mu.Unlock()
+ 	if o.closed {
++		o.mu.Unlock()
+ 		return
+ 	}
+ 	if old, ok := o.sources[index]; ok && old.revision >= revision {
++		o.mu.Unlock()
+ 		return
+ 	}
+ 	membership := xrayMembership{revision: revision}
+ 	for _, proxy := range proxies {
+-		if proxy == nil || (reflect.ValueOf(proxy).Kind() == reflect.Pointer && reflect.ValueOf(proxy).IsNil()) {
++		if proxy == nil || !reflect.ValueOf(proxy).Comparable() || (reflect.ValueOf(proxy).Kind() == reflect.Pointer && reflect.ValueOf(proxy).IsNil()) {
+ 			membership.err = fmt.Errorf("xray observatory: nil source subject")
+ 			break
+ 		}
+@@ -111,6 +131,7 @@ func (o *XrayObservatory) refreshSource(index int, proxies []C.Proxy, revision u
+ 	}
+ 	o.sources[index] = membership
+ 	byName := map[string]C.Proxy{}
++	previousError := o.err
+ 	o.err = nil
+ 	for _, source := range o.sources {
+ 		if source.err != nil {
+@@ -138,7 +159,33 @@ func (o *XrayObservatory) refreshSource(index int, proxies []C.Proxy, revision u
+ 	if o.err != nil {
+ 		selected = nil
+ 	}
+-	o.hc.setProxies(selected)
++	sameError := previousError == nil && o.err == nil
++	if previousError != nil && o.err != nil {
++		sameError = previousError.Error() == o.err.Error()
++	}
++	graphErr := o.graph.validate()
++	sameGraph := (graphErr == nil && o.graphErr == nil) || (graphErr != nil && o.graphErr != nil && graphErr.Error() == o.graphErr.Error())
++	o.graphErr = graphErr
++	publications := make([]uint64, o.sourceCount)
++	for index := range publications {
++		publications[index] = o.sources[index].revision
++	}
++	if sameError && sameGraph && slices.Equal(o.effective, selected) {
++		o.hc.mu.Lock()
++		o.hc.xray.stream.publications = publications
++		o.hc.mu.Unlock()
++		o.mu.Unlock()
++		return
++	}
++	o.effective = selected
++	o.updating = true
++	o.mu.Unlock()
++	// A probe can itself use a balancer as a transport. Do not hold the snapshot
++	// mutex while joining that request's canceled generation.
++	o.hc.replaceProxies(selected, publications)
++	o.mu.Lock()
++	o.updating = false
++	o.mu.Unlock()
+ }
+ 
+ func (o *XrayObservatory) Acquire() (*XrayObservationLease, error) {
+@@ -151,6 +198,89 @@ func (o *XrayObservatory) Acquire() (*XrayObservationLease, error) {
+ 	return &XrayObservationLease{owner: o}, nil
+ }
+ 
++// XrayPublicationError lets a config caller distinguish finite contention from
++// an invalid selection. Callers may retry after publication; no work was started.
++type XrayPublicationError struct{}
++
++func (*XrayPublicationError) Error() string {
++	return "xray observatory: dependency membership changed during selection validation"
++}
++
++// ValidateSelection joins an applying generation and checks actual publications,
++// including a provider publication whose owner callback has not started yet.
++func (l *XrayObservationLease) ValidateSelection(prefixes []string, fallback C.Proxy) error {
++	o := l.owner
++	o.membershipMu.Lock()
++	defer o.membershipMu.Unlock()
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	if l.closed || o.closed {
++		return fmt.Errorf("xray observatory: closed")
++	}
++	for range 4 {
++		memberships := make([][]C.Proxy, len(o.sourceViews))
++		versions := make([]uint64, len(o.sourceViews))
++		for i, snapshot := range o.sourceViews {
++			proxies, revision, closed := snapshot()
++			if closed {
++				return xrayGraphFailure("dependency provider is retired")
++			}
++			memberships[i], versions[i] = proxies, revision
++		}
++		// All first reads precede all second reads. Equal monotonic revisions
++		// prove that one coherent membership existed between the two passes.
++		changed := false
++		for i, snapshot := range o.sourceViews {
++			_, revision, closed := snapshot()
++			if closed {
++				return xrayGraphFailure("dependency provider is retired")
++			}
++			changed = changed || revision != versions[i]
++		}
++		if changed {
++			continue
++		}
++		selected := map[string]C.Proxy{}
++		add := func(proxies []C.Proxy) error {
++			if len(proxies) > XrayMaxGraphVertices {
++				return xrayGraphFailure("dependency provider vertex budget exceeded")
++			}
++			for _, proxy := range proxies {
++				if !xrayValidVertex(proxy) {
++					return fmt.Errorf("xray observatory: nil source subject")
++				}
++				if !xrayPrefixMatch(proxy.Name(), o.hc.xray.policy.SubjectSelector) {
++					continue
++				}
++				if old := selected[proxy.Name()]; old != nil && old != proxy {
++					return fmt.Errorf("xray observatory: ambiguous subject %q", proxy.Name())
++				}
++				selected[proxy.Name()] = proxy
++				if len(selected) > o.hc.xray.policy.MaxNodes {
++					return fmt.Errorf("xray observatory: combined membership exceeds max-nodes")
++				}
++				if proxy == fallback && xrayPrefixMatch(proxy.Name(), prefixes) {
++					return fmt.Errorf("least-load: fallback is also a selected subject")
++				}
++			}
++			return nil
++		}
++		if o.sources[-1].err != nil {
++			return o.sources[-1].err
++		}
++		if err := add(o.sources[-1].proxies); err != nil {
++			return err
++		}
++		for _, membership := range memberships {
++			if err := add(membership); err != nil {
++				return err
++			}
++		}
++		return nil
++	}
++	return &XrayPublicationError{}
++}
++
+ // Activate is called after the full config graph and all budgets validate.
+ func (o *XrayObservatory) Activate() error {
+ 	o.mu.Lock()
+@@ -161,11 +291,30 @@ func (o *XrayObservatory) Activate() error {
+ 	if o.err != nil {
+ 		return o.err
+ 	}
++	if err := o.graph.validate(); err != nil {
++		return err
++	}
+ 	o.active = true
+ 	o.hc.start()
+ 	return nil
+ }
+ 
++// ValidateRoute also gates the fallback path, before reading any observations.
++func (l *XrayObservationLease) ValidateRoute() error {
++	o := l.owner
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	if l.closed || o.closed {
++		return fmt.Errorf("xray observatory: closed")
++	}
++	if o.updating {
++		return xrayGraphFailure("membership generation is changing")
++	}
++	o.hc.mu.Lock()
++	defer o.hc.mu.Unlock()
++	return o.graph.validatePublication(o.hc.xray.stream.publications)
++}
++
+ func (l *XrayObservationLease) Snapshot() ([]LeastLoadSnapshot, error) {
+ 	o := l.owner
+ 	o.mu.Lock()
+@@ -176,11 +325,17 @@ func (l *XrayObservationLease) Snapshot() ([]LeastLoadSnapshot, error) {
+ 	if o.err != nil {
+ 		return nil, o.err
+ 	}
++	if o.updating {
++		return nil, fmt.Errorf("xray observatory: membership generation is changing")
++	}
+ 	hc := o.hc
+ 	hc.mu.Lock()
+ 	defer hc.mu.Unlock()
+ 	state := hc.xray
+ 	stream := state.stream
++	if err := o.graph.validatePublication(stream.publications); err != nil {
++		return nil, err
++	}
+ 	if hc.closed || stream.ctx.Err() != nil {
+ 		return nil, fmt.Errorf("xray observatory: measurement generation retired")
+ 	}
+@@ -210,7 +365,9 @@ func (l *XrayObservationLease) Close() error {
+ 		if last {
+ 			unsubscribers = o.closeLocked()
+ 		}
++		graph := o.graph
+ 		o.mu.Unlock()
++		graph.invalidate()
+ 		if last {
+ 			o.finishClose(unsubscribers)
+ 		}
+@@ -222,6 +379,8 @@ func (o *XrayObservatory) closeLocked() []func() {
+ 	unsubscribers := o.unsubscribers
+ 	o.unsubscribers = nil
+ 	o.sources = nil
++	o.sourceViews = nil
++	o.effective = nil
+ 	return unsubscribers
+ }
+ func (o *XrayObservatory) finishClose(unsubscribers []func()) {
+@@ -230,6 +389,19 @@ func (o *XrayObservatory) finishClose(unsubscribers []func()) {
+ 		unsubscribe()
+ 	}
+ 	o.hc.close()
++	o.mu.Lock()
++	graph, name := o.graph, o.graphName
++	o.graph = nil
++	o.hc.mu.Lock()
++	o.hc.xray.graph = nil
++	o.hc.mu.Unlock()
++	o.mu.Unlock()
++	graph.retireObserver(name)
++	o.membershipMu.Lock()
++	o.membershipMu.Unlock()
++	if o.onRetired != nil {
++		o.onRetired()
++	}
+ 	close(o.closeDone)
+ }
+ func (o *XrayObservatory) Close() error {
+diff --git a/adapter/provider/xray_observer_test.go b/adapter/provider/xray_observer_test.go
+index 68454d9..7c202c4 100644
+--- a/adapter/provider/xray_observer_test.go
++++ b/adapter/provider/xray_observer_test.go
+@@ -2,6 +2,7 @@ package provider
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"math"
+ 	"sync"
+@@ -17,13 +18,15 @@ type xrayCall struct {
+ 	proxy   C.Proxy
+ 	ctx     context.Context
+ 	release chan bool
++	at      time.Time
+ }
+ 
+ func newXrayTest(t *testing.T, mode string, proxies []C.Proxy) (*XrayObservatory, *XrayObservationLease, *fakeHealthClock, chan xrayCall) {
+ 	t.Helper()
+-	policy := XrayObserverPolicy{Measurement: XrayMeasurement{Mode: mode, URL: "http://127.0.0.1:1"}, SubjectSelector: []string{""}, Interval: 10 * time.Second, MaxNodes: 32}
++	policy := XrayObserverPolicy{Measurement: XrayMeasurement{Mode: mode, URL: "http://127.0.0.1:1"}, SubjectSelector: []string{""}, Interval: 10 * time.Second, MaxNodes: max(len(proxies), 1)}
+ 	if mode == XrayBurst {
+ 		policy.Sampling = 2
++		policy.Measurement.Timeout = 45 * time.Second
+ 	}
+ 	owner, err := NewXrayObservatory(policy, proxies, nil, nil)
+ 	if err != nil {
+@@ -37,12 +40,15 @@ func newXrayTest(t *testing.T, mode string, proxies []C.Proxy) (*XrayObservatory
+ 	owner.hc.resetXrayStream(owner.hc.xray)
+ 	calls := make(chan xrayCall, 512)
+ 	owner.hc.xray.measure = func(ctx context.Context, _ XrayMeasurement, proxy C.Proxy) (time.Duration, error) {
+-		call := xrayCall{proxy: proxy, ctx: ctx, release: make(chan bool, 1)}
++		call := xrayCall{proxy: proxy, ctx: ctx, release: make(chan bool, 1), at: clock.Now()}
+ 		calls <- call
+ 		clock.signal()
+ 		select {
+ 		case good := <-call.release:
+ 			if good {
++				if mode == XrayBurst && clock.Now().After(call.at) {
++					return clock.Now().Sub(call.at), nil
++				}
+ 				return 1234567, nil
+ 			}
+ 			return 0, fmt.Errorf("proxy failed")
+@@ -151,6 +157,10 @@ func TestXrayObserverBasicConcurrencyWaitsForAll(t *testing.T) {
+ }
+ func TestXrayObserverBurstWarmupAndRoundCancellation(t *testing.T) {
+ 	owner, lease, clock, calls := newXrayTest(t, XrayBurst, []C.Proxy{&observerTestProxy{name: "opaque"}})
++	p := owner.hc.xray.policy
++	if p.Measurement.Timeout != 45*time.Second || p.Measurement.Timeout <= p.Interval*time.Duration(p.Sampling) || xrayRequestReservation(p) != 11 {
++		t.Fatal("cross-round test did not admit reachable timeout/reservation")
++	}
+ 	if err := owner.Activate(); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -167,7 +177,7 @@ func TestXrayObserverBurstWarmupAndRoundCancellation(t *testing.T) {
+ 	oldB.release <- false
+ 	xrayIdle(t, owner, clock)
+ 	snapshots, _ := lease.Snapshot()
+-	if snapshots[0].Statistics.All != 1 || snapshots[0].Statistics.Fail != 0 {
++	if snapshots[0].Statistics.All != 1 || snapshots[0].Statistics.Fail != 0 || snapshots[0].Statistics.Average != 20*time.Second || snapshots[0].Statistics.Deviation != 10*time.Second {
+ 		t.Fatalf("warmup or canceled round: %+v", snapshots)
+ 	}
+ 	clock.Advance(10 * time.Second)
+@@ -186,6 +196,9 @@ func TestXrayObserverBurstDoesNotQueueAtLegacyTen(t *testing.T) {
+ 		proxies = append(proxies, &observerTestProxy{name: fmt.Sprintf("node/%02d", i)})
+ 	}
+ 	owner, lease, clock, calls := newXrayTest(t, XrayBurst, proxies)
++	if owner.hc.xray.policy.MaxNodes != 24 || owner.hc.xray.policy.Measurement.Timeout != 45*time.Second || xrayRequestReservation(owner.hc.xray.policy) != 264 {
++		t.Fatal("24-node warmup admission/reservation differs")
++	}
+ 	if err := owner.Activate(); err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -392,3 +405,365 @@ func TestXrayObserverConstructorDuringRefresh(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestXrayObserverSharedPinnedInitialAndTwoRoundVectors(t *testing.T) {
++	vector := readObserverVectors(t).Round
++	policy := XrayObserverPolicy{Measurement: XrayMeasurement{Mode: XrayBurst, URL: "http://127.0.0.1:1", Timeout: 5 * time.Second}, SubjectSelector: []string{"node"}, Interval: vector.IntervalNS, Sampling: vector.Sampling, MaxNodes: 1}
++	owner, err := NewXrayObservatory(policy, []C.Proxy{&observerTestProxy{name: "node"}}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer owner.Close()
++	clock := newFakeHealthClock()
++	owner.hc.clock = clock
++	owner.hc.xray.stream.cancel()
++	owner.hc.resetXrayStream(owner.hc.xray)
++	var requests atomic.Int32
++	owner.hc.xray.measure = func(context.Context, XrayMeasurement, C.Proxy) (time.Duration, error) {
++		index := int(requests.Add(1)) - 1
++		if index >= len(vector.Results) {
++			return 0, fmt.Errorf("extra request")
++		}
++		result := vector.Results[index]
++		if result.Failed {
++			return 0, fmt.Errorf("vector failure")
++		}
++		return result.RTTNS, nil
++	}
++	nextJitter := 0
++	owner.hc.jitter = func(period time.Duration) time.Duration {
++		if period != vector.IntervalNS*time.Duration(vector.Sampling) || nextJitter >= len(vector.JitterNS) {
++			t.Error("unexpected period or round")
++			return period - 1
++		}
++		delay := vector.JitterNS[nextJitter]
++		nextJitter++
++		return delay
++	}
++	lease, _ := owner.Acquire()
++	if err = owner.Activate(); err != nil {
++		t.Fatal(err)
++	}
++	var previous time.Duration
++	for _, step := range vector.Steps {
++		clock.Advance(step.AtNS - previous)
++		previous = step.AtNS
++		waitHealth(t, clock, func() bool {
++			snapshots, err := lease.Snapshot()
++			if err != nil || len(snapshots) != 1 {
++				return false
++			}
++			owner.hc.mu.Lock()
++			pending := len(owner.hc.xray.stream.events)
++			inflight := owner.hc.xray.stream.inflight
++			owner.hc.mu.Unlock()
++			// Equal ring statistics can precede the completing probe. Do not
++			// advance the next round until its result and timer are settled.
++			return requests.Load() == step.Requests && pending == step.Pending && inflight == 0 && clock.ActiveTimers() == 1 && snapshots[0].Statistics == step.Want
++		})
++	}
++	_ = lease.Close()
++	if requests.Load() != int32(len(vector.Results)) || clock.ActiveTimers() != 0 {
++		t.Fatal("vector count or teardown changed")
++	}
++}
++
++func TestXrayObserverUnchangedEffectiveMembershipKeepsSharedLeases(t *testing.T) {
++	for _, mode := range []string{XrayBasic, XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			selected := &observerTestProxy{name: "chosen/東京"}
++			source, _ := NewCompatibleProvider("selected", []C.Proxy{selected}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++			defer source.Close()
++			excluded, _ := NewCompatibleProvider("excluded", []C.Proxy{&observerTestProxy{name: "unrelated/a"}}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++			defer excluded.Close()
++			policy := XrayObserverPolicy{Measurement: XrayMeasurement{Mode: mode, URL: "http://127.0.0.1:1"}, SubjectSelector: []string{"chosen/"}, Interval: 10 * time.Second, MaxNodes: 4}
++			if mode == XrayBurst {
++				policy.Sampling = 2
++			}
++			owner, err := NewXrayObservatory(policy, nil, []P.ProxyProvider{source, excluded}, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer owner.Close()
++			clock := newFakeHealthClock()
++			owner.hc.clock = clock
++			owner.hc.jitter = func(period time.Duration) time.Duration { return period / 2 }
++			owner.hc.xray.stream.cancel()
++			owner.hc.resetXrayStream(owner.hc.xray)
++			var calls atomic.Int32
++			owner.hc.xray.measure = func(context.Context, XrayMeasurement, C.Proxy) (time.Duration, error) {
++				calls.Add(1)
++				return 12 * time.Millisecond, nil
++			}
++			one, _ := owner.Acquire()
++			two, _ := owner.Acquire()
++			defer one.Close()
++			defer two.Close()
++			if err = owner.Activate(); err != nil {
++				t.Fatal(err)
++			}
++			waitHealth(t, clock, func() bool {
++				s, e := one.Snapshot()
++				return e == nil && len(s) == 1 && s[0].Alive && clock.ActiveTimers() == 1
++			})
++			before, _ := one.Snapshot()
++			source.setProxies([]C.Proxy{selected, &observerTestProxy{name: "unrelated/within-same-source"}})
++			excluded.setProxies([]C.Proxy{&observerTestProxy{name: "unrelated/b"}})
++			excluded.setProxies(nil)
++			source.setProxies([]C.Proxy{selected})
++			for _, lease := range []*XrayObservationLease{one, two} {
++				after, err := lease.Snapshot()
++				if err != nil || len(after) != 1 || after[0] != before[0] {
++					t.Fatalf("unchanged effective subjects reset %s: before=%+v after=%+v error=%v", mode, before, after, err)
++				}
++			}
++			if calls.Load() != 1 {
++				t.Fatal("no-op/excluded updates added probes", calls.Load())
++			}
++			replacement := &observerTestProxy{name: selected.Name()}
++			source.setProxies([]C.Proxy{replacement})
++			waitHealth(t, clock, func() bool {
++				s, e := two.Snapshot()
++				return e == nil && len(s) == 1 && s[0].Proxy == replacement && s[0].Alive
++			})
++			after, _ := two.Snapshot()
++			if after[0].Generation == before[0].Generation || calls.Load() != 2 {
++				t.Fatal("changed selected identity did not retire generation")
++			}
++		})
++	}
++}
++
++func TestXrayObserverBasicRequestRateBoundaries(t *testing.T) {
++	for _, interval := range []time.Duration{0, time.Second, time.Hour, time.Second - time.Nanosecond, -1, time.Hour + 1} {
++		p := XrayObserverPolicy{Measurement: XrayMeasurement{Mode: XrayBasic}, SubjectSelector: []string{""}, Interval: interval, MaxNodes: 4}
++		_, err := normalizeXrayObserverPolicy(p, nil)
++		valid := interval == 0 || interval >= time.Second && interval <= time.Hour
++		if (err == nil) != valid {
++			t.Fatalf("basic interval %s error=%v", interval, err)
++		}
++	}
++}
++
++func TestXrayObserverZeroNodesOverflowErrorAndRecovery(t *testing.T) {
++	for _, mode := range []string{XrayBasic, XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			source, err := NewInlineProvider("source", nil, func([]byte) ([]C.Proxy, error) { return nil, nil }, NewHealthCheck(nil, "", 5000, 0, false, nil))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer source.Close()
++			policy := XrayObserverPolicy{Measurement: XrayMeasurement{Mode: mode, URL: "http://127.0.0.1:1"}, SubjectSelector: []string{"chosen/"}, Interval: 10 * time.Second, MaxNodes: 1}
++			if mode == XrayBurst {
++				policy.Sampling = 2
++			}
++			owner, err := NewXrayObservatory(policy, nil, []P.ProxyProvider{source}, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer owner.Close()
++			clock := newFakeHealthClock()
++			owner.hc.clock = clock
++			owner.hc.jitter = func(period time.Duration) time.Duration { return period / 2 }
++			owner.hc.xray.stream.cancel()
++			owner.hc.resetXrayStream(owner.hc.xray)
++			var calls atomic.Int32
++			owner.hc.xray.measure = func(context.Context, XrayMeasurement, C.Proxy) (time.Duration, error) {
++				calls.Add(1)
++				return 12 * time.Millisecond, nil
++			}
++			lease, _ := owner.Acquire()
++			if err = owner.Activate(); err != nil {
++				t.Fatal(err)
++			}
++			xrayIdle(t, owner, clock)
++			if snapshots, err := lease.Snapshot(); err != nil || len(snapshots) != 0 || calls.Load() != 0 {
++				t.Fatal("zero-node observer probed or invented a history", snapshots, err)
++			}
++			source.setProxies([]C.Proxy{&observerTestProxy{name: "chosen/one"}})
++			waitHealth(t, clock, func() bool {
++				s, e := lease.Snapshot()
++				return e == nil && len(s) == 1 && s[0].Alive && calls.Load() == 1
++			})
++			source.setProxies([]C.Proxy{&observerTestProxy{name: "chosen/one"}, &observerTestProxy{name: "chosen/two"}})
++			if _, err := lease.Snapshot(); err == nil {
++				t.Fatal("overflow truncated subjects instead of failing admission")
++			}
++			owner.hc.mu.Lock()
++			generation := owner.hc.generation
++			nodes := len(owner.hc.xray.stream.nodes)
++			owner.hc.mu.Unlock()
++			if nodes != 0 {
++				t.Fatal("overflow retained old histories")
++			}
++			source.setProxies([]C.Proxy{&observerTestProxy{name: "chosen/other"}, &observerTestProxy{name: "chosen/third"}})
++			owner.hc.mu.Lock()
++			unchanged := owner.hc.generation == generation
++			owner.hc.mu.Unlock()
++			if !unchanged || calls.Load() != 1 {
++				t.Fatal("identical error state added a generation/probe")
++			}
++			source.setProxies(nil)
++			if snapshots, err := lease.Snapshot(); err != nil || len(snapshots) != 0 {
++				t.Fatal("removal did not recover zero-subject state", snapshots, err)
++			}
++			source.setProxies([]C.Proxy{&observerTestProxy{name: "chosen/one"}})
++			waitHealth(t, clock, func() bool {
++				s, e := lease.Snapshot()
++				return e == nil && len(s) == 1 && s[0].Alive && s[0].Generation > generation && calls.Load() == 2
++			})
++			_ = lease.Close()
++			if clock.ActiveTimers() != 0 {
++				t.Fatal("retired observer retained timer")
++			}
++			clock.Advance(time.Hour)
++			if calls.Load() != 2 {
++				t.Fatal("observer worked after teardown")
++			}
++		})
++	}
++}
++
++func TestXrayObserverSelectionAdmissionWaitsForRefresh(t *testing.T) {
++	for _, mode := range []string{XrayBasic, XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			old, next := &observerTestProxy{name: "chosen/old"}, &observerTestProxy{name: "chosen/new"}
++			source, _ := NewCompatibleProvider("source", []C.Proxy{old}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++			defer source.Close()
++			policy := XrayObserverPolicy{Measurement: XrayMeasurement{Mode: mode, URL: "http://127.0.0.1:1"}, SubjectSelector: []string{"chosen/"}, MaxNodes: 2}
++			owner, err := NewXrayObservatory(policy, nil, []P.ProxyProvider{source}, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer owner.Close()
++			clock := newFakeHealthClock()
++			owner.hc.clock = clock
++			owner.hc.xray.stream.cancel()
++			owner.hc.resetXrayStream(owner.hc.xray)
++			owner.hc.jitter = func(period time.Duration) time.Duration { return period / 2 }
++			started, canceled, release := make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{})
++			owner.hc.xray.measure = func(ctx context.Context, _ XrayMeasurement, proxy C.Proxy) (time.Duration, error) {
++				if proxy != old {
++					return 12 * time.Millisecond, nil
++				}
++				started <- struct{}{}
++				<-ctx.Done()
++				canceled <- struct{}{}
++				<-release
++				return 0, ctx.Err()
++			}
++			lease, _ := owner.Acquire()
++			defer lease.Close()
++			if err = owner.Activate(); err != nil {
++				t.Fatal(err)
++			}
++			select {
++			case <-started:
++			case <-time.After(time.Second):
++				t.Fatal("no old probe")
++			}
++			updated := make(chan struct{})
++			go func() { defer close(updated); source.setProxies([]C.Proxy{next}) }()
++			select {
++			case <-canceled:
++			case <-time.After(time.Second):
++				close(release)
++				t.Fatal("refresh did not cancel")
++			}
++			if _, err = lease.Snapshot(); err == nil {
++				close(release)
++				t.Fatal("runtime read admitted joining generation")
++			}
++			validated := make(chan error, 1)
++			go func() { validated <- lease.ValidateSelection([]string{"chosen/"}, old) }()
++			close(release)
++			select {
++			case err = <-validated:
++				if err != nil {
++					t.Fatal("parser failed during settled publication", err)
++				}
++			case <-time.After(time.Second):
++				t.Fatal("parser did not join publication")
++			}
++			<-updated
++			if err = lease.ValidateSelection([]string{"chosen/"}, next); err == nil {
++				t.Fatal("current fallback collision accepted")
++			}
++			if err = lease.ValidateSelection([]string{"unselected/"}, next); err != nil {
++				t.Fatal("nonselected fallback rejected", err)
++			}
++			waitHealth(t, clock, func() bool {
++				snapshots, err := lease.Snapshot()
++				return err == nil && len(snapshots) == 1 && snapshots[0].Proxy == next && snapshots[0].Alive
++			})
++		})
++	}
++}
++
++func TestXrayObserverSelectionPublicationRetryIsBounded(t *testing.T) {
++	for _, mode := range []string{XrayBasic, XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			var sources []*CompatibleProvider
++			var inputs []P.ProxyProvider
++			for range 4 {
++				source, _ := NewCompatibleProvider("source", []C.Proxy{&observerTestProxy{name: "excluded"}}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++				sources = append(sources, source)
++				inputs = append(inputs, source)
++				defer source.Close()
++			}
++			owner, err := NewXrayObservatory(XrayObserverPolicy{Measurement: XrayMeasurement{Mode: mode}, SubjectSelector: []string{"chosen/"}, MaxNodes: 4}, nil, inputs, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer owner.Close()
++			lease, _ := owner.Acquire()
++			defer lease.Close()
++			var done []chan struct{}
++			defer func() {
++				for _, finished := range done {
++					<-finished
++				}
++			}()
++			for index, source := range sources {
++				original := owner.sourceViews[index]
++				reads := 0
++				owner.sourceViews[index] = func() ([]C.Proxy, uint64, bool) {
++					reads++
++					if reads == index*2+2 {
++						finished := make(chan struct{})
++						done = append(done, finished)
++						go func() {
++							defer close(finished)
++							source.setProxies([]C.Proxy{&observerTestProxy{name: "chosen/new" + fmt.Sprint(index)}})
++						}()
++						deadline := time.Now().Add(time.Second)
++						for {
++							_, revision, _ := original()
++							if revision != 0 {
++								break
++							}
++							if time.Now().After(deadline) {
++								t.Error("actual provider failed to publish")
++								break
++							}
++							time.Sleep(time.Millisecond)
++						}
++					}
++					return original()
++				}
++			}
++			err = lease.ValidateSelection([]string{"chosen/"}, nil)
++			var changing *XrayPublicationError
++			if !errors.As(err, &changing) {
++				t.Fatalf("continued actual publications did not return typed bounded refusal: %v", err)
++			}
++			for _, finished := range done {
++				<-finished
++			}
++			done = nil
++			if err = lease.ValidateSelection([]string{"chosen/"}, nil); err != nil {
++				t.Fatal("stable retry did not recover", err)
++			}
++		})
++	}
++}
+diff --git a/adapter/provider/xray_policy.go b/adapter/provider/xray_policy.go
+index 8dbc562..0cbef34 100644
+--- a/adapter/provider/xray_policy.go
++++ b/adapter/provider/xray_policy.go
+@@ -93,6 +93,9 @@ func normalizeXrayObserverPolicy(p XrayObserverPolicy, route XrayConnectivityRou
+ 			}
+ 		}
+ 	}
++	if p.Measurement.Mode == XrayBasic && p.Interval < time.Second {
++		return p, fmt.Errorf("xray observatory: basic interval below 1s is outside the finite request-rate contract")
++	}
+ 	if p.Interval <= 0 || p.Interval > time.Hour {
+ 		return p, fmt.Errorf("xray observatory: interval must be positive and at most 1h after defaults/clamps")
+ 	}
+diff --git a/adapter/provider/xray_registry.go b/adapter/provider/xray_registry.go
+index 31c319f..b2afbbe 100644
+--- a/adapter/provider/xray_registry.go
++++ b/adapter/provider/xray_registry.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"sort"
+ 	"strings"
++	"sync"
+ 
+ 	"github.com/metacubex/mihomo/common/utils"
+ 	C "github.com/metacubex/mihomo/constant"
+@@ -13,10 +14,16 @@ import (
+ 
+ const XrayProviderPrefix = "__mihomet_xray_observatory/"
+ 
+-type XrayObservatoryRegistry struct{ observers map[string]*XrayObservatory }
++type XrayObservatoryRegistry struct {
++	observers   map[string]*XrayObservatory
++	sampleSlots int
++	mu          sync.Mutex
++	remaining   int
++	release     func()
++}
+ 
+ func NewXrayObservatoryRegistry(policies map[string]XrayObserverPolicy, static []C.Proxy, sources []P.ProxyProvider, route XrayConnectivityRoute) (*XrayObservatoryRegistry, error) {
+-	if len(policies) > XrayMaxObservatories {
++	if len(policies) == 0 || len(policies) > XrayMaxObservatories {
+ 		return nil, fmt.Errorf("xray observatory: at most %d declarations", XrayMaxObservatories)
+ 	}
+ 	// Reserve the declared maximum membership before subscribing or starting work.
+@@ -37,13 +44,15 @@ func NewXrayObservatoryRegistry(policies map[string]XrayObserverPolicy, static [
+ 	if requests > XrayMaxRequests || slots > XrayMaxSampleSlots {
+ 		return nil, fmt.Errorf("xray observatory: per-config request/sample reservation exceeded")
+ 	}
+-	registry := &XrayObservatoryRegistry{observers: map[string]*XrayObservatory{}}
++	registry := &XrayObservatoryRegistry{observers: map[string]*XrayObservatory{}, sampleSlots: slots}
+ 	for name, policy := range normalized {
+ 		observer, err := NewXrayObservatory(policy, static, sources, route)
+ 		if err != nil {
+ 			_ = registry.Close()
+ 			return nil, err
+ 		}
++		registry.remaining++
++		observer.onRetired = registry.retired
+ 		registry.observers[name] = observer
+ 	}
+ 	return registry, nil
+@@ -108,3 +117,28 @@ func (p *xrayObservationProvider) MarshalJSON() ([]byte, error) {
+ 	sort.Slice(proxies, func(i, j int) bool { return proxies[i].Name() < proxies[j].Name() })
+ 	return json.Marshal(providerForApi{Name: p.Name(), Type: p.Type().String(), VehicleType: p.VehicleType().String(), Proxies: proxies})
+ }
++
++// SampleSlots is the immutable maximum reserved across all declared observers.
++func (r *XrayObservatoryRegistry) SampleSlots() int { return r.sampleSlots }
++func (r *XrayObservatoryRegistry) ReleaseOnRetirement(release func()) error {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	if release == nil || r.release != nil || r.remaining == 0 {
++		return fmt.Errorf("xray observatory: reservation must attach once before retirement")
++	}
++	r.release = release
++	return nil
++}
++func (r *XrayObservatoryRegistry) retired() {
++	r.mu.Lock()
++	r.remaining--
++	var release func()
++	if r.remaining == 0 {
++		release = r.release
++		r.release = nil
++	}
++	r.mu.Unlock()
++	if release != nil {
++		release()
++	}
++}
+diff --git a/adapter/provider/xray_schedule.go b/adapter/provider/xray_schedule.go
+index 7d11c10..0310a0d 100644
+--- a/adapter/provider/xray_schedule.go
++++ b/adapter/provider/xray_schedule.go
+@@ -23,6 +23,7 @@ type xrayEvent struct {
+ 	warm bool
+ }
+ type xrayStream struct {
++	publications []uint64
+ 	ctx          context.Context
+ 	cancel       context.CancelFunc
+ 	wg           sync.WaitGroup
+@@ -43,11 +44,16 @@ type xrayObserverState struct {
+ 	err          error
+ 	measure      func(context.Context, XrayMeasurement, C.Proxy) (time.Duration, error)
+ 	connectivity func(context.Context, XrayMeasurement, XrayConnectivityRoute) (time.Duration, error)
++	graph        *xrayGraph
+ }
+ 
+ func (hc *HealthCheck) resetXrayStream(state *xrayObserverState) {
++	var publications []uint64
++	if state.stream != nil {
++		publications = append([]uint64(nil), state.stream.publications...)
++	}
+ 	ctx, cancel := context.WithCancel(hc.ctx)
+-	stream := &xrayStream{ctx: ctx, cancel: cancel, generation: hc.generation, nextRound: hc.clock.Now(), basicWake: hc.clock.Now()}
++	stream := &xrayStream{publications: publications, ctx: ctx, cancel: cancel, generation: hc.generation, nextRound: hc.clock.Now(), basicWake: hc.clock.Now()}
+ 	state.stream = stream
+ 	state.err = nil
+ 	if len(hc.proxies) > state.policy.MaxNodes {
+@@ -80,6 +86,9 @@ func (hc *HealthCheck) scheduleXray(now time.Time, deadline *time.Time) {
+ 	if state == nil || state.err != nil || state.stream.ctx.Err() != nil {
+ 		return
+ 	}
++	if state.graph.validatePublication(state.stream.publications) != nil {
++		return
++	}
+ 	stream, p := state.stream, state.policy
+ 	if p.Measurement.Mode == XrayBasic {
+ 		if stream.basicRunning > 0 {
+diff --git a/component/proxydialer/byname.go b/component/proxydialer/byname.go
+index 74fe644..9012972 100644
+--- a/component/proxydialer/byname.go
++++ b/component/proxydialer/byname.go
+@@ -14,12 +14,43 @@ type Tunnel interface {
+ 	Proxies() map[string]C.Proxy
+ }
+ 
++type dialerPathKey struct{}
++type dialerPath struct {
++	name   string
++	parent *dialerPath
++	depth  int
++}
++
++// A membership can change after graph validation and before the next dialer
++// hop. Guard the actual path as well, including configurations without observers.
++func (d byNameProxyDialer) enter(ctx context.Context) (context.Context, error) {
++	parent, _ := ctx.Value(dialerPathKey{}).(*dialerPath)
++	depth := 1
++	for current := parent; current != nil; current = current.parent {
++		if current.name == d.proxyName {
++			return nil, fmt.Errorf("circular dialer-proxy route: %s", d.proxyName)
++		}
++	}
++	if parent != nil {
++		depth = parent.depth + 1
++	}
++	if depth > 8192 {
++		return nil, fmt.Errorf("dialer-proxy route exceeds 8192 hops")
++	}
++	return context.WithValue(ctx, dialerPathKey{}, &dialerPath{name: d.proxyName, parent: parent, depth: depth}), nil
++}
++
+ type byNameProxyDialer struct {
+ 	proxyName string
+ 	tunnel    C.Tunnel
+ }
+ 
+ func (d byNameProxyDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
++	var err error
++	ctx, err = d.enter(ctx)
++	if err != nil {
++		return nil, err
++	}
+ 	tunnel, _ := d.tunnel.(Tunnel)
+ 	if tunnel == nil {
+ 		return nil, fmt.Errorf("tunnel is invalid, must be proxydialer.Tunnel, but got: %T", d.tunnel)
+@@ -33,6 +64,11 @@ func (d byNameProxyDialer) DialContext(ctx context.Context, network, address str
+ }
+ 
+ func (d byNameProxyDialer) ListenPacket(ctx context.Context, network, address string, rAddrPort netip.AddrPort) (net.PacketConn, error) {
++	var err error
++	ctx, err = d.enter(ctx)
++	if err != nil {
++		return nil, err
++	}
+ 	tunnel, _ := d.tunnel.(Tunnel)
+ 	if tunnel == nil {
+ 		return nil, fmt.Errorf("tunnel is invalid, must be proxydialer.Tunnel, but got: %T", d.tunnel)
+diff --git a/component/proxydialer/byname_test.go b/component/proxydialer/byname_test.go
+new file mode 100644
+index 0000000..8bd8d26
+--- /dev/null
++++ b/component/proxydialer/byname_test.go
+@@ -0,0 +1,75 @@
++package proxydialer
++
++import (
++	"context"
++	"errors"
++	"net/netip"
++	"strings"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type pathTestTunnel struct {
++	C.Tunnel
++	proxies map[string]C.Proxy
++}
++
++func (t *pathTestTunnel) Proxies() map[string]C.Proxy { return t.proxies }
++
++type pathTestProxy struct {
++	C.Proxy
++	dialer   C.Dialer
++	calls    int
++	terminal error
++}
++
++func (p *pathTestProxy) DialContext(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
++	p.calls++
++	if p.dialer == nil {
++		return nil, p.terminal
++	}
++	_, err := p.dialer.DialContext(ctx, "tcp", "127.0.0.1:9")
++	return nil, err
++}
++func (p *pathTestProxy) ListenPacketContext(ctx context.Context, _ *C.Metadata) (C.PacketConn, error) {
++	p.calls++
++	if p.dialer == nil {
++		return nil, p.terminal
++	}
++	_, err := p.dialer.ListenPacket(ctx, "udp", "127.0.0.1:9", netip.MustParseAddrPort("127.0.0.1:9"))
++	return nil, err
++}
++func TestXrayDialerActualRecursiveTCPUDPPathFailsClosed(t *testing.T) {
++	for _, network := range []string{"tcp", "udp"} {
++		for _, cycle := range []bool{false, true} {
++			t.Run(network+"/cycle="+map[bool]string{false: "false", true: "true"}[cycle], func(t *testing.T) {
++				terminal := errors.New("controlled leaf reached")
++				tunnel := &pathTestTunnel{proxies: map[string]C.Proxy{}}
++				first, second := &pathTestProxy{}, &pathTestProxy{terminal: terminal}
++				tunnel.proxies["arbitrary/東京"], tunnel.proxies["transport/ζ"] = first, second
++				first.dialer = NewByName("transport/ζ", tunnel)
++				if cycle {
++					second.dialer = NewByName("arbitrary/東京", tunnel)
++				}
++				dial := NewByName("arbitrary/東京", tunnel)
++				var err error
++				if network == "tcp" {
++					_, err = dial.DialContext(context.Background(), network, "127.0.0.1:9")
++				} else {
++					_, err = dial.ListenPacket(context.Background(), network, "127.0.0.1:9", netip.MustParseAddrPort("127.0.0.1:9"))
++				}
++				if cycle {
++					if err == nil || !strings.Contains(err.Error(), "circular dialer-proxy") {
++						t.Fatal(err)
++					}
++				} else if !errors.Is(err, terminal) {
++					t.Fatal(err)
++				}
++				if first.calls != 1 || second.calls != 1 {
++					t.Fatalf("recursive route was entered again: %d/%d", first.calls, second.calls)
++				}
++			})
++		}
++	}
++}
+diff --git a/config/capabilities_test.go b/config/capabilities_test.go
+index 89e5428..0a47b65 100644
+--- a/config/capabilities_test.go
++++ b/config/capabilities_test.go
+@@ -126,3 +126,27 @@ func TestCapabilitiesMalformedProgrammaticNodes(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestXrayNativeCapabilityRequirementDoesNotRelaxObserverContract(t *testing.T) {
++	for _, method := range []string{"HEAD", "GET", "POST"} {
++		raw := DefaultRawConfig()
++		raw.RequiredCapabilities = xrayNodeFor(t, fmt.Sprintf("[{id: %s, revision: 1}]", C.CapabilityXrayObservatoryFinite))
++		if err := validateRequiredCapabilities(&raw.RequiredCapabilities); err != nil {
++			t.Fatal(err)
++		}
++		raw.XrayObservatories = xrayNodeFor(t, fmt.Sprintf("named: {mode: burst, subject-selector: [opaque/], max-nodes: 4, ping-config: {http-method: %s}}", method))
++		raw.ProxyGroup = []map[string]any{{"name": "native", "type": "load-balance", "strategy": "least-load", "least-load": map[string]any{"observatory": "named", "selector": []string{"opaque/"}}}}
++		proxies, owners, err := parseProxies(raw)
++		if method == "POST" {
++			if err == nil {
++				closeProxyResources(proxies, owners)
++				t.Fatal("requirement relaxed unsupported HTTP method")
++			}
++			continue
++		}
++		if err != nil {
++			t.Fatal(err)
++		}
++		closeProxyResources(proxies, owners)
++	}
++}
+diff --git a/config/config.go b/config/config.go
+index 2c75e37..461b777 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -995,9 +995,8 @@ func parseProxies(cfg *RawConfig, budgets ...*outboundgroup.LeastLoadBudget) (pr
+ 		for _, name := range AllProxies {
+ 			static = append(static, proxies[name])
+ 		}
+-		// Builtins have explicit stable tags too, but PASS/COMPATIBLE are not
+-		// dispatcher endpoints and must never become implicit outbound routes.
+-		static = append(static, proxies["DIRECT"], proxies["REJECT"], proxies["REJECT-DROP"])
++		// Xray selects configured outbound handlers. Generated Mihomo builtins
++		// are not additional imported subjects (especially the implicit DIRECT).
+ 		sources := make([]P.ProxyProvider, 0, len(AllProviders))
+ 		for _, name := range AllProviders {
+ 			sources = append(sources, providersMap[name])
+@@ -1057,6 +1056,13 @@ func parseProxies(cfg *RawConfig, budgets ...*outboundgroup.LeastLoadBudget) (pr
+ 	}
+ 
+ 	if xrayRegistry != nil {
++		sources := make([]P.ProxyProvider, 0, len(AllProviders))
++		for _, name := range AllProviders {
++			sources = append(sources, providersMap[name])
++		}
++		if err = xrayRegistry.ValidateGraph(proxies, sources); err != nil {
++			return nil, nil, err
++		}
+ 		if err = xrayRegistry.CheckUsed(); err != nil {
+ 			return nil, nil, err
+ 		}
+diff --git a/config/coordinator_xray_graph_test.go b/config/coordinator_xray_graph_test.go
+new file mode 100644
+index 0000000..9b6110d
+--- /dev/null
++++ b/config/coordinator_xray_graph_test.go
+@@ -0,0 +1,46 @@
++package config
++
++import (
++ "fmt"
++ "testing"
++
++ "github.com/metacubex/mihomo/adapter/outboundgroup"
++)
++
++// Parse the real named-observatory graph only. No providers are activated and
++// no recursive dial is attempted: the admitted subject/dialer edges prove the loop.
++func TestCoordinatorXraySubjectDialerCannotReenterItsBalancer(t *testing.T) {
++ for _, mode := range []string{"basic", "burst"} {
++  for _, cyclic := range []bool{false, true} {
++   t.Run(fmt.Sprintf("%s/cyclic=%v", mode, cyclic), func(t *testing.T) {
++    raw := DefaultRawConfig()
++    observer := "named: {mode: " + mode + ", subject-selector: ['arbitrary/'], max-nodes: 4"
++    if mode == "burst" { observer += ", ping-config: {}" }
++    raw.XrayObservatories = xrayNodeFor(t, observer + "}")
++    next := "transport-hop"
++    if cyclic { next = "native" }
++    raw.Proxy = []map[string]any{{"name":"arbitrary/subject", "type":"socks5", "server":"127.0.0.1", "port":9, "dialer-proxy":next}}
++    raw.ProxyGroup = []map[string]any{
++     {"name":"transport-hop", "type":"select", "proxies":[]string{"DIRECT"}},
++     {"name":"native", "type":"load-balance", "strategy":"least-load", "least-load":map[string]any{"observatory":"named", "selector":[]string{"arbitrary/"}}},
++    }
++    proxies, owners, err := parseProxies(raw)
++    if err != nil {
++     if !cyclic { t.Fatalf("legitimate transport group rejected: %v", err) }
++     t.Logf("cyclic named-observer graph rejected: %v", err)
++     return
++    }
++    defer closeProxyResources(proxies, owners)
++    group := proxies["native"].Adapter().(*outboundgroup.LoadBalance)
++    subjects := group.Proxies()
++    if len(subjects) != 1 || subjects[0].Name() != "arbitrary/subject" {
++     t.Fatalf("did not exercise actual named-observer subject selection: %+v", subjects)
++    }
++    if subjects[0].ProxyInfo().DialerProxy != next { t.Fatal("fixture lost its real dialer-proxy edge") }
++    if cyclic {
++     t.Errorf("parser admitted actual cycle: native -> %s -> dialer-proxy=%s; no observer or dial was started", subjects[0].Name(), subjects[0].ProxyInfo().DialerProxy)
++    }
++   })
++  }
++ }
++}
+diff --git a/config/xray_graph_test.go b/config/xray_graph_test.go
+new file mode 100644
+index 0000000..245ad05
+--- /dev/null
++++ b/config/xray_graph_test.go
+@@ -0,0 +1,52 @@
++package config
++
++import (
++	"fmt"
++	"strings"
++	"testing"
++)
++
++func TestXrayNativeGraphDialerFallbackMixedChains(t *testing.T) {
++	for _, mode := range []string{"basic", "burst"} {
++		for _, cycle := range []bool{false, true} {
++			t.Run(fmt.Sprintf("%s/cycle=%v", mode, cycle), func(t *testing.T) {
++				raw := DefaultRawConfig()
++				declaration := "named: {mode: " + mode + ", subject-selector: ['chosen/'], max-nodes: 8"
++				if mode == "burst" {
++					declaration += ", ping-config: {}"
++				}
++				raw.XrayObservatories = xrayNodeFor(t, declaration+"}")
++				target := "DIRECT"
++				if cycle {
++					target = "native"
++				}
++				raw.Proxy = []map[string]any{
++					{"name": "chosen/東京", "type": "socks5", "server": "127.0.0.1", "port": 9, "dialer-proxy": "hop/0"},
++					{"name": "unselected/transporter", "type": "socks5", "server": "127.0.0.1", "port": 9, "dialer-proxy": target},
++				}
++				raw.ProxyGroup = []map[string]any{
++					{"name": "native", "type": "load-balance", "strategy": "least-load", "fallback": "fallback", "least-load": map[string]any{"observatory": "named", "selector": []string{"chosen/"}}},
++					{"name": "fallback", "type": "select", "proxies": []string{"unselected/transporter"}},
++					{"name": "hop/0", "type": "select", "proxies": []string{"hop/1", "hop/2"}},
++					{"name": "hop/1", "type": "select", "proxies": []string{"unselected/transporter"}},
++					{"name": "hop/2", "type": "select", "proxies": []string{"unselected/transporter"}},
++				}
++				proxies, providers, err := parseProxies(raw)
++				if cycle {
++					if err == nil {
++						closeProxyResources(proxies, providers)
++						t.Fatal("mixed subject/dialer/fallback cycle admitted")
++					}
++					if !strings.Contains(err.Error(), "circular") {
++						t.Fatal("unrelated parse error", err)
++					}
++				} else {
++					if err != nil {
++						t.Fatal("valid shared transport DAG rejected", err)
++					}
++					closeProxyResources(proxies, providers)
++				}
++			})
++		}
++	}
++}
+diff --git a/config/xray_observatories.go b/config/xray_observatories.go
+index 576cb81..5236edf 100644
+--- a/config/xray_observatories.go
++++ b/config/xray_observatories.go
+@@ -45,7 +45,11 @@ type xrayObserverConfig struct {
+ 
+ // Shape validation precedes indexing/decoding, including programmatic raw Nodes.
+ // Only this opt-in subtree is strict; ordinary legacy YAML keeps its behavior.
+-func xrayStrictNode(node *yamlv3.Node, depth int) (any, error) {
++func xrayStrictNode(node *yamlv3.Node, depth int, remaining *int) (any, error) {
++	*remaining--
++	if *remaining < 0 {
++		return nil, fmt.Errorf("xray observatory: node budget exceeded")
++	}
+ 	if node == nil || depth > 8 || node.Anchor != "" || node.Alias != nil {
+ 		return nil, fmt.Errorf("xray observatory: invalid node shape/depth")
+ 	}
+@@ -57,13 +61,13 @@ func xrayStrictNode(node *yamlv3.Node, depth int) (any, error) {
+ 		out := map[string]any{}
+ 		for i := 0; i < len(node.Content); i += 2 {
+ 			key := node.Content[i]
+-			if key == nil || key.Kind != yamlv3.ScalarNode || key.Tag != "!!str" || len(key.Content) != 0 || key.Alias != nil || key.Anchor != "" {
++			if key == nil || len(key.Value) > 128 || key.Kind != yamlv3.ScalarNode || key.Tag != "!!str" || len(key.Content) != 0 || key.Alias != nil || key.Anchor != "" {
+ 				return nil, fmt.Errorf("xray observatory: invalid mapping key")
+ 			}
+ 			if _, exists := out[key.Value]; exists {
+ 				return nil, fmt.Errorf("xray observatory: duplicate field")
+ 			}
+-			value, err := xrayStrictNode(node.Content[i+1], depth+1)
++			value, err := xrayStrictNode(node.Content[i+1], depth+1, remaining)
+ 			if err != nil {
+ 				return nil, err
+ 			}
+@@ -76,7 +80,7 @@ func xrayStrictNode(node *yamlv3.Node, depth int) (any, error) {
+ 		}
+ 		out := make([]any, 0, len(node.Content))
+ 		for _, child := range node.Content {
+-			v, err := xrayStrictNode(child, depth+1)
++			v, err := xrayStrictNode(child, depth+1, remaining)
+ 			if err != nil {
+ 				return nil, err
+ 			}
+@@ -112,7 +116,8 @@ func parseXrayObservatories(raw yamlv3.Node) (map[string]provider.XrayObserverPo
+ 	if raw.Kind == 0 {
+ 		return nil, fmt.Errorf("xray observatory: invalid zero-kind node")
+ 	}
+-	value, err := xrayStrictNode(&raw, 0)
++	remaining := 1024
++	value, err := xrayStrictNode(&raw, 0, &remaining)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/config/xray_observatories_test.go b/config/xray_observatories_test.go
+index eb7037e..517feed 100644
+--- a/config/xray_observatories_test.go
++++ b/config/xray_observatories_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"strings"
+ 	"testing"
+ 
++	"github.com/metacubex/mihomo/adapter/outboundgroup"
+ 	"github.com/metacubex/mihomo/adapter/provider"
+ 	C "github.com/metacubex/mihomo/constant"
+ 	yamlv3 "go.yaml.in/yaml/v3"
+@@ -89,3 +90,54 @@ func TestXrayNativeParsedConfigOwnershipAndNoProbeOnParse(t *testing.T) {
+ 		t.Fatalf("unused observer=%v", err)
+ 	}
+ }
++
++func TestXrayNativePartialParseReleasesNamedRegistrationBudget(t *testing.T) {
++	budget := outboundgroup.NewLeastLoadBudget()
++	raw := DefaultRawConfig()
++	raw.XrayObservatories = xrayNodeFor(t, "named: {mode: basic, subject-selector: [opaque/], max-nodes: 4}")
++	raw.ProxyGroup = []map[string]any{
++		{"name": "valid", "type": "load-balance", "strategy": "least-load", "least-load": map[string]any{"observatory": "named", "selector": []string{"opaque/"}}},
++		{"name": "bad", "type": "removed-type", "proxies": []string{"valid"}},
++	}
++	if p, owners, err := parseProxies(raw, budget); err == nil {
++		closeProxyResources(p, owners)
++		t.Fatal("partial config accepted")
++	}
++	raw.ProxyGroup = raw.ProxyGroup[:1]
++	proxies, owners, err := parseProxies(raw, budget)
++	if err != nil {
++		t.Fatal("budget leaked after partial parse", err)
++	}
++	closeProxyResources(proxies, owners)
++}
++
++func TestXrayNativeEmptyPrefixDoesNotIntroduceBuiltinDirect(t *testing.T) {
++	raw := DefaultRawConfig()
++	raw.XrayObservatories = xrayNodeFor(t, "named: {mode: basic, subject-selector: [''], max-nodes: 4}")
++	raw.Proxy = []map[string]any{{"name": "arbitrary/only-configured", "type": "direct"}}
++	raw.ProxyGroup = []map[string]any{{"name": "native", "type": "load-balance", "strategy": "least-load", "fallback": "DIRECT", "least-load": map[string]any{"observatory": "named", "selector": []string{""}}}}
++	proxies, owners, err := parseProxies(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer closeProxyResources(proxies, owners)
++	subjects := proxies["native"].Adapter().(interface{ Proxies() []C.Proxy }).Proxies()
++	if len(subjects) != 1 || subjects[0].Name() != "arbitrary/only-configured" {
++		t.Fatalf("generated outbound entered subject universe: %+v", subjects)
++	}
++}
++
++func TestXrayNativeProgrammaticNodeBudget(t *testing.T) {
++	node := &yamlv3.Node{Kind: yamlv3.ScalarNode, Tag: "!!str", Value: "shared"}
++	for range 4 {
++		children := make([]*yamlv3.Node, 64)
++		for i := range children {
++			children[i] = node
++		}
++		node = &yamlv3.Node{Kind: yamlv3.SequenceNode, Content: children}
++	}
++	remaining := 1024
++	if _, err := xrayStrictNode(node, 0, &remaining); err == nil || remaining >= 0 {
++		t.Fatal("shared programmatic tree exceeded traversal budget without an explicit error", err)
++	}
++}
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index 4fce7c5..9c08c05 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -3,9 +3,10 @@ package constant
+ import "fmt"
+ 
+ const (
+-	CapabilityNativeLeastLoad = "mihomet.least-load.native-bounded-burst"
+-	CapabilityRealityMLDSA65  = "mihomet.reality.mldsa65-verify"
+-	MaxRequiredCapabilities   = 32
++	CapabilityXrayObservatoryFinite = "mihomet.least-load.xray-observatory-finite"
++	CapabilityNativeLeastLoad       = "mihomet.least-load.native-bounded-burst"
++	CapabilityRealityMLDSA65        = "mihomet.reality.mldsa65-verify"
++	MaxRequiredCapabilities         = 32
+ )
+ 
+ // A revision identifies an exact contract, not an upstream version or an
+@@ -29,6 +30,7 @@ func CoreCapabilities() CapabilityReport {
+ 	return CapabilityReport{Meta, Version, 1, "mihomet-core", []Capability{
+ 		{CapabilityNativeLeastLoad, 1},
+ 		{CapabilityRealityMLDSA65, 1},
++		{CapabilityXrayObservatoryFinite, 1},
+ 	}}
+ }
+ 
+diff --git a/constant/capabilities_test.go b/constant/capabilities_test.go
+index f2cd233..c0a6ba3 100644
+--- a/constant/capabilities_test.go
++++ b/constant/capabilities_test.go
+@@ -59,3 +59,22 @@ func TestCoreCapabilitiesOwnedReportsConcurrent(t *testing.T) {
+ 		t.Fatal("caller mutation corrupted the advertised registry:", err)
+ 	}
+ }
++
++func TestXrayNativeCapabilitiesPreserveExistingContracts(t *testing.T) {
++	report := CoreCapabilities()
++	seen := map[string]uint32{}
++	for _, capability := range report.Capabilities {
++		seen[capability.ID] = capability.Revision
++	}
++	for _, id := range []string{CapabilityNativeLeastLoad, CapabilityRealityMLDSA65, CapabilityXrayObservatoryFinite} {
++		if seen[id] != 1 {
++			t.Fatalf("contract %s changed/absent: %v", id, seen)
++		}
++	}
++	if err := RequireCapabilities([]Capability{{CapabilityXrayObservatoryFinite, 2}}); err == nil {
++		t.Fatal("unsupported future finite observatory revision accepted")
++	}
++	if err := RequireCapabilities([]Capability{{"xray.leastload.exact", 1}}); err == nil {
++		t.Fatal("bounded native advertised a lossless Xray contract")
++	}
++}
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index 69e6ab4..955f799 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -39,17 +39,19 @@ const (
+ )
+ 
+ var (
+-	status        = atomic.NewInt32Enum(Suspend)
+-	udpInit       sync.Once
+-	udpQueues     []chan C.PacketAdapter
+-	natTable      = nat.New()
+-	rules         []C.Rule
+-	listeners     = make(map[string]C.InboundListener)
+-	subRules      map[string][]C.Rule
+-	proxies       = make(map[string]C.Proxy)
+-	providers     map[string]P.ProxyProvider
+-	ruleProviders map[string]P.RuleProvider
+-	configMux     sync.RWMutex
++	status    = atomic.NewInt32Enum(Suspend)
++	udpInit   sync.Once
++	udpQueues []chan C.PacketAdapter
++	natTable  = nat.New()
++	rules     []C.Rule
++	listeners = make(map[string]C.InboundListener)
++	subRules  map[string][]C.Rule
++	proxies   = make(map[string]C.Proxy)
++	// Getter snapshots also serve dialer-proxy lookups inside routing read locks.
++	publishedProxies = atomic.NewTypedValue(proxies)
++	providers        map[string]P.ProxyProvider
++	ruleProviders    map[string]P.RuleProvider
++	configMux        sync.RWMutex
+ 
+ 	// for compatibility, lazy init
+ 	tcpQueue  chan C.ConnContext
+@@ -118,7 +120,7 @@ func (t tunnel) NatTable() C.NatTable {
+ }
+ 
+ func (t tunnel) Proxies() map[string]C.Proxy {
+-	return proxies
++	return publishedProxies.Load()
+ }
+ 
+ func (t tunnel) Providers() map[string]P.ProxyProvider {
+@@ -214,7 +216,7 @@ func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, rp map[strin
+ 
+ // Proxies return all proxies
+ func Proxies() map[string]C.Proxy {
+-	return proxies
++	return publishedProxies.Load()
+ }
+ 
+ // Providers return all compatible providers
+@@ -233,6 +235,7 @@ func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.Prox
+ 	previous := providers
+ 	previousProxies := proxies
+ 	proxies = newProxies
++	publishedProxies.Store(newProxies)
+ 	providers = newProviders
+ 	configMux.Unlock()
+ 	// A group may disappear while its providers survive. Close its leases before
+@@ -352,6 +355,7 @@ func preHandleMetadata(metadata *C.Metadata) error {
+ }
+ 
+ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err error) {
++	proxies := Proxies()
+ 	if metadata.SpecialProxy != "" {
+ 		var exist bool
+ 		proxy, exist = proxies[metadata.SpecialProxy]
+diff --git a/tunnel/xray_dialer_reload_test.go b/tunnel/xray_dialer_reload_test.go
+new file mode 100644
+index 0000000..895c396
+--- /dev/null
++++ b/tunnel/xray_dialer_reload_test.go
+@@ -0,0 +1,124 @@
++package tunnel
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/netip"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/component/proxydialer"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++var xrayLookupTerminal = errors.New("controlled transport hop reached")
++
++type xrayLookupProxy struct {
++	C.Proxy
++	calls atomic.Int32
++}
++
++func (p *xrayLookupProxy) Name() string            { return "transport/東京" }
++func (p *xrayLookupProxy) Adapter() C.ProxyAdapter { return p }
++func (p *xrayLookupProxy) DialContext(context.Context, *C.Metadata) (C.Conn, error) {
++	p.calls.Add(1)
++	return nil, xrayLookupTerminal
++}
++func (p *xrayLookupProxy) ListenPacketContext(context.Context, *C.Metadata) (C.PacketConn, error) {
++	p.calls.Add(1)
++	return nil, xrayLookupTerminal
++}
++
++func TestXrayNativeActualDialerLookupDuringReload(t *testing.T) {
++	first, second := &xrayLookupProxy{}, &xrayLookupProxy{}
++	maps := []map[string]C.Proxy{{first.Name(): first}, {second.Name(): second}, nil}
++	UpdateProxies(maps[0], nil)
++	defer UpdateProxies(nil, nil)
++	dialer := proxydialer.NewByName(first.Name(), Tunnel)
++	start := make(chan struct{})
++	errs := make(chan error, 3)
++	var workers sync.WaitGroup
++	workers.Add(4)
++	go func() {
++		defer workers.Done()
++		<-start
++		for i := range 2000 {
++			UpdateProxies(maps[i%len(maps)], nil)
++		}
++	}()
++	for _, network := range []string{"tcp", "udp"} {
++		go func(network string) {
++			defer workers.Done()
++			<-start
++			for range 2000 {
++				var err error
++				if network == "tcp" {
++					_, err = dialer.DialContext(context.Background(), network, "127.0.0.1:9")
++				} else {
++					_, err = dialer.ListenPacket(context.Background(), network, "127.0.0.1:9", netip.MustParseAddrPort("127.0.0.1:9"))
++				}
++				if !errors.Is(err, xrayLookupTerminal) && (err == nil || !strings.Contains(err.Error(), "not found")) {
++					errs <- fmt.Errorf("%s: %v", network, err)
++					return
++				}
++			}
++		}(network)
++	}
++	go func() {
++		defer workers.Done()
++		<-start
++		for range 2000 {
++			_ = Proxies()[first.Name()]
++		}
++	}()
++	close(start)
++	workers.Wait()
++	close(errs)
++	for err := range errs {
++		t.Error(err)
++	}
++	if first.calls.Load()+second.calls.Load() == 0 {
++		t.Fatal("actual by-name dialer never reached transport hop")
++	}
++}
++
++func TestXrayNativeProxyLookupInsideRoutingReadLock(t *testing.T) {
++	proxy := &xrayLookupProxy{}
++	UpdateProxies(map[string]C.Proxy{proxy.Name(): proxy}, nil)
++	defer UpdateProxies(nil, nil)
++	configMux.RLock()
++	writer := make(chan struct{})
++	go func() { defer close(writer); UpdateProxies(map[string]C.Proxy{proxy.Name(): proxy}, nil) }()
++	deadline := time.NewTimer(time.Second)
++	defer deadline.Stop()
++	for configMux.TryRLock() {
++		configMux.RUnlock()
++		select {
++		case <-deadline.C:
++			configMux.RUnlock()
++			<-writer
++			t.Fatal("writer did not queue")
++		default:
++			time.Sleep(time.Millisecond)
++		}
++	}
++	read := make(chan bool, 1)
++	go func() { read <- Proxies()[proxy.Name()] == proxy && Tunnel.Proxies()[proxy.Name()] == proxy }()
++	select {
++	case ok := <-read:
++		configMux.RUnlock()
++		<-writer
++		if !ok {
++			t.Fatal("wrong immutable published map")
++		}
++	case <-time.After(time.Second):
++		configMux.RUnlock()
++		<-writer
++		<-read
++		t.Fatal("lookup recursively waited on the routing read lock")
++	}
++}
+diff --git a/tunnel/xray_observer_runtime_test.go b/tunnel/xray_observer_runtime_test.go
+new file mode 100644
+index 0000000..13e15df
+--- /dev/null
++++ b/tunnel/xray_observer_runtime_test.go
+@@ -0,0 +1,425 @@
++package tunnel_test
++
++import (
++	"context"
++	"fmt"
++	"github.com/metacubex/mihomo/component/resource"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/netip"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/adapter/outboundgroup"
++	"github.com/metacubex/mihomo/adapter/provider"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++	"github.com/metacubex/mihomo/tunnel"
++)
++
++func TestXrayNativeGroupRemovalRetainedProviderCancelsHTTP(t *testing.T) {
++	var requests atomic.Int32
++	started := make(chan struct{})
++	finished := make(chan struct{}, 8)
++	var once sync.Once
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		requests.Add(1)
++		once.Do(func() { close(started) })
++		<-r.Context().Done()
++		finished <- struct{}{}
++	}))
++	defer server.Close()
++	leaf := adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "node/東京"}))
++	source, err := provider.NewInlineProvider("source", nil, func([]byte) ([]C.Proxy, error) { return []C.Proxy{leaf}, nil }, provider.NewHealthCheck(nil, "", 5000, 0, false, nil))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer source.Close()
++	registry, err := provider.NewXrayObservatoryRegistry(map[string]provider.XrayObserverPolicy{"shared": {Measurement: provider.XrayMeasurement{Mode: provider.XrayBurst, URL: server.URL, Method: "GET", Timeout: 45 * time.Second}, SubjectSelector: []string{"node/"}, Interval: 10 * time.Second, Sampling: 2, MaxNodes: 4}}, nil, []P.ProxyProvider{source}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer registry.Close()
++	budget := outboundgroup.NewLeastLoadBudget()
++	if err = budget.BindXrayObservatories(registry); err != nil {
++		t.Fatal(err)
++	}
++	group, err := outboundgroup.ParseProxyGroup(map[string]any{"name": "native", "type": "load-balance", "strategy": "least-load", "least-load": map[string]any{"observatory": "shared", "selector": []string{"node/"}}}, nil, map[string]P.ProxyProvider{}, nil, nil, budget)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer group.Close()
++	owners := registry.Providers()
++	owners["source"] = source
++	tunnel.UpdateProxies(map[string]C.Proxy{"native": adapter.NewProxy(group)}, owners)
++	defer tunnel.UpdateProxies(nil, nil)
++	for _, p := range registry.Providers() {
++		if err = p.Initial(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	select {
++	case <-started:
++	case <-time.After(time.Second):
++		t.Fatal("real observation HTTP did not begin")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++	defer cancel()
++	removed := make(chan struct{})
++	go func() { tunnel.UpdateProxies(nil, owners); close(removed) }()
++	select {
++	case <-removed:
++	case <-ctx.Done():
++		t.Fatal("group removal did not join inflight observation")
++	}
++	select {
++	case <-finished:
++	case <-ctx.Done():
++		t.Fatal("HTTP server did not observe cancellation")
++	}
++	if source.Count() != 1 {
++		t.Fatal("retained provider was closed with group")
++	}
++	for _, p := range registry.Providers() {
++		if len(p.Proxies()) != 0 || p.Initial() == nil {
++			t.Fatal("retained internal provider restarted retired observation")
++		}
++	}
++	if requests.Load() < 1 {
++		t.Fatal("test never exercised inflight I/O")
++	}
++}
++
++func xrayParsedGroup(t *testing.T, mode, url string, nodes []C.Proxy) (*outboundgroup.LoadBalance, *provider.XrayObservatoryRegistry) {
++	t.Helper()
++	policy := provider.XrayObserverPolicy{Measurement: provider.XrayMeasurement{Mode: mode, URL: url}, SubjectSelector: []string{"node/"}, MaxNodes: 8, Interval: time.Hour, EnableConcurrency: mode == provider.XrayBasic}
++	if mode == provider.XrayBurst {
++		policy.Sampling = 2
++	}
++	registry, err := provider.NewXrayObservatoryRegistry(map[string]provider.XrayObserverPolicy{"shared": policy}, nodes, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = registry.Close() })
++	budget := outboundgroup.NewLeastLoadBudget()
++	if err = budget.BindXrayObservatories(registry); err != nil {
++		t.Fatal(err)
++	}
++	group, err := outboundgroup.ParseProxyGroup(map[string]any{"name": "native", "type": "load-balance", "strategy": "least-load", "least-load": map[string]any{"observatory": "shared", "selector": []string{"node/"}, "expected": 99}}, nil, map[string]P.ProxyProvider{}, nil, nil, budget)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = group.Close() })
++	for _, p := range registry.Providers() {
++		if err = p.Initial(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	return group.(*outboundgroup.LoadBalance), registry
++}
++func xrayAwaitPool(t *testing.T, group *outboundgroup.LoadBalance, nodes ...C.Proxy) {
++	t.Helper()
++	seen := map[C.Proxy]bool{}
++	deadline := time.Now().Add(3 * time.Second)
++	for len(seen) < len(nodes) {
++		if selected, enabled, err := group.SelectLeastLoad(); enabled && err == nil {
++			seen[selected] = true
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("named observer did not publish all controlled HTTP samples")
++		}
++		time.Sleep(time.Millisecond)
++	}
++	for _, node := range nodes {
++		if !seen[node] {
++			t.Fatal("wrong observed proxy identity")
++		}
++	}
++}
++func TestXrayNativeRealLoopbackTCPUDP(t *testing.T) {
++	for _, mode := range []string{provider.XrayBasic, provider.XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
++			defer server.Close()
++			tcp, err := net.Listen("tcp", "127.0.0.1:0")
++			if err != nil {
++				t.Fatal(err)
++			}
++			var workers sync.WaitGroup
++			workers.Add(1)
++			go func() {
++				defer workers.Done()
++				for {
++					c, err := tcp.Accept()
++					if err != nil {
++						return
++					}
++					workers.Add(1)
++					go func() { defer workers.Done(); defer c.Close(); _, _ = io.Copy(c, c) }()
++				}
++			}()
++			defer func() { _ = tcp.Close(); workers.Wait() }()
++			udp, err := net.ListenPacket("udp", "127.0.0.1:0")
++			if err != nil {
++				t.Fatal(err)
++			}
++			udpDone := make(chan struct{})
++			go func() {
++				defer close(udpDone)
++				data := make([]byte, 256)
++				for {
++					n, addr, err := udp.ReadFrom(data)
++					if err != nil {
++						return
++					}
++					_, _ = udp.WriteTo(data[:n], addr)
++				}
++			}()
++			defer func() { _ = udp.Close(); <-udpDone }()
++			one := adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "node/東京"}))
++			two := adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "node/ζ"}))
++			group, _ := xrayParsedGroup(t, mode, server.URL, []C.Proxy{one, two})
++			xrayAwaitPool(t, group, one, two)
++			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++			defer cancel()
++			connection, err := group.DialContext(ctx, metadataFor(t, tcp.Addr(), C.TCP))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer connection.Close()
++			_ = connection.SetDeadline(time.Now().Add(time.Second))
++			_, err = connection.Write([]byte("xray-tcp"))
++			if err != nil {
++				t.Fatal(err)
++			}
++			reply := make([]byte, 8)
++			if _, err = io.ReadFull(connection, reply); err != nil || string(reply) != "xray-tcp" {
++				t.Fatalf("TCP %q/%v", reply, err)
++			}
++			packet, err := group.ListenPacketContext(ctx, metadataFor(t, udp.LocalAddr(), C.UDP))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer packet.Close()
++			_ = packet.SetDeadline(time.Now().Add(time.Second))
++			if _, err = packet.WriteTo([]byte("xray-udp"), udp.LocalAddr()); err != nil {
++				t.Fatal(err)
++			}
++			n, _, err := packet.ReadFrom(reply)
++			if err != nil || string(reply[:n]) != "xray-udp" {
++				t.Fatalf("UDP %q/%v", reply[:n], err)
++			}
++			if connection.Chains()[len(connection.Chains())-1] != "native" || packet.Chains()[len(packet.Chains())-1] != "native" {
++				t.Fatal("runtime group chain missing")
++			}
++		})
++	}
++}
++
++type xrayMixedDNSProxy struct {
++	C.Proxy
++	l3  bool
++	mu  sync.Mutex
++	got []C.Metadata
++}
++
++func (p *xrayMixedDNSProxy) IsL3Protocol(*C.Metadata) bool { return p.l3 }
++func (p *xrayMixedDNSProxy) DialContext(ctx context.Context, m *C.Metadata) (C.Conn, error) {
++	if m.DstIP.IsLoopback() {
++		return p.Proxy.DialContext(ctx, m)
++	}
++	p.mu.Lock()
++	p.got = append(p.got, *m)
++	p.mu.Unlock()
++	return nil, fmt.Errorf("controlled named DNS admission")
++}
++func TestXrayNativeDNSMixedPoolPinsOneRoute(t *testing.T) {
++	for _, mode := range []string{provider.XrayBasic, provider.XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
++			defer server.Close()
++			l3 := &xrayMixedDNSProxy{Proxy: adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "node/l3"})), l3: true}
++			l7 := &xrayMixedDNSProxy{Proxy: adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "node/l7"}))}
++			group, _ := xrayParsedGroup(t, mode, server.URL, []C.Proxy{l3, l7})
++			xrayAwaitPool(t, group, l3, l7)
++			r := new(runtimeDNSResolver)
++			for range 64 {
++				c, err := tunnel.NewDNSDialer(r, group, "").DialContext(context.Background(), "tcp", "dns.example.invalid:443")
++				if c != nil || err == nil {
++					t.Fatal("controlled DNS dial unexpectedly succeeded")
++				}
++			}
++			if len(l3.got) == 0 || len(l7.got) == 0 || len(l3.got)+len(l7.got) != 64 || r.calls != len(l3.got) {
++				t.Fatal("mixed named pool did not exercise exact route pinning")
++			}
++			for _, m := range l3.got {
++				if m.Host != "" || m.DstIP != netip.MustParseAddr("192.0.2.123") {
++					t.Fatalf("L3 bypassed supplied resolver: %+v", m)
++				}
++			}
++			for _, m := range l7.got {
++				if m.Host != "dns.example.invalid" || m.Resolved() {
++					t.Fatalf("L7 lost domain contract: %+v", m)
++				}
++			}
++		})
++	}
++}
++
++func TestXrayNativeSamplingSelectionRefreshRemoveReloadShutdownRace(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
++	defer server.Close()
++	source, err := provider.NewProxySetProvider("source", 0, nil, func([]byte) ([]C.Proxy, error) {
++		return []C.Proxy{adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "node/東京"}))}, nil
++	}, resource.NewHTTPVehicle("http://127.0.0.1:1/unused", t.TempDir()+"/nodes.yaml", "", nil, time.Second, 1<<20), provider.NewHealthCheck(nil, "", 5000, 0, false, nil))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer source.Close()
++	if _, _, err = source.SideUpdate([]byte("initial")); err != nil {
++		t.Fatal(err)
++	}
++	type graph struct {
++		group    *outboundgroup.LoadBalance
++		registry *provider.XrayObservatoryRegistry
++		owners   map[string]P.ProxyProvider
++	}
++	var graphs []*graph
++	makeGraph := func(mode string) (*graph, error) {
++		policy := provider.XrayObserverPolicy{Measurement: provider.XrayMeasurement{Mode: mode, URL: server.URL}, SubjectSelector: []string{"node/"}, MaxNodes: 4, Interval: time.Hour}
++		if mode == provider.XrayBurst {
++			policy.Sampling = 2
++		}
++		registry, err := provider.NewXrayObservatoryRegistry(map[string]provider.XrayObserverPolicy{"shared": policy}, nil, []P.ProxyProvider{source}, nil)
++		if err != nil {
++			return nil, err
++		}
++		budget := outboundgroup.NewLeastLoadBudget()
++		if err = budget.BindXrayObservatories(registry); err != nil {
++			_ = registry.Close()
++			return nil, err
++		}
++		parsed, err := outboundgroup.ParseProxyGroup(map[string]any{"name": "native", "type": "load-balance", "strategy": "least-load", "least-load": map[string]any{"observatory": "shared", "selector": []string{"node/"}, "expected": 99}}, nil, map[string]P.ProxyProvider{}, nil, nil, budget)
++		if err != nil {
++			_ = registry.Close()
++			return nil, err
++		}
++		owners := registry.Providers()
++		owners["source"] = source
++		return &graph{parsed.(*outboundgroup.LoadBalance), registry, owners}, nil
++	}
++	first, err := makeGraph(provider.XrayBasic)
++	if err != nil {
++		t.Fatal(err)
++	}
++	graphs = append(graphs, first)
++	var current atomic.Pointer[outboundgroup.LoadBalance]
++	current.Store(first.group)
++	tunnel.UpdateProxies(map[string]C.Proxy{"native": adapter.NewProxy(first.group)}, first.owners)
++	defer tunnel.UpdateProxies(nil, nil)
++	for _, p := range first.registry.Providers() {
++		if err = p.Initial(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	xrayAwaitPool(t, first.group, source.Proxies()[0])
++	metadata := metadataFor(t, server.Listener.Addr(), C.TCP)
++	var wg sync.WaitGroup
++	for lane := range 3 {
++		wg.Add(1)
++		go func(lane int) {
++			defer wg.Done()
++			for index := range 24 {
++				switch lane {
++				case 0:
++					if index%3 == 0 {
++						tunnel.UpdateProxies(nil, map[string]P.ProxyProvider{"source": source})
++					}
++					mode := provider.XrayBasic
++					if index%2 == 1 {
++						mode = provider.XrayBurst
++					}
++					next, err := makeGraph(mode)
++					if err != nil {
++						t.Error(err)
++						return
++					}
++					graphs = append(graphs, next)
++					tunnel.UpdateProxies(map[string]C.Proxy{"native": adapter.NewProxy(next.group)}, next.owners)
++					for _, p := range next.registry.Providers() {
++						if err = p.Initial(); err != nil {
++							t.Error(err)
++							return
++						}
++					}
++					current.Store(next.group)
++				case 1:
++					if _, _, err := source.SideUpdate([]byte(strconv.Itoa(index))); err != nil {
++						t.Error(err)
++						return
++					}
++				case 2:
++					group := current.Load()
++					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++					if c, err := group.DialContext(ctx, metadata); err == nil {
++						_ = c.Close()
++					}
++					if p, err := group.ListenPacketContext(ctx, metadata); err == nil {
++						_ = p.Close()
++					}
++					cancel()
++					_, _ = group.MarshalJSON()
++				}
++			}
++		}(lane)
++	}
++	wg.Wait()
++	// With publishers joined, each new mode must recover the exact current
++	// adapter and admit both transports, rather than merely failing closed.
++	for _, mode := range []string{provider.XrayBasic, provider.XrayBurst} {
++		next, err := makeGraph(mode)
++		if err != nil {
++			t.Fatal("stable parser recovery", err)
++		}
++		graphs = append(graphs, next)
++		tunnel.UpdateProxies(map[string]C.Proxy{"native": adapter.NewProxy(next.group)}, next.owners)
++		for _, p := range next.registry.Providers() {
++			if err = p.Initial(); err != nil {
++				t.Fatal(err)
++			}
++		}
++		xrayAwaitPool(t, next.group, source.Proxies()[0])
++		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++		conn, err := next.group.DialContext(ctx, metadata)
++		if err != nil {
++			cancel()
++			t.Fatal("stable TCP recovery", err)
++		}
++		_ = conn.Close()
++		packet, err := next.group.ListenPacketContext(ctx, metadata)
++		cancel()
++		if err != nil {
++			t.Fatal("stable UDP recovery", err)
++		}
++		_ = packet.Close()
++	}
++	tunnel.UpdateProxies(nil, nil)
++	for _, g := range graphs {
++		if _, err = g.group.DialContext(context.Background(), metadata); err == nil {
++			t.Fatal("retired group admitted TCP")
++		}
++		for _, p := range g.registry.Providers() {
++			if len(p.Proxies()) != 0 {
++				t.Fatal("retired graph retains observer data")
++			}
++		}
++		_ = g.registry.Close()
++	}
++}

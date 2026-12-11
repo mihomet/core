@@ -1,0 +1,7 @@
+{
+  "origin": "/home/misha/Projects/mihomet-collaboration/goals-2026-12-11/core-stage5-review/selection-publication-gap/coordinator_selection_coherent_sources_test.go",
+  "sha256": "3a72e938d6ba0b21b0e7f4886f1aaede30e3d1cc4f83e5faf04e4e1c46a113e6",
+  "originalBytesUnchanged": true,
+  "purpose": "Actual two-source publish/move of selected fallback with paused immutable first read; coherent revision validation and positive stable controls.",
+  "execution": "selection-publication-after.log ordinary + race count10 PASS unchanged original bytes"
+}

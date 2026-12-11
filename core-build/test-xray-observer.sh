@@ -8,14 +8,15 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK_DIR="$(mktemp -d "${XRAY_OBSERVER_WORK_PARENT:-${TMPDIR:-/tmp}}/mihomet-xray-observer.XXXXXX")"
 if [ "${XRAY_OBSERVER_KEEP_WORK:-0}" != 1 ]; then trap 'rm -rf "$WORK_DIR"' EXIT; fi
-mkdir "$WORK_DIR/mihomo" "$WORK_DIR/xray"
+if [ -n "${XRAY_OBSERVER_RESULT_PATH:-}" ]; then printf '%s\n' "$WORK_DIR" > "$XRAY_OBSERVER_RESULT_PATH"; fi
+mkdir "$WORK_DIR/mihomo" "$WORK_DIR/xray" "$WORK_DIR/bin"
 git -C "$1" archive 0455d0d28c4526937380505153e65a843d8612e8 | tar -x -C "$WORK_DIR/mihomo"
 git -C "$2" archive a4a3dff5b20c2faae567b742c172c7b95e75c083 | tar -x -C "$WORK_DIR/xray"
 git -C "$WORK_DIR/mihomo" apply --check "$SCRIPT_DIR/../core-patch/mihomo-android-nonroot.patch"
 git -C "$WORK_DIR/mihomo" apply "$SCRIPT_DIR/../core-patch/mihomo-android-nonroot.patch"
 python3 - "$SCRIPT_DIR" "$WORK_DIR" <<'PY'
 from pathlib import Path
-import sys,hashlib,json
+import sys,hashlib,json,re,os
 scripts,work=map(Path,sys.argv[1:])
 ref=scripts/'xray-observer-reference'
 x=work/'xray'
@@ -34,24 +35,70 @@ for a,b in [('clock_bridge.go','app/observatory/burst/mihomet_reference_bridge.g
 original=(ref/'coordinator_constructor_race_test.go').read_bytes()
 assert hashlib.sha256(original).hexdigest()=='19959609a32ec55ba6dccc6bb37475bda66f079497d10aa2ee5bb0846a09b8b0'
 assert (work/'mihomo/adapter/provider/coordinator_constructor_race_test.go').read_bytes()==original
+excluded=(ref/'coordinator_unselected_refresh_test.go').read_bytes()
+assert hashlib.sha256(excluded).hexdigest()=='755aa8d37d843edcb37b2fe0b7468b2831391c95d99314f27b54ac56675531e6'
+assert (work/'mihomo/adapter/provider/coordinator_unselected_refresh_test.go').read_bytes()==excluded
+graph=(ref/'coordinator_xray_graph_test.go').read_bytes()
+assert hashlib.sha256(graph).hexdigest()=='a41e6bc97ac96f5e96009a1c0898ad244c880580098b96c3a5626a414653751c'
+assert (work/'mihomo/config/coordinator_xray_graph_test.go').read_bytes()==graph
+selection=(ref/'coordinator_selection_publication_test.go').read_bytes()
+assert hashlib.sha256(selection).hexdigest()=='05a0a93faae576b66547d923d327275fe1215c487eccf40fe8fa788c9bc8c374'
+assert (work/'mihomo/adapter/provider/coordinator_selection_publication_test.go').read_bytes()==selection
+coherent=(ref/'coordinator_selection_coherent_sources_test.go').read_bytes()
+assert hashlib.sha256(coherent).hexdigest()=='3a72e938d6ba0b21b0e7f4886f1aaede30e3d1cc4f83e5faf04e4e1c46a113e6'
+assert (work/'mihomo/adapter/provider/coordinator_selection_coherent_sources_test.go').read_bytes()==coherent
+patch=(scripts/'../core-patch/mihomo-android-nonroot.patch').read_bytes()
+assert hashlib.sha256(patch[:317723]).hexdigest()=='5d77bb778f5cb9784854cee4b48fd5cc55e7463167f6f26cc537b192a5d605a8'
+paths=sorted(set(b.decode() for a,b in re.findall(rb'^diff --git a/(\S+) b/(\S+)$',patch,re.M)))
+expected=os.environ.get('XRAY_OBSERVER_EXPECTED_SOURCE')
+files={}
+for path in paths:
+ data=(work/'mihomo'/path).read_bytes()
+ digest=hashlib.sha256(data).hexdigest()
+ if expected:
+  assert data==(Path(expected)/path).read_bytes(), 'executed source mismatch: '+path
+ files[path]=digest
+(work/'canonical-apply.json').write_text(json.dumps({
+ 'patchBytes':len(patch),'patchSha256':hashlib.sha256(patch).hexdigest(),
+ 'acceptedPrefixBytes':317723,'acceptedPrefixExact':True,
+ 'allPatchedPaths':files,'expectedSource':expected,'allExpectedPathsEqual':bool(expected),
+ 'upstreamCommit':'0455d0d28c4526937380505153e65a843d8612e8'
+},indent=2)+'\n')
 PY
 python3 "$SCRIPT_DIR/leastload-observer-reference/instrument.py" "$WORK_DIR/xray"
 python3 "$SCRIPT_DIR/xray-observer-reference/instrument.py" "$WORK_DIR/xray"
 printf 'Xray observatory: scratch %s; patch ' "$WORK_DIR"
 sha256sum "$SCRIPT_DIR/../core-patch/mihomo-android-nonroot.patch"
+TEST_FILTER='^(TestXray|TestCoordinatorXray|TestHealthCheck|TestLeastLoadObserver|TestLeastLoadRuntime|TestProviderReload|TestCoreCapabilities|TestCapabilities)'
+if [ "${XRAY_OBSERVER_SCOPE:-full}" = delta ]; then
+ TEST_FILTER='^(TestXrayObserver|TestXrayNative|TestXrayDialer|TestCoordinatorXray|TestCoreCapabilities|TestCapabilities)'
+fi
+if [ "${XRAY_OBSERVER_SCOPE:-full}" = lifecycle ]; then
+ TEST_FILTER='^(TestXrayObserver|TestXrayNative|TestXrayDialer|TestCoordinatorXray|TestHealthCheck|TestLeastLoadObserver|TestLeastLoadRuntime|TestProviderReload|TestCoreCapabilities|TestCapabilities)'
+fi
 docker run --rm --init --network=none --cpus=2 --memory=3g \
  -v "$WORK_DIR:/work" \
  -v mihomet-core-gomodcache:/gomodcache -v mihomet-core-gocache:/gocache \
  -e GOMODCACHE=/gomodcache -e GOCACHE=/gocache -e GOTOOLCHAIN=local \
  -e GOMAXPROCS=2 -e GOMEMLIMIT=2GiB -e GOFLAGS=-p=2 \
+ -e TEST_FILTER="$TEST_FILTER" -e BUILD_EXECUTABLE="${XRAY_OBSERVER_BUILD:-0}" \
  -w /work/mihomo golang:1.26 sh -ec '
+ set -x
  go test -mod=readonly -p 2 -count=1 -timeout 180s -v \
-  -run "^(TestXray|TestCoordinatorXray|TestHealthCheck|TestLeastLoadObserver|TestLeastLoadRuntime|TestProviderReload)" \
-  ./adapter/provider ./adapter/outboundgroup ./config ./tunnel
+  -run "$TEST_FILTER" \
+  ./constant ./adapter ./adapter/provider ./adapter/outboundgroup ./component/proxydialer ./config ./tunnel ./hub/route
  go test -mod=readonly -p 2 -race -count=3 -timeout 180s \
-  -run "^(TestXrayObserver|TestXrayNative|TestCoordinatorXray)" ./adapter/provider ./adapter/outboundgroup ./config ./tunnel
- go vet -mod=readonly -p 2 ./adapter/provider ./adapter/outboundgroup ./config ./tunnel ./hub/executor
+  -run "$TEST_FILTER" ./constant ./adapter ./adapter/provider ./adapter/outboundgroup ./component/proxydialer ./config ./tunnel ./hub/route
+ go vet -mod=readonly -p 2 . ./constant ./adapter ./adapter/provider ./adapter/outboundgroup ./component/proxydialer ./config ./tunnel ./hub/route ./hub/executor
+ if [ "$BUILD_EXECUTABLE" = 1 ]; then
+  go build -mod=readonly -p 2 -trimpath -buildvcs=false \
+   -ldflags "-X github.com/metacubex/mihomo/constant.Version=v1.19.34-local-capability-probe" -o /work/bin/observatory .
+ fi
  '
+if [ "${XRAY_OBSERVER_REFERENCE:-1}" = 0 ]; then
+ printf 'Reference transport/cadence reused by exact source/fixture hashes; delta checks completed\n'
+ exit 0
+fi
 XRAY_IMAGE=golang:1.27
 XRAY_GO=go
 XRAY_GO_MOUNTS=()

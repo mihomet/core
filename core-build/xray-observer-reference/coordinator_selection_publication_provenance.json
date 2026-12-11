@@ -1,0 +1,8 @@
+{
+  "origin": "/home/misha/Projects/mihomet-collaboration/goals-2026-12-11/core-stage5-review/selection-publication-gap/coordinator_selection_publication_test.go",
+  "sha256": "05a0a93faae576b66547d923d327275fe1215c487eccf40fe8fa788c9bc8c374",
+  "purpose": "Actual provider publication held before owner callback: parser fallback admission must not use the older applied membership; basic/burst after-callback controls.",
+  "originalBytesUnchanged": true,
+  "firstLocalRun": "pending serialized selection-publication-before.log",
+  "execution": "selection-publication-after.log ordinary + race count10 PASS unchanged original bytes"
+}

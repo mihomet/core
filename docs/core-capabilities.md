@@ -19,7 +19,7 @@ initialization still occurs; this is not an OS sandbox or an attestation API.
 Valid capability discovery takes precedence over `-v`/`-t` and valid profile
 flags. Unknown CLI flags still fail through the ordinary Go flag parser.
 
-Synthetic local example:
+Historical stage-4 report example (stage 5 adds its independent entry below):
 
 ```sh
 ./selected-core -capabilities
@@ -74,7 +74,7 @@ The URL/secret above are illustrative synthetic values, not new defaults.
 REST is useful for confirming the process a client already owns. It is not
 pre-launch executable identity evidence when another process can answer it.
 
-## Advertised contracts and retained limits
+## Stage-4 contracts and retained limits
 
 | ID | Revision | Actual contract and evidence |
 | --- | --- | --- |
@@ -342,8 +342,48 @@ and executable hashes rather than a circular self-referential commit hash.
 
 The next client stage still needs actual bundled/root-updated selection,
 replacement-safe preflight and localized failure handling; no client code was
-changed here. Full imported Xray semantics (basic/burst observer, measurement,
-saturation/cadence and transports), complete upstream certification, fresh
+changed here. At stage 4, imported Xray basic/burst
+observer/measurement/cadence remained open; the finite source-level stage-5 delta below closes that defined domain.
+Unrestricted lossless import, complete upstream certification, fresh
 Android API26/three-ABI builds, emulator/client VPN/TProxy gates and release
 remain separate mandatory work. This stage does not close them with feature
 bits, host builds, synthetic loopback or prior Android artifacts.
+
+
+## Stage 5 finite observatory extension (source verified)
+
+The new independent contract is
+`mihomet.least-load.xray-observatory-finite`, exact revision **1**. Both earlier
+IDs and revisions above retain their stage-4 meanings. A new report includes
+this entry in the same `CoreCapabilities()` registry used by early CLI,
+authenticated `/version` and strict `required-capabilities` validation. The
+capability does not reinterpret the bounded-burst ID as Xray measurements.
+
+This contract covers the strict named `xray-observatories` basic/burst schema
+and separate balancer prefix selectors, actual GET/HEAD/navigation/status/
+redirect/body/default-TLS measurement policies, finite no-queue cadence,
+shared ownership and the accepted leastLoad model. Its finite limits,
+explicit stricter cancellation/refresh behavior and deployment gaps are in
+[xray-observer-compatibility.md](xray-observer-compatibility.md). In particular,
+public `connectivity` remains an admission error until a qualified client
+routing/protect hook exists. Unknown or conflicting fields and unsupported
+resource reservations fail before background work. This ID never promises
+lossless import of an arbitrary Xray profile or a qualified Android build.
+
+The stage-5 actual-binary matrix adds required-only, basic native, burst GET,
+unsupported method, unprotected connectivity, empty subjects, future revision,
+existing bounded native and an unused observer declaration. Pinned old ignores
+required-only/future/unused observer YAML. Accepted stage 4 rejects the unknown
+new required ID. The new binary validates the contract and rejects unused or
+unsupported declarations. Old/core YAML parsing is not a substitute for client
+preflight of the selected executable.
+
+The Linux executable harness now holds an executable file descriptor through
+discovery/launch and checks the launched `/proc/PID/exe` image after replacing
+its pathname. Held-fd launch retains the new contract while ordinary path launch
+sees the replacement. This is host test evidence for identity handling; actual
+Android bundled/root-updated installation and preflight remain unimplemented
+client gates. Final graph-followup source/build/evidence binding passes: the
+freshly built binary executes all 30 matrix rows and controller/reload checks. Exact final
+patch/binary hashes, commands and limits are recorded in the measurement
+record; earlier stage-4/checkpoint matrices above remain historical evidence.

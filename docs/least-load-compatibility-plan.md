@@ -1,11 +1,11 @@
 # Xray leastLoad: next downstream core stage
 
-Status: the pure model, opt-in observer and native least-load runtime are
-implemented and verified locally in the candidate patch. The runtime uses an
-explicit bounded-burst native policy. Executable capability discovery is
-implemented below; imported-Xray measurement equivalence and application
-integration remain gated. No app
-converter, subscription, core pin or release changes belong to this stage.
+Status: the pure model, native bounded-burst runtime and separate finite pinned-Xray
+observatory/runtime contract are implemented and verified locally in the canonical
+patch. Executable capability discovery distinguishes their revision-1 contracts.
+Unrestricted lossless profile import, Android and application integration remain
+gated. No app converter, subscription, core pin or release changes belong to this
+stage.
 
 ## Pinned reference and evidence
 
@@ -280,7 +280,7 @@ remain separate required gates.
 - Concurrent sampling, selection, provider refresh and reload pass the race
   detector; existing load-balance strategies and REST output remain compatible.
 
-## Step 5 source checkpoint 1 (2026-12-12, in progress)
+## Step 5 source checkpoint 1 (2026-12-12, historical)
 
 The first stage-5 checkpoint adds real pinned-Xray-style basic GET and burst
 HEAD/GET HTTP/TLS measurements to owned named observers in the existing
@@ -292,11 +292,49 @@ exercise costs/baselines, arbitrary labels, explicit fallback and TCP/UDP.
 The original independent constructor-refresh race is fixed and its unchanged
 regression passes ordinary and race count=3 on fresh canonical application.
 
-This is **not stage completion**: unified old/new reservation accounting,
-remaining lifecycle/reference/admission cases, the new capability revision and
-final proof/bundle audit remain source-level work. Connectivity is implemented
+At this checkpoint, unified old/new reservation accounting, remaining
+lifecycle/reference/admission cases, the new capability revision and the final
+proof/bundle audit were still open. The final verification below closes that
+source-level work. Connectivity is implemented
 only behind an explicit core routing/protect hook; public admission remains
 gated on actual client integration. No exact/lossless imported-Xray claim is
 made. The [stage-5 measurement record](xray-observer-compatibility.md) records
 current mapping, finite limits, actual commands/results and remaining gates.
-The active goal retains the full assigned core-stage5.md scope.
+The final verification below covers the full assigned core-stage5.md scope.
+
+
+## Step 5 final source verification (2026-12-12)
+
+The full assigned source-level stage now passes: real pinned-Xray basic/burst
+HTTP/TLS measurement and cadence in the existing provider HealthCheck pipeline,
+separate observatory/balancer prefix selectors, shared leases, bounded requests
+and unified old/new sample reservations, strict native schema and independent
+finite capability revision 1. The accepted costs/expected/baselines model,
+explicit fallback, TCP/UDP and DNS route pinning remain in real admissions.
+Public connectivity remains gated behind the tested core routing/protect hook.
+
+Actual adapter graph validation now joins subject, group, fallback and
+dialer-proxy edges before activation and again on provider publications. Cycles,
+missing/retired targets and exhausted graph budgets fail explicitly, including
+before fallback. A publication revision binds each stream to its applied source
+composition; a delayed callback cannot start a stale adapter after the new graph
+becomes valid. No-op/excluded refresh preserves history, while selected identity
+changes and graph invalidation retire and join workers. Group removal with a
+retained source, recovery and actual recursive TCP/UDP dialer paths have tests.
+
+Final ordinary, race count=3, vet, canonical apply/path equality and actual
+executable gates pass. All five original constructor/excluded-refresh/parser-cycle/selection-publication
+regressions are unchanged in the corpus. Actual pinned HTTP/reference results
+are reused only with their source/fixture digests; the corrected 45-second
+warmup timeout exceeds its 20-second period. The final 30-row actual old/
+accepted/new matrix binds the freshly built binary, with CLI=authenticated REST,
+held-fd/mapped-executable identity checks and real observer reload cancellation.
+See [the final measurement record](xray-observer-compatibility.md) and
+[capabilities](core-capabilities.md) for exact hashes/commands and finite mapping.
+
+The accepted 317723-byte patch and tested checkpoint remain exact prefixes.
+No broad lossless Xray claim is made. Complete upstream suites, Android API26
+three-ABI builds and emulator executables, actual bundled/root-updated client
+preflight, TUN/TProxy/protect integration and release/signing remain mandatory
+separate stages. App/pin/release/phone were not changed. The final outer lock
+has returned; all owned heavy commands and test subprocesses finished.

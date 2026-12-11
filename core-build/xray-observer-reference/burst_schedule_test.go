@@ -9,7 +9,7 @@ import (
 
  "github.com/xtls/xray-core/features/routing"
 )
-type mihometBurstCall struct{ctx context.Context;tag string;finish chan bool}
+type mihometBurstCall struct{ctx context.Context;tag string;finish chan bool;at time.Time}
 func TestMihometXrayBurstDefaultsAndClampsReference(t *testing.T){
  for _,interval:=range []time.Duration{0,-1,1,9*time.Second}{
   ping:=NewHealthPing(context.Background(),nil,&HealthPingConfig{Interval:int64(interval),SamplingCount:-1,Timeout:-1})
@@ -37,11 +37,12 @@ func TestMihometXrayBurstSaturationWarmupReference(t *testing.T){
  mihometReferencePing=func(ctx context.Context,_ routing.Dispatcher,_ string,_ time.Duration,tag string)mihometReferenceClient{
   return referencePing{func(method string)(time.Duration,error){
    workers.Add(1);defer workers.Done()
-   call:=mihometBurstCall{ctx:ctx,tag:tag,finish:make(chan bool,1)};calls<-call
-   select{case good:=<-call.finish:if good{return 1234567,nil};return 0,fmt.Errorf("proxy failed");case <-ctx.Done():return 0,ctx.Err()}
+   call:=mihometBurstCall{ctx:ctx,tag:tag,finish:make(chan bool,1),at:clock.Now()};calls<-call
+   select{case good:=<-call.finish:if good{elapsed:=clock.Now().Sub(call.at);if elapsed<=0{elapsed=1};return elapsed,nil};return 0,fmt.Errorf("proxy failed");case <-ctx.Done():return 0,ctx.Err()}
   }}
  }
- ping:=NewHealthPing(context.Background(),nil,&HealthPingConfig{Interval:int64(10*time.Second),SamplingCount:2,Timeout:int64(5*time.Second)})
+ ping:=NewHealthPing(context.Background(),nil,&HealthPingConfig{Interval:int64(10*time.Second),SamplingCount:2,Timeout:int64(45*time.Second)})
+ if ping.Settings.Timeout<=ping.Settings.Interval*time.Duration(ping.Settings.SamplingCount){t.Fatal("cross-round timeout is not reachable")}
  var tags []string;for i:=range 24{tags=append(tags,fmt.Sprintf("node/%02d",i))}
  ping.StartScheduler(func()([]string,error){return tags,nil})
  defer func(){ping.StopScheduler();workers.Wait()}()
@@ -59,7 +60,7 @@ func TestMihometXrayBurstSaturationWarmupReference(t *testing.T){
  waitReference(t,func()bool{
   ping.access.Lock();defer ping.access.Unlock()
   if len(ping.Results)!=24{return false}
-  for _,result:=range ping.Results{if stats:=result.Get();stats.All!=1 || stats.Fail!=0{return false}}
+  for _,result:=range ping.Results{if stats:=result.Get();stats.All!=1 || stats.Fail!=0 || stats.Average!=20*time.Second || stats.Deviation!=10*time.Second{return false}}
   return true
  })
  ping.StopScheduler()
