@@ -1,8 +1,9 @@
 # Xray leastLoad: next downstream core stage
 
-Status: reviewed design, not implemented or advertised as a capability. The
-current candidate patch adds REALITY verification only. No app converter,
-subscription, core pin or release changes belong to this stage.
+Status: step 1's pure mathematical model is implemented in the candidate patch;
+there is no registered least-load strategy or advertised capability. Observer,
+routing, fallback and application integration remain gated below. No app
+converter, subscription, core pin or release changes belong to this stage.
 
 ## Pinned reference and evidence
 
@@ -120,6 +121,49 @@ members are not accidentally selected as ordinary balanced nodes.
    separate app change after both bundled and root-updated cores qualify.
 5. Run focused/race and complete upstream suites, Android API 26 cross-builds,
    client emulator gates and relevant VPN/TProxy checks before release.
+
+## Step 1 checkpoint (2026-12-11)
+
+The canonical patch now includes unexported helpers and tests in
+`adapter/outboundgroup/leastload_model{,_test}.go`, with shared pinned vectors in
+`adapter/outboundgroup/testdata/leastload_xray_v26.10.31.json`. The existing
+patch header and all previous diffs are retained byte-for-byte.
+
+The model compiles first-match substring/Go RE2 costs, retains float32 explicit
+values and auto-extracted zero, scales deviation by sqrt(cost) with nanosecond
+truncation, filters observer snapshots, applies all five sort keys and implements
+all three expected/baselines modes. Configuration normalization matches the
+pinned Xray builder for finite inputs, including baseline order and negative
+expected/maxRTT/tolerance handling. The selected pool remains empty when no
+observation qualifies or no baseline passes in speed mode.
+
+Inputs are immutable copies of the observer's already-computed Alive flag,
+integer-millisecond Delay and optional burst statistics. The helper does not
+compute sample windows, infer liveness from the last ping, collect measurements,
+choose a random connection target, invoke fallback or register a strategy.
+A basic observer explicitly uses delay as both average and deviation with Xray's
+1/1 counters; it is not substituted for burst data.
+
+The shared vectors include the pinned weight test and six selection tests,
+plus boundary, precision and ordering cases. A separate Xray archive exercises
+its actual config builder and existing private selection methods; sample-backed
+vectors are also checked against its real burst statistics. No Xray dependency
+is added to Mihomo. `core-build/test-leastload-model.sh` reproduces the ordinary,
+race and reference checks with sequential, resource-bounded containers.
+
+Invalid-input policy is intentionally stricter than Xray's unchecked internal
+paths: malformed RE2 and nonfinite explicit costs/tolerance return constructor
+errors; negative/inconsistent statistics and invalid or overflowing weighted
+durations on qualified nodes return errors without a pool. Xray skips malformed regex rules and
+can propagate nonfinite or overflowing values internally. Nonnumeric or
+out-of-range auto-extracted numbers still use Xray's default cost of one and
+stop at the first matching rule. This is a model input contract, not a newly
+exposed configuration parser or runtime compatibility claim.
+
+The [step 1 verification record](least-load-model-verification.md) records exact
+commands, fixture counts, coverage and results. Steps 2–5, including the observer
+contract, bounded lifecycle, graph/fallback handling, capabilities and all
+Android/client/release gates, remain open.
 
 ## Acceptance tests
 

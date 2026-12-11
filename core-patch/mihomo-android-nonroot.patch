@@ -1122,3 +1122,591 @@ index 5415b25..fc31968 100644
  	}
  	tunIf, err := tunNew(tunOptions)
  	if err != nil {
+diff --git a/adapter/outboundgroup/leastload_model.go b/adapter/outboundgroup/leastload_model.go
+new file mode 100644
+index 0000000..8c4ee5b
+--- /dev/null
++++ b/adapter/outboundgroup/leastload_model.go
+@@ -0,0 +1,239 @@
++package outboundgroup
++
++import (
++	"fmt"
++	"math"
++	"regexp"
++	"sort"
++	"strconv"
++	"strings"
++	"time"
++)
++
++// This is a pure model of Xray v26.10.31's leastLoad math, not a registered
++// strategy. Callers must supply immutable observer snapshots; sampling, expiry,
++// random connection selection and fallback are deliberately outside this model.
++type leastLoadCostRule struct {
++	match  string
++	regexp bool
++	value  float32 // Xray StrategyWeight uses protobuf float, not double.
++}
++
++type leastLoadSettings struct {
++	costs     []leastLoadCostRule
++	baselines []time.Duration
++	expected  int32
++	maxRTT    time.Duration
++	tolerance float32 // Failure ratio, unrelated to url-test's RTT tolerance.
++}
++
++type leastLoadCost struct {
++	match   string
++	pattern *regexp.Regexp
++	value   float32
++}
++
++type leastLoadModel struct {
++	settings leastLoadSettings
++	costs    []leastLoadCost
++	number   *regexp.Regexp
++}
++
++// delayMillis is Xray OutboundStatus.Delay: burst observers truncate the average
++// to milliseconds here but retain nanosecond average/deviation in stats.
++type leastLoadObservation struct {
++	tag         string
++	alive       bool
++	delayMillis int64
++	stats       *leastLoadStats
++}
++
++type leastLoadStats struct {
++	all       int64
++	fail      int64
++	average   time.Duration
++	deviation time.Duration
++}
++
++type leastLoadNode struct {
++	tag           string
++	all           int64
++	fail          int64
++	average       time.Duration
++	deviationCost time.Duration
++}
++
++func newLeastLoadModel(settings leastLoadSettings) (leastLoadModel, error) {
++	if math.IsNaN(float64(settings.tolerance)) || math.IsInf(float64(settings.tolerance), 0) {
++		return leastLoadModel{}, fmt.Errorf("least-load: nonfinite failure tolerance")
++	}
++	costs, err := compileLeastLoadCosts(settings.costs)
++	if err != nil {
++		return leastLoadModel{}, err
++	}
++	settings.costs = nil
++	settings.baselines = positiveLeastLoadBaselines(settings.baselines)
++	// Match infra/conf/router_strategy.go's finite-value normalization.
++	settings.expected = max(settings.expected, 0)
++	settings.maxRTT = max(settings.maxRTT, 0)
++	settings.tolerance = min(max(settings.tolerance, 0), 1)
++	return leastLoadModel{
++		settings: settings,
++		costs:    costs,
++		number:   regexp.MustCompile(`\d+(\.\d+)?`),
++	}, nil
++}
++
++func positiveLeastLoadBaselines(baselines []time.Duration) []time.Duration {
++	var result []time.Duration
++	for _, baseline := range baselines {
++		if baseline > 0 {
++			result = append(result, baseline)
++		}
++	}
++	return result // Xray preserves configured order; it does not sort baselines.
++}
++
++func compileLeastLoadCosts(rules []leastLoadCostRule) ([]leastLoadCost, error) {
++	costs := make([]leastLoadCost, 0, len(rules))
++	for i, rule := range rules {
++		if math.IsNaN(float64(rule.value)) || math.IsInf(float64(rule.value), 0) {
++			return nil, fmt.Errorf("least-load: nonfinite cost at rule %d", i)
++		}
++		cost := leastLoadCost{match: rule.match, value: rule.value}
++		if rule.regexp {
++			pattern, err := regexp.Compile(rule.match)
++			if err != nil {
++				return nil, fmt.Errorf("least-load: cost rule %d: %w", i, err)
++			}
++			cost.pattern = pattern
++		}
++		costs = append(costs, cost)
++	}
++	return costs, nil
++}
++
++func (m leastLoadModel) cost(tag string) float64 {
++	for _, rule := range m.costs {
++		matched := ""
++		if rule.pattern != nil {
++			matched = rule.pattern.FindString(tag)
++		} else if strings.Contains(tag, rule.match) {
++			matched = rule.match
++		}
++		if matched == "" { // Empty and zero-width matches do not match in Xray.
++			continue
++		}
++		if rule.value > 0 {
++			return float64(rule.value)
++		}
++		value, err := strconv.ParseFloat(m.number.FindString(matched), 64)
++		if err == nil {
++			return value // Auto-extracted zero is a valid cost.
++		}
++		return 1 // A matched nonnumeric/overflowing auto value stops the search.
++	}
++	return 1
++}
++
++func leastLoadWeightedDeviation(deviation time.Duration, cost float64) (time.Duration, error) {
++	weighted := float64(deviation) * math.Sqrt(cost)
++	// float64(MaxInt64) rounds up to 2^63, the first unrepresentable duration.
++	if deviation < 0 || cost < 0 || math.IsNaN(weighted) || math.IsInf(weighted, 0) || weighted >= float64(math.MaxInt64) {
++		return 0, fmt.Errorf("least-load: invalid or overflowing weighted deviation")
++	}
++	return time.Duration(weighted), nil // Match Xray's truncation to nanoseconds.
++}
++
++func (m leastLoadModel) pool(candidates []string, observations []leastLoadObservation) ([]leastLoadNode, error) {
++	members := make(map[string]struct{}, len(candidates))
++	for _, tag := range candidates {
++		members[tag] = struct{}{}
++	}
++	var nodes []leastLoadNode
++	for _, observation := range observations {
++		if _, ok := members[observation.tag]; !ok || !observation.alive || !m.qualifies(observation) {
++			continue
++		}
++		node, err := m.node(observation)
++		if err != nil {
++			return nil, fmt.Errorf("least-load: %q: %w", observation.tag, err)
++		}
++		nodes = append(nodes, node)
++	}
++	leastLoadSort(nodes)
++	return m.selectNodes(nodes), nil
++}
++
++func (m leastLoadModel) qualifies(observation leastLoadObservation) bool {
++	if m.settings.maxRTT != 0 && observation.delayMillis >= m.settings.maxRTT.Milliseconds() {
++		return false
++	}
++	stats := observation.stats
++	return stats == nil || stats.all == 0 || m.settings.tolerance <= 0 ||
++		float64(stats.fail)/float64(stats.all) <= float64(m.settings.tolerance)
++}
++
++func (m leastLoadModel) node(observation leastLoadObservation) (leastLoadNode, error) {
++	if observation.delayMillis < 0 || observation.delayMillis > math.MaxInt64/int64(time.Millisecond) {
++		return leastLoadNode{}, fmt.Errorf("invalid or overflowing delay")
++	}
++	// The basic (non-burst) observer uses delay as both mean and deviation,
++	// and Xray assigns 1/1 counters even though its Alive flag is true.
++	stats := leastLoadStats{all: 1, fail: 1, average: time.Duration(observation.delayMillis) * time.Millisecond}
++	stats.deviation = stats.average
++	if observation.stats != nil {
++		stats = *observation.stats
++	}
++	if stats.all < 0 || stats.fail < 0 || stats.fail > stats.all || stats.average < 0 {
++		return leastLoadNode{}, fmt.Errorf("invalid observation statistics")
++	}
++	weighted, err := leastLoadWeightedDeviation(stats.deviation, m.cost(observation.tag))
++	return leastLoadNode{
++		tag: observation.tag, all: stats.all, fail: stats.fail,
++		average: stats.average, deviationCost: weighted,
++	}, err
++}
++
++func leastLoadSort(nodes []leastLoadNode) {
++	sort.Slice(nodes, func(i, j int) bool {
++		left, right := nodes[i], nodes[j]
++		switch {
++		case left.deviationCost != right.deviationCost:
++			return left.deviationCost < right.deviationCost
++		case left.average != right.average:
++			return left.average < right.average
++		case left.fail != right.fail:
++			return left.fail < right.fail
++		case left.all != right.all:
++			return left.all > right.all
++		default:
++			return left.tag < right.tag
++		}
++	})
++}
++
++// selectNodes takes the already sorted, qualified nodes. It never manufactures
++// a first-member or DIRECT fallback when the eligible selection is empty.
++func (m leastLoadModel) selectNodes(nodes []leastLoadNode) []leastLoadNode {
++	if len(nodes) == 0 || int64(m.settings.expected) > int64(len(nodes)) {
++		return nodes
++	}
++	expected := max(int(m.settings.expected), 1)
++	if len(m.settings.baselines) == 0 {
++		return nodes[:expected]
++	}
++	count := 0
++	for _, baseline := range m.settings.baselines {
++		for count < len(nodes) && nodes[count].deviationCost < baseline {
++			count++
++		}
++		if count >= expected {
++			break
++		}
++	}
++	if m.settings.expected > 0 && count < expected {
++		count = expected
++	}
++	return nodes[:count]
++}
+diff --git a/adapter/outboundgroup/leastload_model_test.go b/adapter/outboundgroup/leastload_model_test.go
+new file mode 100644
+index 0000000..fd8a949
+--- /dev/null
++++ b/adapter/outboundgroup/leastload_model_test.go
+@@ -0,0 +1,268 @@
++package outboundgroup
++
++import (
++	"encoding/json"
++	"fmt"
++	"math"
++	"os"
++	"reflect"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++)
++
++type leastLoadRuleVector struct {
++	Match  string  `json:"match"`
++	Regexp bool    `json:"regexp"`
++	Value  float32 `json:"value"`
++}
++
++type leastLoadConfigVector struct {
++	Costs       []leastLoadRuleVector `json:"costs"`
++	BaselinesNS []time.Duration       `json:"baselinesNs"`
++	Expected    int32                 `json:"expected"`
++	MaxRTTNS    time.Duration         `json:"maxRTTNs"`
++	Tolerance   float32               `json:"tolerance"`
++}
++
++type leastLoadStatsVector struct {
++	All         int64         `json:"all"`
++	Fail        int64         `json:"fail"`
++	AverageNS   time.Duration `json:"averageNs"`
++	DeviationNS time.Duration `json:"deviationNs"`
++}
++
++type leastLoadObservationVector struct {
++	Tag         string                `json:"tag"`
++	Alive       bool                  `json:"alive"`
++	DelayMillis int64                 `json:"delayMillis"`
++	Stats       *leastLoadStatsVector `json:"stats"`
++	SamplesNS   []time.Duration       `json:"samplesNs"` // Verified by the separate Xray fixture.
++}
++
++type leastLoadNodeVector struct {
++	Tag             string        `json:"tag"`
++	All             int64         `json:"all"`
++	Fail            int64         `json:"fail"`
++	AverageNS       time.Duration `json:"averageNs"`
++	DeviationCostNS time.Duration `json:"deviationCostNs"`
++}
++
++type leastLoadVectors struct {
++	XrayCommit   string `json:"xrayCommit"`
++	MihomoCommit string `json:"mihomoCommit"`
++	WeightCases  []struct {
++		Name  string                `json:"name"`
++		Rules []leastLoadRuleVector `json:"rules"`
++		Tags  []string              `json:"tags"`
++		Want  []float64             `json:"want"`
++	} `json:"weightCases"`
++	PoolCases []struct {
++		Name         string                       `json:"name"`
++		Config       leastLoadConfigVector        `json:"config"`
++		Candidates   []string                     `json:"candidates"`
++		Observations []leastLoadObservationVector `json:"observations"`
++		Want         []leastLoadNodeVector        `json:"want"`
++	} `json:"poolCases"`
++}
++
++func readLeastLoadVectors(t *testing.T) leastLoadVectors {
++	t.Helper()
++	file, err := os.Open("testdata/leastload_xray_v26.10.31.json")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer file.Close()
++	var vectors leastLoadVectors
++	decoder := json.NewDecoder(file)
++	decoder.DisallowUnknownFields()
++	if err := decoder.Decode(&vectors); err != nil {
++		t.Fatal(err)
++	}
++	if vectors.XrayCommit != "a4a3dff5b20c2faae567b742c172c7b95e75c083" ||
++		vectors.MihomoCommit != "0455d0d28c4526937380505153e65a843d8612e8" {
++		t.Fatal("least-load vectors must identify the pinned reference commits")
++	}
++	return vectors
++}
++
++func leastLoadVectorSettings(vector leastLoadConfigVector) leastLoadSettings {
++	settings := leastLoadSettings{
++		baselines: vector.BaselinesNS, expected: vector.Expected,
++		maxRTT: vector.MaxRTTNS, tolerance: vector.Tolerance,
++	}
++	for _, rule := range vector.Costs {
++		settings.costs = append(settings.costs, leastLoadCostRule{rule.Match, rule.Regexp, rule.Value})
++	}
++	return settings
++}
++
++func leastLoadVectorObservation(vector leastLoadObservationVector) leastLoadObservation {
++	observation := leastLoadObservation{tag: vector.Tag, alive: vector.Alive, delayMillis: vector.DelayMillis}
++	if stats := vector.Stats; stats != nil {
++		observation.stats = &leastLoadStats{stats.All, stats.Fail, stats.AverageNS, stats.DeviationNS}
++	}
++	return observation
++}
++
++func TestLeastLoadXrayWeights(t *testing.T) {
++	for _, vector := range readLeastLoadVectors(t).WeightCases {
++		t.Run(vector.Name, func(t *testing.T) {
++			model, err := newLeastLoadModel(leastLoadVectorSettings(leastLoadConfigVector{Costs: vector.Rules}))
++			if err != nil {
++				t.Fatal(err)
++			}
++			if len(vector.Tags) != len(vector.Want) {
++				t.Fatal("incomplete cost vector")
++			}
++			for i, tag := range vector.Tags {
++				if got := model.cost(tag); got != vector.Want[i] {
++					t.Errorf("cost(%q) = %.17g, want %.17g", tag, got, vector.Want[i])
++				}
++			}
++		})
++	}
++}
++
++func TestLeastLoadXrayPools(t *testing.T) {
++	for _, vector := range readLeastLoadVectors(t).PoolCases {
++		t.Run(vector.Name, func(t *testing.T) {
++			model, err := newLeastLoadModel(leastLoadVectorSettings(vector.Config))
++			if err != nil {
++				t.Fatal(err)
++			}
++			observations := make([]leastLoadObservation, len(vector.Observations))
++			for i, observation := range vector.Observations {
++				observations[i] = leastLoadVectorObservation(observation)
++			}
++			got, err := model.pool(vector.Candidates, observations)
++			if err != nil {
++				t.Fatal(err)
++			}
++			var actual []leastLoadNodeVector
++			for _, node := range got {
++				actual = append(actual, leastLoadNodeVector{node.tag, node.all, node.fail, node.average, node.deviationCost})
++			}
++			// Empty selection is semantically empty regardless of nil vs [] storage.
++			if len(actual) != len(vector.Want) || (len(actual) > 0 && !reflect.DeepEqual(actual, vector.Want)) {
++				t.Fatalf("pool = %+v, want %+v", actual, vector.Want)
++			}
++		})
++	}
++}
++
++func TestLeastLoadRejectsInvalidSettings(t *testing.T) {
++	for _, pattern := range []string{"[", `(?=x)`, `(x)\1`} {
++		t.Run(pattern, func(t *testing.T) {
++			_, err := newLeastLoadModel(leastLoadSettings{costs: []leastLoadCostRule{{match: pattern, regexp: true}}})
++			if err == nil || !strings.Contains(err.Error(), "cost rule 0") {
++				t.Fatalf("invalid RE2 must fail with rule location, got %v", err)
++			}
++		})
++	}
++	for _, value := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
++		t.Run(fmt.Sprint(value), func(t *testing.T) {
++			for _, settings := range []leastLoadSettings{
++				{costs: []leastLoadCostRule{{match: "never-matches", value: float32(value)}}},
++				{tolerance: float32(value)},
++			} {
++				if _, err := newLeastLoadModel(settings); err == nil {
++					t.Fatal("nonfinite configuration must fail before considering candidates")
++				}
++			}
++		})
++	}
++}
++
++func TestLeastLoadRejectsInvalidWeightedDurations(t *testing.T) {
++	for _, vector := range []struct {
++		deviation time.Duration
++		cost      float64
++	}{
++		{-1, 1}, {1, -1}, {1, math.NaN()}, {1, math.Inf(1)}, {0, math.Inf(1)},
++		{time.Duration(math.MaxInt64), 1}, {time.Second, math.MaxFloat64},
++	} {
++		if _, err := leastLoadWeightedDeviation(vector.deviation, vector.cost); err == nil {
++			t.Errorf("weighted duration (%v, %v) must reject invalid/overflow input", vector.deviation, vector.cost)
++		}
++	}
++	// Very large but representable values must not be rejected as an arbitrary cap.
++	want := time.Duration(1 << 62)
++	if got, err := leastLoadWeightedDeviation(want, 1); err != nil || got != want {
++		t.Fatalf("representable duration = %v, %v; want %v", got, err, want)
++	}
++}
++
++func TestLeastLoadRejectsInvalidObservations(t *testing.T) {
++	model, err := newLeastLoadModel(leastLoadSettings{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, observation := range []leastLoadObservation{
++		{delayMillis: -1}, {delayMillis: math.MaxInt64/int64(time.Millisecond) + 1},
++		{stats: &leastLoadStats{all: -1}}, {stats: &leastLoadStats{fail: -1}},
++		{stats: &leastLoadStats{all: 1, fail: 2}}, {stats: &leastLoadStats{average: -1}},
++		{stats: &leastLoadStats{deviation: -1}}, {stats: &leastLoadStats{deviation: time.Duration(math.MaxInt64)}},
++	} {
++		observation.tag, observation.alive = "invalid", true
++		if pool, err := model.pool([]string{"invalid"}, []leastLoadObservation{observation}); err == nil || len(pool) != 0 {
++			t.Errorf("invalid observation %+v must fail without a pool, got %+v / %v", observation, pool, err)
++		}
++	}
++}
++
++func TestLeastLoadArbitraryNamesAndCounts(t *testing.T) {
++	model, err := newLeastLoadModel(leastLoadSettings{expected: math.MaxInt32})
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, count := range []int{0, 1, 2, 7, 257} {
++		candidates := make([]string, count)
++		observations := make([]leastLoadObservation, count)
++		for i := range candidates {
++			candidates[i] = fmt.Sprintf("東京 vendor / %03d [opaque]", i)
++			observations[count-i-1] = leastLoadObservation{tag: candidates[i], alive: true, delayMillis: int64(i + 1)}
++		}
++		pool, err := model.pool(candidates, observations)
++		if err != nil || len(pool) != count {
++			t.Fatalf("%d arbitrary nodes: pool size %d, err %v", count, len(pool), err)
++		}
++		for i, node := range pool {
++			if node.tag != candidates[i] {
++				t.Fatalf("%d nodes: index %d = %q, want %q", count, i, node.tag, candidates[i])
++			}
++		}
++	}
++}
++
++func TestLeastLoadModelOwnsSettingsAndSnapshots(t *testing.T) {
++	settings := leastLoadSettings{baselines: []time.Duration{100}, costs: []leastLoadCostRule{{match: "shared", value: 4}}}
++	model, err := newLeastLoadModel(settings)
++	if err != nil {
++		t.Fatal(err)
++	}
++	settings.baselines[0], settings.costs[0].value = 1, 100
++	stats := leastLoadStats{all: 2, average: 20, deviation: 10}
++	observations := []leastLoadObservation{{tag: "shared", alive: true, stats: &stats}}
++	candidates := []string{"shared"}
++	var workers sync.WaitGroup
++	for range 8 {
++		workers.Add(1)
++		go func() {
++			defer workers.Done()
++			for range 50 {
++				pool, err := model.pool(candidates, observations)
++				if err != nil || len(pool) != 1 || pool[0].deviationCost != 20 {
++					t.Errorf("immutable model: pool=%+v, err=%v", pool, err)
++					return
++				}
++				pool[0].tag = "changed return value"
++			}
++		}()
++	}
++	workers.Wait()
++	if candidates[0] != "shared" || observations[0].tag != "shared" || stats.deviation != 10 {
++		t.Fatal("pool mutated caller snapshots")
++	}
++}
+diff --git a/adapter/outboundgroup/testdata/leastload_xray_v26.10.31.json b/adapter/outboundgroup/testdata/leastload_xray_v26.10.31.json
+new file mode 100644
+index 0000000..8a6c0f3
+--- /dev/null
++++ b/adapter/outboundgroup/testdata/leastload_xray_v26.10.31.json
+@@ -0,0 +1,63 @@
++{
++  "xrayCommit": "a4a3dff5b20c2faae567b742c172c7b95e75c083",
++  "mihomoCommit": "0455d0d28c4526937380505153e65a843d8612e8",
++  "weightCases": [
++    {"name": "Xray_TestWeight","rules": [{"match": "x5","regexp": false,"value": 100},{"match": "x8","regexp": false,"value": 0},{"match": "\\bx0+(\\.\\d+)?\\b","regexp": true,"value": 1},{"match": "\\bx\\d+(\\.\\d+)?\\b","regexp": true,"value": 0}],"tags": ["node name, x5, and more","node name, x8","node name, x15","node name, x0100, and more","node name, x10.1","node name, x00.1, and more"],"want": [100,8,15,100,10.1,1]},
++    {"name": "first_substring_match_wins","rules": [{"match": "edge","regexp": false,"value": 4},{"match": "edge-x9","regexp": false,"value": 9}],"tags": ["edge-x9","EDGE-x9","arbitrary name"],"want": [4,1,1]},
++    {"name": "first_regex_match_wins","rules": [{"match": "x[0-9]+","regexp": true,"value": 0},{"match": "x15","regexp": false,"value": 100}],"tags": ["region3 x15 x7","x0042","x0"],"want": [15,42,0]},
++    {"name": "auto_only_uses_matched_substring","rules": [{"match": "price","regexp": false,"value": 0},{"match": "x[0-9.]+","regexp": true,"value": 0}],"tags": ["node99 price x7","node99 x0.25 suffix88","node99 x4.5 x9"],"want": [1,0.25,4.5]},
++    {"name": "auto_substring_does_not_scan_tag","rules": [{"match": "x","regexp": false,"value": 0}],"tags": ["node99 x8","x0.25","plain"],"want": [1,1,1]},
++    {"name": "nonpositive_explicit_value_uses_auto","rules": [{"match": "x0","regexp": false,"value": 0},{"match": "x9","regexp": false,"value": -10},{"match": "x4.5","regexp": false,"value": -0.25}],"tags": ["x0","x9","x4.5"],"want": [0,9,4.5]},
++    {"name": "fractional_and_float32_explicit_cost","rules": [{"match": "quarter","regexp": false,"value": 0.25},{"match": "rounded","regexp": false,"value": 0.1},{"match": "tiny","regexp": false,"value": 1.401298464324817e-45}],"tags": ["quarter","rounded","tiny"],"want": [0.25,0.10000000149011612,1.401298464324817e-45]},
++    {"name": "empty_matches_are_skipped","rules": [{"match": "","regexp": false,"value": 99},{"match": "^","regexp": true,"value": 100},{"match": "edge","regexp": false,"value": 2}],"tags": ["edge","other"],"want": [2,1]},
++    {"name": "RE2_leftmost_match_not_largest_number","rules": [{"match": "x[0-9]+(?:\\.[0-9]+)?","regexp": true,"value": 0}],"tags": ["a x2.5 then x99","x000.125","x0"],"want": [2.5,0.125,0]},
++    {"name": "number_grammar_is_decimal_substring","rules": [{"match": "cost[^ ]+","regexp": true,"value": 0}],"tags": ["cost-2.5","cost.5","cost2e3","cost0.25","costNaN","costInf","cost١٢"],"want": [2.5,5,2,0.25,1,1,1]},
++    {"name": "auto_overflow_uses_default_and_stops","rules": [{"match": "x[0-9]+","regexp": true,"value": 0},{"match": "backup","regexp": false,"value": 7}],"tags": ["x9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999 backup"],"want": [1]},
++    {"name": "literal_rules_and_opaque_unicode_names","rules": [{"match": "東京 [x0.25]","regexp": false,"value": 0},{"match": "a.b","regexp": false,"value": 4}],"tags": ["vendor88 東京 [x0.25]","東京 x0.25","a.b","axb"],"want": [0.25,1,4,1]}
++  ],
++  "poolCases": [
++    {"name": "Xray_TestSelectLeastExpected","config": {"expected": 3},"candidates": ["a","b","c","d"],"observations": [{"tag": "a","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 200}},{"tag": "c","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 300}},{"tag": "d","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 350}}],"want": [{"tag": "a","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 100},{"tag": "b","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 200},{"tag": "c","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 300}]},
++    {"name": "Xray_TestSelectLeastExpected2","config": {"expected": 3},"candidates": ["a","b"],"observations": [{"tag": "a","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 200}}],"want": [{"tag": "a","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 100},{"tag": "b","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 200}]},
++    {"name": "Xray_TestSelectLeastExpectedAndBaselines","config": {"expected": 3,"baselinesNs": [200,300,400]},"candidates": ["a","b","c","d","e"],"observations": [{"tag": "a","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 200}},{"tag": "c","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 250}},{"tag": "d","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 300}},{"tag": "e","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 310}}],"want": [{"tag": "a","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 100},{"tag": "b","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 200},{"tag": "c","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 250}]},
++    {"name": "Xray_TestSelectLeastExpectedAndBaselines2","config": {"expected": 3,"baselinesNs": [200,300,400]},"candidates": ["a","b","c","d","e"],"observations": [{"tag": "a","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 500}},{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 600}},{"tag": "c","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 700}},{"tag": "d","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 800}},{"tag": "e","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 900}}],"want": [{"tag": "a","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 500},{"tag": "b","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 600},{"tag": "c","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 700}]},
++    {"name": "Xray_TestSelectLeastLoadBaselines","config": {"expected": 0,"baselinesNs": [200,400,600]},"candidates": ["a","b","c"],"observations": [{"tag": "a","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 200}},{"tag": "c","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 300}}],"want": [{"tag": "a","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 100}]},
++    {"name": "Xray_TestSelectLeastLoadBaselinesNoQualified","config": {"baselinesNs": [200,400,600]},"candidates": ["a","b"],"observations": [{"tag": "a","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 800}},{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 1000}}],"want": []},
++    {"name": "default_expected_is_one","config": {},"candidates": ["a","b","c","d"],"observations": [{"tag": "a","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 200}},{"tag": "c","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 300}},{"tag": "d","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 350}}],"want": [{"tag": "a","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 100}]},
++    {"name": "negative_expected_normalizes_to_zero","config": {"expected": -7},"candidates": ["a","b","c","d"],"observations": [{"tag": "a","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 200}},{"tag": "c","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 300}},{"tag": "d","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 350}}],"want": [{"tag": "a","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 100}]},
++    {"name": "baseline_can_expand_beyond_expected","config": {"expected": 2,"baselinesNs": [400,1000]},"candidates": ["a","b","c","d"],"observations": [{"tag": "a","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 200}},{"tag": "c","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 300}},{"tag": "d","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 350}}],"want": [{"tag": "a","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 100},{"tag": "b","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 200},{"tag": "c","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 300},{"tag": "d","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 350}]},
++    {"name": "oversize_expected_returns_all_before_baselines","config": {"expected": 2147483647,"baselinesNs": [1]},"candidates": ["a","b","c","d"],"observations": [{"tag": "a","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 200}},{"tag": "c","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 300}},{"tag": "d","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 350}}],"want": [{"tag": "a","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 100},{"tag": "b","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 200},{"tag": "c","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 300},{"tag": "d","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 350}]},
++    {"name": "expected_equal_to_available","config": {"expected": 4,"baselinesNs": [1]},"candidates": ["a","b","c","d"],"observations": [{"tag": "a","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 200}},{"tag": "c","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 300}},{"tag": "d","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 350}}],"want": [{"tag": "a","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 100},{"tag": "b","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 200},{"tag": "c","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 300},{"tag": "d","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 350}]},
++    {"name": "speed_mode_baseline_equality_is_exclusive","config": {"baselinesNs": [200]},"candidates": ["equal"],"observations": [{"tag": "equal","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 200}}],"want": []},
++    {"name": "speed_mode_later_baseline_recovers","config": {"baselinesNs": [1,250,1000]},"candidates": ["a","b","c","d"],"observations": [{"tag": "a","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 200}},{"tag": "c","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 300}},{"tag": "d","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 350}}],"want": [{"tag": "a","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 100},{"tag": "b","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 200}]},
++    {"name": "baseline_order_is_preserved","config": {"baselinesNs": [400,150]},"candidates": ["a","b","c","d"],"observations": [{"tag": "a","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 200}},{"tag": "c","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 300}},{"tag": "d","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 350}}],"want": [{"tag": "a","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 100},{"tag": "b","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 200},{"tag": "c","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 300},{"tag": "d","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 350}]},
++    {"name": "nonpositive_baselines_are_removed","config": {"baselinesNs": [0,-1,150]},"candidates": ["a","b","c","d"],"observations": [{"tag": "a","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 200}},{"tag": "c","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 300}},{"tag": "d","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 350}}],"want": [{"tag": "a","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 100}]},
++    {"name": "no_positive_baselines_uses_expected","config": {"expected": 2,"baselinesNs": [0,-1]},"candidates": ["a","b","c","d"],"observations": [{"tag": "a","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 200}},{"tag": "c","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 300}},{"tag": "d","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 350}}],"want": [{"tag": "a","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 100},{"tag": "b","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 200}]},
++    {"name": "empty_observations_stays_empty","config": {"expected": 3},"candidates": ["first","DIRECT","COMPATIBLE"],"observations": [],"want": []},
++    {"name": "unobserved_and_dead_stay_empty","config": {},"candidates": ["first","DIRECT","COMPATIBLE","unobserved"],"observations": [{"tag": "first","alive": false,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "DIRECT","alive": false,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "COMPATIBLE","alive": false,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "outside","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}}],"want": []},
++    {"name": "candidate_membership_is_exact","config": {},"candidates": ["node","node","unobserved"],"observations": [{"tag": "Node","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "node-extra","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}},{"tag": "node","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 100}}],"want": [{"tag": "node","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 100}]},
++    {"name": "maxRTT_millisecond_equality_is_rejected","config": {"expected": 9,"maxRTTNs": 100000000},"candidates": ["below","equal","above"],"observations": [{"tag": "below","alive": true,"delayMillis": 99,"stats": {"all": 2,"fail": 0,"averageNs": 99999999,"deviationNs": 100}},{"tag": "equal","alive": true,"delayMillis": 100,"stats": {"all": 2,"fail": 0,"averageNs": 100000000,"deviationNs": 100}},{"tag": "above","alive": true,"delayMillis": 100,"stats": {"all": 2,"fail": 0,"averageNs": 100000001,"deviationNs": 100}}],"want": [{"tag": "below","all": 2,"fail": 0,"averageNs": 99999999,"deviationCostNs": 100}]},
++    {"name": "maxRTT_fraction_is_truncated_before_compare","config": {"expected": 9,"maxRTTNs": 100999999},"candidates": ["below","still_less_in_ns"],"observations": [{"tag": "below","alive": true,"delayMillis": 99,"stats": {"all": 2,"fail": 0,"averageNs": 99999999,"deviationNs": 100}},{"tag": "still_less_in_ns","alive": true,"delayMillis": 100,"stats": {"all": 2,"fail": 0,"averageNs": 100000001,"deviationNs": 100}}],"want": [{"tag": "below","all": 2,"fail": 0,"averageNs": 99999999,"deviationCostNs": 100}]},
++    {"name": "positive_submillisecond_maxRTT_rejects_zero_ms","config": {"maxRTTNs": 999999},"candidates": ["sub-ms"],"observations": [{"tag": "sub-ms","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 123456,"deviationNs": 100}}],"want": []},
++    {"name": "negative_maxRTT_disables_filter","config": {"maxRTTNs": -1},"candidates": ["high"],"observations": [{"tag": "high","alive": true,"delayMillis": 999,"stats": {"all": 2,"fail": 0,"averageNs": 999000000,"deviationNs": 100}}],"want": [{"tag": "high","all": 2,"fail": 0,"averageNs": 999000000,"deviationCostNs": 100}]},
++    {"name": "failure_ratio_equality_is_allowed","config": {"expected": 9,"tolerance": 0.5},"candidates": ["equal","above","below"],"observations": [{"tag": "equal","alive": true,"delayMillis": 0,"stats": {"all": 10,"fail": 5,"averageNs": 1000,"deviationNs": 100}},{"tag": "above","alive": true,"delayMillis": 0,"stats": {"all": 10,"fail": 6,"averageNs": 1000,"deviationNs": 100}},{"tag": "below","alive": true,"delayMillis": 0,"stats": {"all": 10,"fail": 4,"averageNs": 1000,"deviationNs": 100}}],"want": [{"tag": "below","all": 10,"fail": 4,"averageNs": 1000,"deviationCostNs": 100},{"tag": "equal","all": 10,"fail": 5,"averageNs": 1000,"deviationCostNs": 100}]},
++    {"name": "zero_failure_tolerance_disables_ratio_filter","config": {"tolerance": 0},"candidates": ["failures"],"observations": [{"tag": "failures","alive": true,"delayMillis": 0,"stats": {"all": 10,"fail": 9,"averageNs": 1000,"deviationNs": 100}}],"want": [{"tag": "failures","all": 10,"fail": 9,"averageNs": 1000,"deviationCostNs": 100}]},
++    {"name": "negative_tolerance_normalizes_to_zero","config": {"tolerance": -1},"candidates": ["failures"],"observations": [{"tag": "failures","alive": true,"delayMillis": 0,"stats": {"all": 10,"fail": 9,"averageNs": 1000,"deviationNs": 100}}],"want": [{"tag": "failures","all": 10,"fail": 9,"averageNs": 1000,"deviationCostNs": 100}]},
++    {"name": "tolerance_above_one_is_clamped","config": {"tolerance": 2},"candidates": ["failures"],"observations": [{"tag": "failures","alive": true,"delayMillis": 0,"stats": {"all": 10,"fail": 9,"averageNs": 1000,"deviationNs": 100}}],"want": [{"tag": "failures","all": 10,"fail": 9,"averageNs": 1000,"deviationCostNs": 100}]},
++    {"name": "float32_tolerance_rounds_below_exact_ratio","config": {"tolerance": 0.7},"candidates": ["seven-of-ten"],"observations": [{"tag": "seven-of-ten","alive": true,"delayMillis": 0,"stats": {"all": 10,"fail": 7,"averageNs": 1000,"deviationNs": 100}}],"want": []},
++    {"name": "float32_tolerance_rounds_above_exact_ratio","config": {"tolerance": 0.1},"candidates": ["one-of-ten"],"observations": [{"tag": "one-of-ten","alive": true,"delayMillis": 0,"stats": {"all": 10,"fail": 1,"averageNs": 1000,"deviationNs": 100}}],"want": [{"tag": "one-of-ten","all": 10,"fail": 1,"averageNs": 1000,"deviationCostNs": 100}]},
++    {"name": "zero_samples_does_not_divide_by_zero","config": {"tolerance": 0.1},"candidates": ["snapshot"],"observations": [{"tag": "snapshot","alive": true,"delayMillis": 0,"stats": {"all": 0,"fail": 0,"averageNs": 1000,"deviationNs": 100}}],"want": [{"tag": "snapshot","all": 0,"fail": 0,"averageNs": 1000,"deviationCostNs": 100}]},
++    {"name": "basic_observer_uses_delay_twice_and_ignores_ratio","config": {"tolerance": 0.01},"candidates": ["basic"],"observations": [{"tag": "basic","alive": true,"delayMillis": 12}],"want": [{"tag": "basic","all": 1,"fail": 1,"averageNs": 12000000,"deviationCostNs": 12000000}]},
++    {"name": "all_five_sort_keys_in_priority_order","config": {"expected": 99},"candidates": ["b","A","z-samples","z-fail","z-mean","z-score"],"observations": [{"tag": "b","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 1,"averageNs": 2,"deviationNs": 2}},{"tag": "A","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 1,"averageNs": 2,"deviationNs": 2}},{"tag": "z-samples","alive": true,"delayMillis": 0,"stats": {"all": 10,"fail": 1,"averageNs": 2,"deviationNs": 2}},{"tag": "z-fail","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 2,"deviationNs": 2}},{"tag": "z-mean","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 1,"averageNs": 1,"deviationNs": 2}},{"tag": "z-score","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 999,"deviationNs": 1}}],"want": [{"tag": "z-score","all": 2,"fail": 0,"averageNs": 999,"deviationCostNs": 1},{"tag": "z-mean","all": 2,"fail": 1,"averageNs": 1,"deviationCostNs": 2},{"tag": "z-fail","all": 2,"fail": 0,"averageNs": 2,"deviationCostNs": 2},{"tag": "z-samples","all": 10,"fail": 1,"averageNs": 2,"deviationCostNs": 2},{"tag": "A","all": 2,"fail": 1,"averageNs": 2,"deviationCostNs": 2},{"tag": "b","all": 2,"fail": 1,"averageNs": 2,"deviationCostNs": 2}]},
++    {"name": "sqrt_cost_changes_the_selected_pool","config": {"costs": [{"match": "expensive","regexp": false,"value": 9}]},"candidates": ["expensive","ordinary"],"observations": [{"tag": "expensive","alive": true,"delayMillis": 100,"stats": {"all": 2,"fail": 0,"averageNs": 100000000,"deviationNs": 40000000}},{"tag": "ordinary","alive": true,"delayMillis": 100,"stats": {"all": 2,"fail": 0,"averageNs": 100000000,"deviationNs": 60000000}}],"want": [{"tag": "ordinary","all": 2,"fail": 0,"averageNs": 100000000,"deviationCostNs": 60000000}]},
++    {"name": "sqrt_fractional_cost_can_improve_rank","config": {"costs": [{"match": "expensive","regexp": false,"value": 0.25}]},"candidates": ["expensive","ordinary"],"observations": [{"tag": "expensive","alive": true,"delayMillis": 100,"stats": {"all": 2,"fail": 0,"averageNs": 100000000,"deviationNs": 40000000}},{"tag": "ordinary","alive": true,"delayMillis": 100,"stats": {"all": 2,"fail": 0,"averageNs": 100000000,"deviationNs": 60000000}}],"want": [{"tag": "expensive","all": 2,"fail": 0,"averageNs": 100000000,"deviationCostNs": 20000000}]},
++    {"name": "auto_zero_is_not_replaced_with_one","config": {"costs": [{"match": "x0","regexp": false,"value": 0}]},"candidates": ["provider99 x0","ordinary"],"observations": [{"tag": "provider99 x0","alive": true,"delayMillis": 200,"stats": {"all": 2,"fail": 0,"averageNs": 200000000,"deviationNs": 90000000}},{"tag": "ordinary","alive": true,"delayMillis": 20,"stats": {"all": 2,"fail": 0,"averageNs": 20000000,"deviationNs": 10000000}}],"want": [{"tag": "provider99 x0","all": 2,"fail": 0,"averageNs": 200000000,"deviationCostNs": 0}]},
++    {"name": "weighted_duration_truncates_to_nanoseconds","config": {"costs": [{"match": "quarter","regexp": false,"value": 0.25}]},"candidates": ["quarter","other"],"observations": [{"tag": "quarter","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 101}},{"tag": "other","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 51}}],"want": [{"tag": "quarter","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 50}]},
++    {"name": "float32_explicit_cost_differs_from_auto_decimal","config": {"expected": 9,"costs": [{"match": "rounded","regexp": false,"value": 0.1},{"match": "x0.1","regexp": false,"value": 0}]},"candidates": ["rounded","auto x0.1"],"observations": [{"tag": "rounded","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 1000000000}},{"tag": "auto x0.1","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1000,"deviationNs": 1000000000}}],"want": [{"tag": "auto x0.1","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 316227766},{"tag": "rounded","all": 2,"fail": 0,"averageNs": 1000,"deviationCostNs": 316227768}]},
++    {"name": "truncated_score_ties_use_average","config": {"expected": 9,"costs": [{"match": "sqrt2","regexp": false,"value": 2}]},"candidates": ["sqrt2","plain"],"observations": [{"tag": "sqrt2","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 2,"deviationNs": 1}},{"tag": "plain","alive": true,"delayMillis": 0,"stats": {"all": 2,"fail": 0,"averageNs": 1,"deviationNs": 1}}],"want": [{"tag": "plain","all": 2,"fail": 0,"averageNs": 1,"deviationCostNs": 1},{"tag": "sqrt2","all": 2,"fail": 0,"averageNs": 2,"deviationCostNs": 1}]},
++    {"name": "distribution_beats_a_lower_last_ping","config": {},"candidates": ["stable","lower-last-ping"],"observations": [{"tag": "stable","alive": true,"delayMillis": 100,"stats": {"all": 4,"fail": 0,"averageNs": 100000000,"deviationNs": 40000000},"samplesNs": [60000000,140000000,60000000,140000000]},{"tag": "lower-last-ping","alive": true,"delayMillis": 100,"stats": {"all": 4,"fail": 0,"averageNs": 100000000,"deviationNs": 60000000},"samplesNs": [160000000,40000000,160000000,40000000]}],"want": [{"tag": "stable","all": 4,"fail": 0,"averageNs": 100000000,"deviationCostNs": 40000000}]},
++    {"name": "single_sample_retains_half_average_deviation","config": {"expected": 9},"candidates": ["single","stable"],"observations": [{"tag": "single","alive": true,"delayMillis": 60,"stats": {"all": 1,"fail": 0,"averageNs": 60000000,"deviationNs": 30000000},"samplesNs": [60000000]},{"tag": "stable","alive": true,"delayMillis": 80,"stats": {"all": 2,"fail": 0,"averageNs": 80000000,"deviationNs": 0},"samplesNs": [80000000,80000000]}],"want": [{"tag": "stable","all": 2,"fail": 0,"averageNs": 80000000,"deviationCostNs": 0},{"tag": "single","all": 1,"fail": 0,"averageNs": 60000000,"deviationCostNs": 30000000}]},
++    {"name": "window_alive_despite_latest_failure","config": {"tolerance": 0.5},"candidates": ["latest-failed"],"observations": [{"tag": "latest-failed","alive": true,"delayMillis": 100,"stats": {"all": 3,"fail": 1,"averageNs": 100000000,"deviationNs": 40000000},"samplesNs": [60000000,140000000,9223372036854775807]}],"want": [{"tag": "latest-failed","all": 3,"fail": 1,"averageNs": 100000000,"deviationCostNs": 40000000}]},
++    {"name": "maxRTT_filter_precedes_weight_scaling","config": {"maxRTTNs": 50000000,"costs": [{"match": "cost9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999","regexp": false,"value": 0}]},"candidates": ["cost9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999"],"observations": [{"tag": "cost9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999","alive": true,"delayMillis": 100,"stats": {"all": 10,"fail": 0,"averageNs": 100000000,"deviationNs": 1000000}}],"want": []},
++    {"name": "failure_filter_precedes_weight_scaling","config": {"tolerance": 0.5,"costs": [{"match": "cost9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999","regexp": false,"value": 0}]},"candidates": ["cost9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999"],"observations": [{"tag": "cost9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999","alive": true,"delayMillis": 0,"stats": {"all": 10,"fail": 9,"averageNs": 0,"deviationNs": 1000000}}],"want": []}
++  ]
++}
