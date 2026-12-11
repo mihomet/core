@@ -8606,3 +8606,3489 @@ index 972caf8..f9a0bbc 100644
  	// Defensive programming: panic when code mistakenly calls net.DefaultResolver
  	net.DefaultResolver.PreferGo = true
  	net.DefaultResolver.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+diff --git a/adapter/outboundgroup/leastload_config.go b/adapter/outboundgroup/leastload_config.go
+index f4ebee8..8778002 100644
+--- a/adapter/outboundgroup/leastload_config.go
++++ b/adapter/outboundgroup/leastload_config.go
+@@ -34,6 +34,8 @@ type leastLoadNativeConfig struct {
+ 		Regexp bool    `json:"regexp"`
+ 		Value  float32 `json:"value"`
+ 	} `json:"costs"`
++	Observatory  string              `json:"observatory"`
++	Selector     []string            `json:"selector"`
+ 	Expected     int32               `json:"expected"`
+ 	Baselines    []leastLoadDuration `json:"baselines"`
+ 	MaxRTT       leastLoadDuration   `json:"max-rtt"`
+@@ -159,6 +161,33 @@ func parseLeastLoadConfig(mapping map[string]any) (*leastLoadNativeConfig, error
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if cfg.Observatory != "" {
++		if _, present := raw["observer"]; present {
++			return nil, fmt.Errorf("least-load: named observatory conflicts with inline observer")
++		}
++		if len(cfg.Observatory) > 128 || len(cfg.Selector) == 0 || len(cfg.Selector) > provider.XrayMaxPrefixes {
++			return nil, fmt.Errorf("least-load: named observatory requires 1..64 selector prefixes")
++		}
++		seen := map[string]bool{}
++		for _, prefix := range cfg.Selector {
++			if len(prefix) > 256 || seen[prefix] {
++				return nil, fmt.Errorf("least-load: invalid/duplicate selector prefix")
++			}
++			seen[prefix] = true
++		}
++		for _, key := range strings.Fields("proxies use include-all include-all-proxies include-all-providers filter exclude-filter exclude-type") {
++			if _, present := mapping[key]; present {
++				return nil, fmt.Errorf("least-load: named observatory uses selector; %s conflicts", key)
++			}
++		}
++	} else {
++		if _, present := raw["observatory"]; present {
++			return nil, fmt.Errorf("least-load: observatory name must be nonempty")
++		}
++		if _, present := raw["selector"]; present {
++			return nil, fmt.Errorf("least-load: selector requires a named observatory")
++		}
++	}
+ 	status, err := utils.NewUnsignedRanges[uint16](cfg.Observer.ExpectedStatus)
+ 	if err != nil {
+ 		return nil, err
+@@ -166,7 +195,7 @@ func parseLeastLoadConfig(mapping map[string]any) (*leastLoadNativeConfig, error
+ 	cfg.policy = provider.LeastLoadPolicy{Cadence: cfg.Observer.Cadence, URL: cfg.Observer.URL, Method: cfg.Observer.Method,
+ 		Interval: time.Duration(cfg.Observer.Interval), Sampling: cfg.Observer.Sampling, Timeout: time.Duration(cfg.Observer.Timeout),
+ 		ExpectedStatus: status, Lazy: cfg.Observer.Lazy, UnifiedDelay: cfg.Observer.UnifiedDelay, Connectivity: cfg.Observer.Connectivity}
+-	if err = provider.ValidateLeastLoadPolicy(cfg.policy); err != nil {
++	if err = provider.ValidateLeastLoadPolicy(cfg.policy); cfg.Observatory == "" && err != nil {
+ 		return nil, err
+ 	}
+ 	if value, ok := mapping["fallback"]; ok {
+diff --git a/adapter/outboundgroup/leastload_runtime.go b/adapter/outboundgroup/leastload_runtime.go
+index d6dd662..c97202a 100644
+--- a/adapter/outboundgroup/leastload_runtime.go
++++ b/adapter/outboundgroup/leastload_runtime.go
+@@ -26,6 +26,7 @@ type LeastLoadBudget struct {
+ 	mu                    sync.Mutex
+ 	groups, leases, slots int
+ 	providers             map[P.ProxyProvider]int
++	xray                  *provider.XrayObservatoryRegistry
+ }
+ 
+ func NewLeastLoadBudget() *LeastLoadBudget {
+@@ -73,11 +74,23 @@ func (b *LeastLoadBudget) reserve(providers []P.ProxyProvider, sampling int) (fu
+ 	}, nil
+ }
+ 
++func (b *LeastLoadBudget) BindXrayObservatories(registry *provider.XrayObservatoryRegistry) error {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if b.groups != 0 || b.xray != nil {
++		return fmt.Errorf("least-load: observatories must bind before groups")
++	}
++	b.xray = registry
++	return nil
++}
++
+ type leastLoadRuntime struct {
+ 	mu        sync.RWMutex
+ 	once      sync.Once
+ 	closed    bool
+ 	model     leastLoadModel
++	xray      *provider.XrayObservationLease
++	selector  []string
+ 	observers []*provider.LeastLoadObserver
+ 	fallback  C.Proxy
+ 	release   func()
+@@ -88,6 +101,23 @@ func (lb *LoadBalance) enableLeastLoad(cfg *leastLoadNativeConfig, budget *Least
+ 	if cfg == nil || budget == nil {
+ 		return fmt.Errorf("least-load: validated native settings and budget required")
+ 	}
++	if cfg.Observatory != "" {
++		release, err := budget.reserve(nil, 0)
++		if err != nil {
++			return err
++		}
++		lease, err := budget.xray.Acquire(cfg.Observatory)
++		if err != nil {
++			release()
++			return err
++		}
++		lb.least = &leastLoadRuntime{model: cfg.model, fallback: fallback, release: release, roll: rand.Intn, xray: lease, selector: append([]string(nil), cfg.Selector...)}
++		if _, err := lb.leastLoadXraySnapshots(); err != nil {
++			_ = lb.Close()
++			return err
++		}
++		return nil
++	}
+ 	names := map[string]C.Proxy{}
+ 	for _, p := range lb.GetProxies(false) {
+ 		if p == fallback {
+@@ -126,6 +156,9 @@ func (lb *LoadBalance) Close() error {
+ 		for _, observer := range s.observers {
+ 			_ = observer.Close()
+ 		}
++		if s.xray != nil {
++			_ = s.xray.Close()
++		}
+ 		s.release()
+ 	})
+ 	return nil
+@@ -152,6 +185,9 @@ func (lb *LoadBalance) leastLoadProxy(touch bool) (C.Proxy, error) {
+ }
+ func (lb *LoadBalance) leastLoadPool(touch bool) ([]C.Proxy, error) {
+ 	s := lb.least
++	if s.xray != nil {
++		return lb.leastLoadXrayPool()
++	}
+ 	versions := make([]uint32, len(lb.providers))
+ 	for i, owner := range lb.providers {
+ 		versions[i] = owner.Version()
+diff --git a/adapter/outboundgroup/leastload_snapshot.go b/adapter/outboundgroup/leastload_snapshot.go
+index 282013f..431c35a 100644
+--- a/adapter/outboundgroup/leastload_snapshot.go
++++ b/adapter/outboundgroup/leastload_snapshot.go
+@@ -7,6 +7,10 @@ func leastLoadObservations(snapshots []provider.LeastLoadSnapshot) []leastLoadOb
+ 	observations := make([]leastLoadObservation, 0, len(snapshots))
+ 	for _, snapshot := range snapshots {
+ 		stats := snapshot.Statistics
++		if snapshot.Basic {
++			observations = append(observations, leastLoadObservation{tag: snapshot.Proxy.Name(), alive: snapshot.Alive, delayMillis: snapshot.DelayMillis})
++			continue
++		}
+ 		observations = append(observations, leastLoadObservation{
+ 			tag: snapshot.Proxy.Name(), alive: snapshot.Alive, delayMillis: snapshot.DelayMillis,
+ 			stats: &leastLoadStats{int64(stats.All), int64(stats.Fail), stats.Average, stats.Deviation},
+diff --git a/adapter/outboundgroup/leastload_xray.go b/adapter/outboundgroup/leastload_xray.go
+new file mode 100644
+index 0000000..c8363ef
+--- /dev/null
++++ b/adapter/outboundgroup/leastload_xray.go
+@@ -0,0 +1,69 @@
++package outboundgroup
++
++import (
++	"fmt"
++	"strings"
++
++	"github.com/metacubex/mihomo/adapter/provider"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++func leastLoadPrefixMatch(tag string, prefixes []string) bool {
++	for _, prefix := range prefixes {
++		if strings.HasPrefix(tag, prefix) {
++			return true
++		}
++	}
++	return false
++}
++func (lb *LoadBalance) leastLoadXraySnapshots() ([]provider.LeastLoadSnapshot, error) {
++	snapshots, err := lb.least.xray.Snapshot()
++	if err != nil {
++		return nil, err
++	}
++	accepted := make([]provider.LeastLoadSnapshot, 0, len(snapshots))
++	for _, snapshot := range snapshots {
++		if leastLoadPrefixMatch(snapshot.Proxy.Name(), lb.least.selector) {
++			if snapshot.Proxy == lb.least.fallback {
++				return nil, fmt.Errorf("least-load: fallback is also a selected subject")
++			}
++			accepted = append(accepted, snapshot)
++		}
++	}
++	return accepted, nil
++}
++func (lb *LoadBalance) leastLoadXrayPool() ([]C.Proxy, error) {
++	snapshots, err := lb.leastLoadXraySnapshots()
++	if err != nil {
++		return nil, err
++	}
++	tags := make([]string, 0, len(snapshots))
++	byName := map[string]C.Proxy{}
++	for _, snapshot := range snapshots {
++		tags = append(tags, snapshot.Proxy.Name())
++		byName[snapshot.Proxy.Name()] = snapshot.Proxy
++	}
++	nodes, err := lb.least.model.pool(tags, leastLoadObservations(snapshots))
++	if err != nil {
++		return nil, err
++	}
++	result := make([]C.Proxy, 0, len(nodes))
++	for _, node := range nodes {
++		result = append(result, byName[node.tag])
++	}
++	return result, nil
++}
++func (lb *LoadBalance) GetProxies(touch bool) []C.Proxy {
++	if lb.least == nil || lb.least.xray == nil {
++		return lb.GroupBase.GetProxies(touch)
++	}
++	snapshots, err := lb.leastLoadXraySnapshots()
++	if err != nil {
++		return nil
++	}
++	proxies := make([]C.Proxy, 0, len(snapshots))
++	for _, snapshot := range snapshots {
++		proxies = append(proxies, snapshot.Proxy)
++	}
++	return proxies
++}
+diff --git a/adapter/outboundgroup/leastload_xray_test.go b/adapter/outboundgroup/leastload_xray_test.go
+new file mode 100644
+index 0000000..5dd5cff
+--- /dev/null
++++ b/adapter/outboundgroup/leastload_xray_test.go
+@@ -0,0 +1,182 @@
++package outboundgroup
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/adapter/provider"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++type xrayRuntimeProxy struct {
++	*runtimeProxy
++	delay    time.Duration
++	measured atomic.Int32
++}
++
++func (p *xrayRuntimeProxy) DialContext(ctx context.Context, m *C.Metadata) (C.Conn, error) {
++	if m.Type == C.INNER {
++		p.measured.Add(1)
++		if p.fail.Load() {
++			return nil, fmt.Errorf("controlled failure")
++		}
++		timer := time.NewTimer(p.delay)
++		defer timer.Stop()
++		select {
++		case <-timer.C:
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++		return p.Proxy.DialContext(ctx, m)
++	}
++	return p.runtimeProxy.DialContext(ctx, m)
++}
++func xrayRuntimeMapping(name, observer string, selector []string, fields map[string]any) map[string]any {
++	settings := map[string]any{"observatory": observer, "selector": selector, "expected": 1}
++	for key, value := range fields {
++		settings[key] = value
++	}
++	return map[string]any{"name": name, "type": "load-balance", "strategy": "least-load", "least-load": settings}
++}
++func TestXrayNativeParsedBasicBurstCostsBaselinesFallbackTCPUDP(t *testing.T) {
++	for _, mode := range []string{provider.XrayBasic, provider.XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			var httpCalls atomic.Int32
++			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { httpCalls.Add(1); w.WriteHeader(503) }))
++			defer server.Close()
++			fast := &xrayRuntimeProxy{runtimeProxy: testRuntimeProxy("opaque/A東京", 0), delay: 15 * time.Millisecond}
++			slow := &xrayRuntimeProxy{runtimeProxy: testRuntimeProxy("other/ζ-alias", 0), delay: 80 * time.Millisecond}
++			fallback := testRuntimeProxy("backup", 0)
++			registry, err := provider.NewXrayObservatoryRegistry(map[string]provider.XrayObserverPolicy{"shared": {Measurement: provider.XrayMeasurement{Mode: mode, URL: server.URL}, SubjectSelector: []string{"opaque/", "other/", "opaque/A"}, EnableConcurrency: mode == provider.XrayBasic, MaxNodes: 8, Interval: time.Minute, Sampling: func() int {
++				if mode == provider.XrayBurst {
++					return 2
++				}
++				return 0
++			}()}}, []C.Proxy{slow, fast, fallback}, nil, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer registry.Close()
++			budget := NewLeastLoadBudget()
++			if err = budget.BindXrayObservatories(registry); err != nil {
++				t.Fatal(err)
++			}
++			proxies := map[string]C.Proxy{"backup": fallback, "COMPATIBLE": adapter.NewProxy(outbound.NewCompatible())}
++			fields := map[string]any{"costs": []any{map[string]any{"match": "other/", "value": 0.000001}}, "baselines": []any{"2ms"}, "expected": 0}
++			firstMap := xrayRuntimeMapping("first/group", "shared", []string{"opaque/", "other/"}, fields)
++			firstMap["fallback"] = "backup"
++			first, err := ParseProxyGroup(firstMap, proxies, map[string]P.ProxyProvider{}, nil, nil, budget)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer first.Close()
++			one := first.(*LoadBalance)
++			second, err := ParseProxyGroup(xrayRuntimeMapping("second/group", "shared", []string{"opaque/"}, nil), proxies, map[string]P.ProxyProvider{}, nil, nil, budget)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer second.Close()
++			two := second.(*LoadBalance)
++			if err = registry.CheckUsed(); err != nil {
++				t.Fatal(err)
++			}
++			// Parsing alone cannot start even a valid config's observation requests.
++			if fast.measured.Load() != 0 || slow.measured.Load() != 0 {
++				t.Fatal("parser started background work")
++			}
++			for _, p := range registry.Providers() {
++				if err = p.Initial(); err != nil {
++					t.Fatal(err)
++				}
++			}
++			waitRuntime(t, func() bool { pool, err := runtimePool(one); return err == nil && len(pool) == 1 && pool[0] == slow })
++			pool, err := runtimePool(two)
++			if err != nil || len(pool) != 1 || pool[0] != fast {
++				t.Fatalf("distinct selector: %+v/%v", pool, err)
++			}
++			// Shared-owner request counts are checked with a deterministic clock in the
++			// provider tests. Real burst jitter may also fire during this HTTP test.
++			if fast.measured.Load() < 1 || slow.measured.Load() < 1 || httpCalls.Load() < 2 {
++				t.Fatalf("duplicated measurements: %d/%d HTTP=%d", fast.measured.Load(), slow.measured.Load(), httpCalls.Load())
++			}
++			metadata := &C.Metadata{NetWork: C.TCP, Host: "application.invalid", DstPort: 443}
++			conn, err := one.DialContext(context.Background(), metadata)
++			if err != nil {
++				t.Fatal(err)
++			}
++			_ = conn.Close()
++			packet, err := one.ListenPacketContext(context.Background(), metadata)
++			if err != nil {
++				t.Fatal(err)
++			}
++			_ = packet.Close()
++			if slow.tcp.Load() != 1 || slow.udp.Load() != 1 || fast.tcp.Load() != 0 || fallback.tcp.Load() != 0 {
++				t.Fatal("cost/baseline pool was bypassed by admission")
++			}
++			if fast.legacy.Load() != 0 || slow.legacy.Load() != 0 || fast.probes.Load() != 0 || slow.probes.Load() != 0 {
++				t.Fatal("new mode reused legacy/raw HEAD history")
++			}
++			_ = first.Close()
++			if pool, err = runtimePool(two); err != nil || len(pool) != 1 {
++				t.Fatalf("one group retired shared observations: %+v/%v", pool, err)
++			}
++			// Independent fallback-only selector never acquires an unobserved first node.
++			emptyMap := xrayRuntimeMapping("empty/group", "shared", []string{"not-observed/"}, nil)
++			emptyMap["fallback"] = "backup"
++			empty, err := ParseProxyGroup(emptyMap, proxies, map[string]P.ProxyProvider{}, nil, nil, budget)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer empty.Close()
++			conn, err = empty.DialContext(context.Background(), metadata)
++			if err != nil {
++				t.Fatal(err)
++			}
++			_ = conn.Close()
++			packet, err = empty.ListenPacketContext(context.Background(), metadata)
++			if err != nil {
++				t.Fatal(err)
++			}
++			_ = packet.Close()
++			if fallback.tcp.Load() != 1 || fallback.udp.Load() != 1 {
++				t.Fatal("empty observation selection did not use explicit fallback")
++			}
++			reject, err := ParseProxyGroup(xrayRuntimeMapping("error/group", "shared", []string{"not-observed/"}, nil), proxies, map[string]P.ProxyProvider{}, nil, nil, budget)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer reject.Close()
++			if _, err = reject.DialContext(context.Background(), metadata); err == nil {
++				t.Fatal("missing fallback accepted TCP")
++			}
++			if _, err = reject.ListenPacketContext(context.Background(), metadata); err == nil {
++				t.Fatal("missing fallback accepted UDP")
++			}
++		})
++	}
++}
++func TestXrayNativeParserRejectsConflictingGroupInputs(t *testing.T) {
++	for i, change := range []func(map[string]any){
++		func(m map[string]any) { m["proxies"] = []string{"DIRECT"} }, func(m map[string]any) { m["use"] = []string{"source"} }, func(m map[string]any) { m["include-all"] = false },
++		func(m map[string]any) { m["least-load"].(map[string]any)["observer"] = map[string]any{} }, func(m map[string]any) { m["least-load"].(map[string]any)["selector"] = []string{} },
++		func(m map[string]any) { m["least-load"].(map[string]any)["selector"] = []string{"a", "a"} }, func(m map[string]any) { m["least-load"].(map[string]any)["observatory"] = "" },
++		func(m map[string]any) { m["disable-udp"] = true },
++	} {
++		m := xrayRuntimeMapping("group", "named", []string{""}, nil)
++		change(m)
++		if _, err := ValidateLeastLoadConfig(m); err == nil {
++			t.Errorf("unsupported group %d accepted", i)
++		}
++	}
++	if _, err := ParseProxyGroup(xrayRuntimeMapping("group", "missing", []string{""}, nil), nil, map[string]P.ProxyProvider{}, nil, nil); err == nil {
++		t.Fatal("missing observatory accepted")
++	}
++}
+diff --git a/adapter/outboundgroup/parser.go b/adapter/outboundgroup/parser.go
+index 6607364..dfd88cc 100644
+--- a/adapter/outboundgroup/parser.go
++++ b/adapter/outboundgroup/parser.go
+@@ -76,8 +76,10 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
+ 	groupName := groupOption.Name
+ 	var nativeFallback C.Proxy
+ 	if native != nil {
+-		groupOption.URL = native.policy.URL
+-		groupOption.ExpectedStatus = native.Observer.ExpectedStatus
++		if native.Observatory == "" {
++			groupOption.URL = native.policy.URL
++			groupOption.ExpectedStatus = native.Observer.ExpectedStatus
++		}
+ 		if native.fallback != "" {
+ 			var ok bool
+ 			nativeFallback, ok = proxyMap[native.fallback]
+diff --git a/adapter/provider/coordinator_constructor_race_test.go b/adapter/provider/coordinator_constructor_race_test.go
+new file mode 100644
+index 0000000..1dc1fc4
+--- /dev/null
++++ b/adapter/provider/coordinator_constructor_race_test.go
+@@ -0,0 +1,46 @@
++package provider
++
++import (
++ "sync"
++ "testing"
++ "time"
++ C "github.com/metacubex/mihomo/constant"
++ P "github.com/metacubex/mihomo/constant/provider"
++)
++
++// Exercises real provider publication while new observers subscribe. No scheduler
++// is activated and no network I/O occurs; construction/retirement must be safe.
++func TestCoordinatorXrayConstructorDuringRefresh(t *testing.T) {
++ p := &observerTestProxy{name:"arbitrary/東京"}
++ source, err := NewCompatibleProvider("owned-source", []C.Proxy{p}, NewHealthCheck(nil,"",5000,0,false,nil))
++ if err != nil { t.Fatal(err) }
++ defer source.Close()
++ stop := make(chan struct{})
++ started := make(chan struct{})
++ var wg sync.WaitGroup
++ wg.Add(1)
++ go func() {
++  defer wg.Done()
++  close(started)
++  for {
++   select { case <-stop:return; default: }
++   source.setProxies([]C.Proxy{p})
++  }
++ }()
++ <-started
++ policy:=XrayObserverPolicy{Measurement:XrayMeasurement{Mode:XrayBasic},SubjectSelector:[]string{"arbitrary/"},Interval:10*time.Second,MaxNodes:4}
++ for range 200 {
++  observer, err := NewXrayObservatory(policy,nil,[]P.ProxyProvider{source},nil)
++  if err != nil { close(stop);wg.Wait();t.Fatal(err) }
++  // Keep the successfully constructed observer alive while its real source publishes.
++  // Sleep does not synchronize field reads with the publisher goroutine.
++  time.Sleep(time.Millisecond)
++  if err := observer.Close();err!=nil { close(stop);wg.Wait();t.Fatal(err) }
++ }
++ close(stop)
++ wg.Wait()
++ source.updateMutex.Lock()
++ retained:=len(source.xraySubscribers)
++ source.updateMutex.Unlock()
++ if retained!=0 { t.Fatalf("retained subscriptions: %d",retained) }
++}
+diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
+index 1da7b34..cc4371b 100644
+--- a/adapter/provider/healthcheck.go
++++ b/adapter/provider/healthcheck.go
+@@ -56,6 +56,7 @@ type HealthCheck struct {
+ 	generation      uint64
+ 	registrations   int
+ 	observers       map[leastLoadPolicyKey]*leastLoadObserverState
++	xray            *xrayObserverState
+ }
+ 
+ func (hc *HealthCheck) start() {
+@@ -66,7 +67,7 @@ func (hc *HealthCheck) start() {
+ }
+ 
+ func (hc *HealthCheck) startLocked() {
+-	if hc.closed || !hc.initialized || hc.started || (hc.interval == 0 && len(hc.observers) == 0) {
++	if hc.closed || !hc.initialized || hc.started || (hc.interval == 0 && len(hc.observers) == 0 && hc.xray == nil) {
+ 		return
+ 	}
+ 	hc.started = true
+@@ -101,6 +102,7 @@ func (hc *HealthCheck) process() {
+ 		var deadline time.Time
+ 		hc.scheduleLegacy(now, &deadline)
+ 		hc.scheduleLeastLoad(now, &deadline)
++		hc.scheduleXray(now, &deadline)
+ 		var timer healthTimer
+ 		var timerC <-chan time.Time
+ 		if !deadline.IsZero() {
+@@ -167,6 +169,11 @@ func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+ 		state.stream.cancel()
+ 		state.err = hc.resetLeastLoadStream(state)
+ 	}
++	var oldXray *xrayStream
++	if hc.xray != nil {
++		oldXray = hc.xray.stream
++		oldXray.cancel()
++	}
+ 	if hc.initialized && hc.interval > 0 {
+ 		hc.legacyRequested = true
+ 	}
+@@ -176,6 +183,15 @@ func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+ 	for _, stream := range oldStreams {
+ 		stream.wg.Wait()
+ 	}
++	if oldXray != nil {
++		oldXray.wg.Wait()
++		hc.mu.Lock()
++		if !hc.closed {
++			hc.resetXrayStream(hc.xray)
++		}
++		hc.mu.Unlock()
++		hc.notify()
++	}
+ }
+ 
+ func (hc *HealthCheck) stopTimerLocked() {
+@@ -361,6 +377,10 @@ func (hc *HealthCheck) close() {
+ 			state.stream.nodes, state.stream.events = nil, nil
+ 		}
+ 		hc.observers = nil
++		if hc.xray != nil {
++			hc.xray.stream.cancel()
++			hc.xray.stream.nodes, hc.xray.stream.events = nil, nil
++		}
+ 		hc.proxies = nil
+ 	}
+ 	hc.mu.Unlock()
+diff --git a/adapter/provider/internal/xrayheaders/LICENSE b/adapter/provider/internal/xrayheaders/LICENSE
+new file mode 100644
+index 0000000..a612ad9
+--- /dev/null
++++ b/adapter/provider/internal/xrayheaders/LICENSE
+@@ -0,0 +1,373 @@
++Mozilla Public License Version 2.0
++==================================
++
++1. Definitions
++--------------
++
++1.1. "Contributor"
++    means each individual or legal entity that creates, contributes to
++    the creation of, or owns Covered Software.
++
++1.2. "Contributor Version"
++    means the combination of the Contributions of others (if any) used
++    by a Contributor and that particular Contributor's Contribution.
++
++1.3. "Contribution"
++    means Covered Software of a particular Contributor.
++
++1.4. "Covered Software"
++    means Source Code Form to which the initial Contributor has attached
++    the notice in Exhibit A, the Executable Form of such Source Code
++    Form, and Modifications of such Source Code Form, in each case
++    including portions thereof.
++
++1.5. "Incompatible With Secondary Licenses"
++    means
++
++    (a) that the initial Contributor has attached the notice described
++        in Exhibit B to the Covered Software; or
++
++    (b) that the Covered Software was made available under the terms of
++        version 1.1 or earlier of the License, but not also under the
++        terms of a Secondary License.
++
++1.6. "Executable Form"
++    means any form of the work other than Source Code Form.
++
++1.7. "Larger Work"
++    means a work that combines Covered Software with other material, in
++    a separate file or files, that is not Covered Software.
++
++1.8. "License"
++    means this document.
++
++1.9. "Licensable"
++    means having the right to grant, to the maximum extent possible,
++    whether at the time of the initial grant or subsequently, any and
++    all of the rights conveyed by this License.
++
++1.10. "Modifications"
++    means any of the following:
++
++    (a) any file in Source Code Form that results from an addition to,
++        deletion from, or modification of the contents of Covered
++        Software; or
++
++    (b) any new file in Source Code Form that contains any Covered
++        Software.
++
++1.11. "Patent Claims" of a Contributor
++    means any patent claim(s), including without limitation, method,
++    process, and apparatus claims, in any patent Licensable by such
++    Contributor that would be infringed, but for the grant of the
++    License, by the making, using, selling, offering for sale, having
++    made, import, or transfer of either its Contributions or its
++    Contributor Version.
++
++1.12. "Secondary License"
++    means either the GNU General Public License, Version 2.0, the GNU
++    Lesser General Public License, Version 2.1, the GNU Affero General
++    Public License, Version 3.0, or any later versions of those
++    licenses.
++
++1.13. "Source Code Form"
++    means the form of the work preferred for making modifications.
++
++1.14. "You" (or "Your")
++    means an individual or a legal entity exercising rights under this
++    License. For legal entities, "You" includes any entity that
++    controls, is controlled by, or is under common control with You. For
++    purposes of this definition, "control" means (a) the power, direct
++    or indirect, to cause the direction or management of such entity,
++    whether by contract or otherwise, or (b) ownership of more than
++    fifty percent (50%) of the outstanding shares or beneficial
++    ownership of such entity.
++
++2. License Grants and Conditions
++--------------------------------
++
++2.1. Grants
++
++Each Contributor hereby grants You a world-wide, royalty-free,
++non-exclusive license:
++
++(a) under intellectual property rights (other than patent or trademark)
++    Licensable by such Contributor to use, reproduce, make available,
++    modify, display, perform, distribute, and otherwise exploit its
++    Contributions, either on an unmodified basis, with Modifications, or
++    as part of a Larger Work; and
++
++(b) under Patent Claims of such Contributor to make, use, sell, offer
++    for sale, have made, import, and otherwise transfer either its
++    Contributions or its Contributor Version.
++
++2.2. Effective Date
++
++The licenses granted in Section 2.1 with respect to any Contribution
++become effective for each Contribution on the date the Contributor first
++distributes such Contribution.
++
++2.3. Limitations on Grant Scope
++
++The licenses granted in this Section 2 are the only rights granted under
++this License. No additional rights or licenses will be implied from the
++distribution or licensing of Covered Software under this License.
++Notwithstanding Section 2.1(b) above, no patent license is granted by a
++Contributor:
++
++(a) for any code that a Contributor has removed from Covered Software;
++    or
++
++(b) for infringements caused by: (i) Your and any other third party's
++    modifications of Covered Software, or (ii) the combination of its
++    Contributions with other software (except as part of its Contributor
++    Version); or
++
++(c) under Patent Claims infringed by Covered Software in the absence of
++    its Contributions.
++
++This License does not grant any rights in the trademarks, service marks,
++or logos of any Contributor (except as may be necessary to comply with
++the notice requirements in Section 3.4).
++
++2.4. Subsequent Licenses
++
++No Contributor makes additional grants as a result of Your choice to
++distribute the Covered Software under a subsequent version of this
++License (see Section 10.2) or under the terms of a Secondary License (if
++permitted under the terms of Section 3.3).
++
++2.5. Representation
++
++Each Contributor represents that the Contributor believes its
++Contributions are its original creation(s) or it has sufficient rights
++to grant the rights to its Contributions conveyed by this License.
++
++2.6. Fair Use
++
++This License is not intended to limit any rights You have under
++applicable copyright doctrines of fair use, fair dealing, or other
++equivalents.
++
++2.7. Conditions
++
++Sections 3.1, 3.2, 3.3, and 3.4 are conditions of the licenses granted
++in Section 2.1.
++
++3. Responsibilities
++-------------------
++
++3.1. Distribution of Source Form
++
++All distribution of Covered Software in Source Code Form, including any
++Modifications that You create or to which You contribute, must be under
++the terms of this License. You must inform recipients that the Source
++Code Form of the Covered Software is governed by the terms of this
++License, and how they can obtain a copy of this License. You may not
++attempt to alter or restrict the recipients' rights in the Source Code
++Form.
++
++3.2. Distribution of Executable Form
++
++If You distribute Covered Software in Executable Form then:
++
++(a) such Covered Software must also be made available in Source Code
++    Form, as described in Section 3.1, and You must inform recipients of
++    the Executable Form how they can obtain a copy of such Source Code
++    Form by reasonable means in a timely manner, at a charge no more
++    than the cost of distribution to the recipient; and
++
++(b) You may distribute such Executable Form under the terms of this
++    License, or sublicense it under different terms, provided that the
++    license for the Executable Form does not attempt to limit or alter
++    the recipients' rights in the Source Code Form under this License.
++
++3.3. Distribution of a Larger Work
++
++You may create and distribute a Larger Work under terms of Your choice,
++provided that You also comply with the requirements of this License for
++the Covered Software. If the Larger Work is a combination of Covered
++Software with a work governed by one or more Secondary Licenses, and the
++Covered Software is not Incompatible With Secondary Licenses, this
++License permits You to additionally distribute such Covered Software
++under the terms of such Secondary License(s), so that the recipient of
++the Larger Work may, at their option, further distribute the Covered
++Software under the terms of either this License or such Secondary
++License(s).
++
++3.4. Notices
++
++You may not remove or alter the substance of any license notices
++(including copyright notices, patent notices, disclaimers of warranty,
++or limitations of liability) contained within the Source Code Form of
++the Covered Software, except that You may alter any license notices to
++the extent required to remedy known factual inaccuracies.
++
++3.5. Application of Additional Terms
++
++You may choose to offer, and to charge a fee for, warranty, support,
++indemnity or liability obligations to one or more recipients of Covered
++Software. However, You may do so only on Your own behalf, and not on
++behalf of any Contributor. You must make it absolutely clear that any
++such warranty, support, indemnity, or liability obligation is offered by
++You alone, and You hereby agree to indemnify every Contributor for any
++liability incurred by such Contributor as a result of warranty, support,
++indemnity or liability terms You offer. You may include additional
++disclaimers of warranty and limitations of liability specific to any
++jurisdiction.
++
++4. Inability to Comply Due to Statute or Regulation
++---------------------------------------------------
++
++If it is impossible for You to comply with any of the terms of this
++License with respect to some or all of the Covered Software due to
++statute, judicial order, or regulation then You must: (a) comply with
++the terms of this License to the maximum extent possible; and (b)
++describe the limitations and the code they affect. Such description must
++be placed in a text file included with all distributions of the Covered
++Software under this License. Except to the extent prohibited by statute
++or regulation, such description must be sufficiently detailed for a
++recipient of ordinary skill to be able to understand it.
++
++5. Termination
++--------------
++
++5.1. The rights granted under this License will terminate automatically
++if You fail to comply with any of its terms. However, if You become
++compliant, then the rights granted under this License from a particular
++Contributor are reinstated (a) provisionally, unless and until such
++Contributor explicitly and finally terminates Your grants, and (b) on an
++ongoing basis, if such Contributor fails to notify You of the
++non-compliance by some reasonable means prior to 60 days after You have
++come back into compliance. Moreover, Your grants from a particular
++Contributor are reinstated on an ongoing basis if such Contributor
++notifies You of the non-compliance by some reasonable means, this is the
++first time You have received notice of non-compliance with this License
++from such Contributor, and You become compliant prior to 30 days after
++Your receipt of the notice.
++
++5.2. If You initiate litigation against any entity by asserting a patent
++infringement claim (excluding declaratory judgment actions,
++counter-claims, and cross-claims) alleging that a Contributor Version
++directly or indirectly infringes any patent, then the rights granted to
++You by any and all Contributors for the Covered Software under Section
++2.1 of this License shall terminate.
++
++5.3. In the event of termination under Sections 5.1 or 5.2 above, all
++end user license agreements (excluding distributors and resellers) which
++have been validly granted by You or Your distributors under this License
++prior to termination shall survive termination.
++
++************************************************************************
++*                                                                      *
++*  6. Disclaimer of Warranty                                           *
++*  -------------------------                                           *
++*                                                                      *
++*  Covered Software is provided under this License on an "as is"       *
++*  basis, without warranty of any kind, either expressed, implied, or  *
++*  statutory, including, without limitation, warranties that the       *
++*  Covered Software is free of defects, merchantable, fit for a        *
++*  particular purpose or non-infringing. The entire risk as to the     *
++*  quality and performance of the Covered Software is with You.        *
++*  Should any Covered Software prove defective in any respect, You     *
++*  (not any Contributor) assume the cost of any necessary servicing,   *
++*  repair, or correction. This disclaimer of warranty constitutes an   *
++*  essential part of this License. No use of any Covered Software is   *
++*  authorized under this License except under this disclaimer.         *
++*                                                                      *
++************************************************************************
++
++************************************************************************
++*                                                                      *
++*  7. Limitation of Liability                                          *
++*  --------------------------                                          *
++*                                                                      *
++*  Under no circumstances and under no legal theory, whether tort      *
++*  (including negligence), contract, or otherwise, shall any           *
++*  Contributor, or anyone who distributes Covered Software as          *
++*  permitted above, be liable to You for any direct, indirect,         *
++*  special, incidental, or consequential damages of any character      *
++*  including, without limitation, damages for lost profits, loss of    *
++*  goodwill, work stoppage, computer failure or malfunction, or any    *
++*  and all other commercial damages or losses, even if such party      *
++*  shall have been informed of the possibility of such damages. This   *
++*  limitation of liability shall not apply to liability for death or   *
++*  personal injury resulting from such party's negligence to the       *
++*  extent applicable law prohibits such limitation. Some               *
++*  jurisdictions do not allow the exclusion or limitation of           *
++*  incidental or consequential damages, so this exclusion and          *
++*  limitation may not apply to You.                                    *
++*                                                                      *
++************************************************************************
++
++8. Litigation
++-------------
++
++Any litigation relating to this License may be brought only in the
++courts of a jurisdiction where the defendant maintains its principal
++place of business and such litigation shall be governed by laws of that
++jurisdiction, without reference to its conflict-of-law provisions.
++Nothing in this Section shall prevent a party's ability to bring
++cross-claims or counter-claims.
++
++9. Miscellaneous
++----------------
++
++This License represents the complete agreement concerning the subject
++matter hereof. If any provision of this License is held to be
++unenforceable, such provision shall be reformed only to the extent
++necessary to make it enforceable. Any law or regulation which provides
++that the language of a contract shall be construed against the drafter
++shall not be used to construe this License against a Contributor.
++
++10. Versions of the License
++---------------------------
++
++10.1. New Versions
++
++Mozilla Foundation is the license steward. Except as provided in Section
++10.3, no one other than the license steward has the right to modify or
++publish new versions of this License. Each version will be given a
++distinguishing version number.
++
++10.2. Effect of New Versions
++
++You may distribute the Covered Software under the terms of the version
++of the License under which You originally received the Covered Software,
++or under the terms of any subsequent version published by the license
++steward.
++
++10.3. Modified Versions
++
++If you create software not governed by this License, and you want to
++create a new license for such software, you may create and use a
++modified version of this License if you rename the license and remove
++any references to the name of the license steward (except to note that
++such modified license differs from this License).
++
++10.4. Distributing Source Code Form that is Incompatible With Secondary
++Licenses
++
++If You choose to distribute Source Code Form that is Incompatible With
++Secondary Licenses under the terms of this version of the License, the
++notice described in Exhibit B of this License must be attached.
++
++Exhibit A - Source Code Form License Notice
++-------------------------------------------
++
++  This Source Code Form is subject to the terms of the Mozilla Public
++  License, v. 2.0. If a copy of the MPL was not distributed with this
++  file, You can obtain one at http://mozilla.org/MPL/2.0/.
++
++If it is not possible or desirable to put the notice in a particular
++file, then You may include the notice in a location (such as a LICENSE
++file in a relevant directory) where a recipient would be likely to look
++for such a notice.
++
++You may add additional accurate notices of copyright ownership.
++
++Exhibit B - "Incompatible With Secondary Licenses" Notice
++---------------------------------------------------------
++
++  This Source Code Form is "Incompatible With Secondary Licenses", as
++  defined by the Mozilla Public License, v. 2.0.
+diff --git a/adapter/provider/internal/xrayheaders/browser.go b/adapter/provider/internal/xrayheaders/browser.go
+new file mode 100644
+index 0000000..89c9bdc
+--- /dev/null
++++ b/adapter/provider/internal/xrayheaders/browser.go
+@@ -0,0 +1,290 @@
++// SPDX-License-Identifier: MPL-2.0
++// Xray v26.10.31 common/utils/browser.go, a4a3dff5b20c2faae567b742c172c7b95e75c083.
++// Preserved implementation for observatory navigation headers. See LICENSE.
++package xrayheaders
++
++import (
++	"hash/fnv"
++	"math"
++	"math/rand"
++	"net/http"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/klauspost/cpuid/v2"
++)
++
++func GetRandomizer() *rand.Rand {
++	// Seed the PRNG with the hash of CPU info, increasing the overall probable space.
++	fnvHash := fnv.New64()
++	fnvHash.Write([]byte(strconv.Itoa(cpuid.CPU.Family) + strconv.Itoa(cpuid.CPU.Model) + strconv.Itoa(cpuid.CPU.PhysicalCores) + strconv.Itoa(cpuid.CPU.LogicalCores) + strconv.Itoa(cpuid.CPU.CacheLine) + strconv.Itoa(cpuid.CPU.ThreadsPerCore)))
++	return rand.New(rand.NewSource(int64(fnvHash.Sum64())))
++}
++
++var globalRng *rand.Rand = GetRandomizer()
++
++// The Chrome version generator will suffer from deviation of a normal distribution.
++func ChromeVersion() int {
++	// Start from Chrome 144, released on 2026.1.13.
++	var startVersion int = 144
++	var timeStart int64 = time.Date(2026, 1, 13, 0, 0, 0, 0, time.UTC).Unix() / 86400
++	var timeCurrent int64 = time.Now().Unix() / 86400
++	var timeDiff int = int((timeCurrent - timeStart - 35)) - int(math.Floor(math.Pow(globalRng.Float64(), 2)*105))
++	return startVersion + (timeDiff / 35) // It's 31.15 currently.
++}
++
++var safariMinorMap [25]int = [25]int{
++	0, 0, 0, 1, 1,
++	1, 2, 2, 2, 2, 3, 3, 3, 4, 4,
++	4, 5, 5, 5, 5, 5, 6, 6, 6, 6,
++}
++
++// The following version generators use deterministic generators, but with the distribution scaled by a curve.
++func CurlVersion() string {
++	// curl 8.0.0 was released on 20/03/2023.
++	var timeCurrent int64 = time.Now().Unix() / 86400
++	var timeStart int64 = time.Date(2023, 3, 20, 0, 0, 0, 0, time.UTC).Unix() / 86400
++	var timeDiff int = int((timeCurrent - timeStart - 60)) - int(math.Floor(math.Pow(globalRng.Float64(), 2)*165))
++	var minorValue int = int(timeDiff / 57) // The release cadence is actually 56.67 days.
++	return "8." + strconv.Itoa(minorValue) + ".0"
++}
++
++func FirefoxVersion() int {
++	// Firefox 128 ESR was released on 09/07/2023.
++	var timeCurrent int64 = time.Now().Unix() / 86400
++	var timeStart int64 = time.Date(2024, 7, 29, 0, 0, 0, 0, time.UTC).Unix() / 86400
++	timeDiff := timeCurrent - timeStart - 25 - int64(math.Floor(math.Pow(globalRng.Float64(), 2)*50))
++	return int(timeDiff/30) + 128
++}
++
++func SafariVersion() string {
++	var anchoredTime time.Time = time.Now()
++	var releaseYear int = anchoredTime.Year()
++	var splitPoint time.Time = time.Date(releaseYear, 9, 23, 0, 0, 0, 0, time.UTC)
++	delayedDays := int(math.Floor(math.Pow(globalRng.Float64(), 3) * 75))
++	splitPoint = splitPoint.AddDate(0, 0, delayedDays)
++	if anchoredTime.Compare(splitPoint) < 0 {
++		releaseYear--
++		splitPoint = time.Date(releaseYear, 9, 23, 0, 0, 0, 0, time.UTC)
++		splitPoint = splitPoint.AddDate(0, 0, delayedDays)
++	}
++	minorVersion := safariMinorMap[(anchoredTime.Unix()-splitPoint.Unix())/1296000]
++	return strconv.Itoa(releaseYear-1999) + "." + strconv.Itoa(minorVersion)
++}
++
++// The full Chromium brand GREASE implementation
++var (
++	clientHintGreaseNA  = []string{" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"}
++	clientHintVersionNA = []string{"8", "99", "24"}
++	clientHintShuffle3  = [][3]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}
++	clientHintShuffle4  = [][4]int{
++		{0, 1, 2, 3},
++		{0, 1, 3, 2},
++		{0, 2, 1, 3},
++		{0, 2, 3, 1},
++		{0, 3, 1, 2},
++		{0, 3, 2, 1},
++		{1, 0, 2, 3},
++		{1, 0, 3, 2},
++		{1, 2, 0, 3},
++		{1, 2, 3, 0},
++		{1, 3, 0, 2},
++		{1, 3, 2, 0},
++		{2, 0, 1, 3},
++		{2, 0, 3, 1},
++		{2, 1, 0, 3},
++		{2, 1, 3, 0},
++		{2, 3, 0, 1},
++		{2, 3, 1, 0},
++		{3, 0, 1, 2},
++		{3, 0, 2, 1},
++		{3, 1, 0, 2},
++		{3, 1, 2, 0},
++		{3, 2, 0, 1},
++		{3, 2, 1, 0},
++	}
++)
++
++func getGreasedChInvalidBrand(seed int) string {
++	return "\"Not" + clientHintGreaseNA[seed%len(clientHintGreaseNA)] + "A" + clientHintGreaseNA[(seed+1)%len(clientHintGreaseNA)] + "Brand\";v=\"" + clientHintVersionNA[seed%len(clientHintVersionNA)] + "\""
++}
++
++func getGreasedChOrder(brandLength int, seed int) []int {
++	switch brandLength {
++	case 1:
++		return []int{0}
++	case 2:
++		return []int{seed % brandLength, (seed + 1) % brandLength}
++	case 3:
++		return clientHintShuffle3[seed%len(clientHintShuffle3)][:]
++	default:
++		return clientHintShuffle4[seed%len(clientHintShuffle4)][:]
++	}
++	//return []int{}
++}
++
++func getUngreasedChUa(majorVersion int, forkName string) []string {
++	// Set the capacity to 4, the maximum allowed brand size, so Go will never allocate memory twice
++	baseChUa := make([]string, 0, 4)
++	baseChUa = append(baseChUa, getGreasedChInvalidBrand(majorVersion),
++		"\"Chromium\";v=\""+strconv.Itoa(majorVersion)+"\"")
++	switch forkName {
++	case "chrome":
++		baseChUa = append(baseChUa, "\"Google Chrome\";v=\""+strconv.Itoa(majorVersion)+"\"")
++	case "edge":
++		baseChUa = append(baseChUa, "\"Microsoft Edge\";v=\""+strconv.Itoa(majorVersion)+"\"")
++	}
++	return baseChUa
++}
++
++func getGreasedChUa(majorVersion int, forkName string) string {
++	ungreasedCh := getUngreasedChUa(majorVersion, forkName)
++	shuffleMap := getGreasedChOrder(len(ungreasedCh), majorVersion)
++	shuffledCh := make([]string, len(ungreasedCh))
++	for i, e := range shuffleMap {
++		shuffledCh[e] = ungreasedCh[i]
++	}
++	return strings.Join(shuffledCh, ", ")
++}
++
++// The code below provides a coherent default browser user agent string based on a CPU-seeded PRNG.
++var (
++	CurlUA                 = "curl/" + CurlVersion()
++	AnchoredFirefoxVersion = strconv.Itoa(FirefoxVersion())
++	FirefoxUA              = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:" + AnchoredFirefoxVersion + ".0) Gecko/20100101 Firefox/" + AnchoredFirefoxVersion + ".0"
++	SafariUA               = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/" + SafariVersion() + " Safari/605.1.15"
++	// Chromium browsers.
++	AnchoredChromeVersion = ChromeVersion()
++	ChromeUA              = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + strconv.Itoa(AnchoredChromeVersion) + ".0.0.0 Safari/537.36"
++	ChromeUACH            = getGreasedChUa(AnchoredChromeVersion, "chrome")
++	MSEdgeUA              = ChromeUA + "Edg/" + strconv.Itoa(AnchoredChromeVersion) + ".0.0.0"
++	MSEdgeUACH            = getGreasedChUa(AnchoredChromeVersion, "edge")
++)
++
++func applyMasqueradedHeaders(header http.Header, browser string, variant string) {
++	// Browser-specific.
++	switch browser {
++	case "chrome":
++		header["Sec-CH-UA"] = []string{ChromeUACH}
++		header["Sec-CH-UA-Mobile"] = []string{"?0"}
++		header["Sec-CH-UA-Platform"] = []string{"\"Windows\""}
++		header["DNT"] = []string{"1"}
++		header.Set("User-Agent", ChromeUA)
++		header.Set("Accept-Language", "en-US,en;q=0.9")
++	case "edge":
++		header["Sec-CH-UA"] = []string{MSEdgeUACH}
++		header["Sec-CH-UA-Mobile"] = []string{"?0"}
++		header["Sec-CH-UA-Platform"] = []string{"\"Windows\""}
++		header["DNT"] = []string{"1"}
++		header.Set("User-Agent", MSEdgeUA)
++		header.Set("Accept-Language", "en-US,en;q=0.9")
++	case "firefox":
++		header.Set("User-Agent", FirefoxUA)
++		header["DNT"] = []string{"1"}
++		header.Set("Accept-Language", "en-US,en;q=0.5")
++	case "safari":
++		header.Set("User-Agent", SafariUA)
++		header.Set("Accept-Language", "en-US,en;q=0.9")
++	case "golang":
++		// Expose the default net/http header.
++		header.Del("User-Agent")
++		return
++	case "curl":
++		header.Set("User-Agent", CurlUA)
++		return
++	}
++	// Context-specific.
++	switch variant {
++	case "nav":
++		if header.Get("Cache-Control") == "" {
++			switch browser {
++			case "chrome", "edge":
++				header.Set("Cache-Control", "max-age=0")
++			}
++		}
++		header.Set("Upgrade-Insecure-Requests", "1")
++		if header.Get("Accept") == "" {
++			switch browser {
++			case "chrome", "edge":
++				header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7")
++			case "firefox", "safari":
++				header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
++			}
++		}
++		header.Set("Sec-Fetch-Site", "none")
++		header.Set("Sec-Fetch-Mode", "navigate")
++		switch browser {
++		case "safari":
++		default:
++			header.Set("Sec-Fetch-User", "?1")
++		}
++		header.Set("Sec-Fetch-Dest", "document")
++		header.Set("Priority", "u=0, i")
++	case "ws":
++		header.Set("Sec-Fetch-Mode", "websocket")
++		switch browser {
++		case "safari":
++			// Safari is NOT web-compliant here!
++			header.Set("Sec-Fetch-Dest", "websocket")
++		default:
++			header.Set("Sec-Fetch-Dest", "empty")
++		}
++		header.Set("Sec-Fetch-Site", "same-origin")
++		if header.Get("Cache-Control") == "" {
++			header.Set("Cache-Control", "no-cache")
++		}
++		if header.Get("Pragma") == "" {
++			header.Set("Pragma", "no-cache")
++		}
++		if header.Get("Accept") == "" {
++			header.Set("Accept", "*/*")
++		}
++	case "fetch":
++		header.Set("Sec-Fetch-Mode", "cors")
++		header.Set("Sec-Fetch-Dest", "empty")
++		header.Set("Sec-Fetch-Site", "same-origin")
++		if header.Get("Priority") == "" {
++			switch browser {
++			case "chrome", "edge":
++				header.Set("Priority", "u=1, i")
++			case "firefox":
++				header.Set("Priority", "u=4")
++			case "safari":
++				header.Set("Priority", "u=3, i")
++			}
++		}
++		if header.Get("Cache-Control") == "" {
++			header.Set("Cache-Control", "no-cache")
++		}
++		if header.Get("Pragma") == "" {
++			header.Set("Pragma", "no-cache")
++		}
++		if header.Get("Accept") == "" {
++			header.Set("Accept", "*/*")
++		}
++	}
++}
++
++func TryDefaultHeadersWith(header http.Header, variant string) {
++	// The global UA special value handler for transports. Used to be called HandleTransportUASettings.
++	// Just a FYI to whoever needing to fix this piece of code after some spontaneous event, I tried to make the two methods separate to let the code be cleaner and more organized.
++	if len(header.Values("User-Agent")) < 1 {
++		applyMasqueradedHeaders(header, "chrome", variant)
++	} else {
++		switch header.Get("User-Agent") {
++		case "chrome":
++			applyMasqueradedHeaders(header, "chrome", variant)
++		case "firefox":
++			applyMasqueradedHeaders(header, "firefox", variant)
++		case "safari":
++			applyMasqueradedHeaders(header, "safari", variant)
++		case "edge":
++			applyMasqueradedHeaders(header, "edge", variant)
++		case "curl":
++			applyMasqueradedHeaders(header, "curl", variant)
++		case "golang":
++			applyMasqueradedHeaders(header, "golang", variant)
++		}
++	}
++}
+diff --git a/adapter/provider/internal/xrayheaders/provenance.json b/adapter/provider/internal/xrayheaders/provenance.json
+new file mode 100644
+index 0000000..02a5f32
+--- /dev/null
++++ b/adapter/provider/internal/xrayheaders/provenance.json
+@@ -0,0 +1,12 @@
++{
++  "repository": "XTLS/Xray-core",
++  "tag": "v26.10.31",
++  "commit": "a4a3dff5b20c2faae567b742c172c7b95e75c083",
++  "path": "common/utils/browser.go",
++  "sha256": "e7c8146627718c8b80f2bd353b1389f460b77810675f132bdbe933fbc665bc1c",
++  "changes": [
++    "package name",
++    "SPDX/provenance comment"
++  ],
++  "usage": "TryDefaultHeadersWith(header, nav); no mutable per-request user-agent policy"
++}
+diff --git a/adapter/provider/leastload_observer.go b/adapter/provider/leastload_observer.go
+index cd008ca..65a63e9 100644
+--- a/adapter/provider/leastload_observer.go
++++ b/adapter/provider/leastload_observer.go
+@@ -24,6 +24,7 @@ type LeastLoadSnapshot struct {
+ 	Alive       bool
+ 	DelayMillis int64
+ 	Statistics  LeastLoadStatistics
++	Basic       bool
+ }
+ 
+ type leastLoadNodeWindow struct {
+@@ -145,7 +146,7 @@ func (o *LeastLoadObserver) Snapshot() ([]LeastLoadSnapshot, error) {
+ 	for _, node := range stream.nodes {
+ 		stats := node.window.stats(now)
+ 		result = append(result, LeastLoadSnapshot{node.proxy, stream.generation,
+-			stats.All > stats.Fail, stats.Average.Milliseconds(), stats})
++			stats.All > stats.Fail, stats.Average.Milliseconds(), stats, false})
+ 	}
+ 	return result, nil
+ }
+diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
+index 37a060f..f7112ef 100644
+--- a/adapter/provider/provider.go
++++ b/adapter/provider/provider.go
+@@ -44,13 +44,16 @@ type providerForApi struct {
+ }
+ 
+ type baseProvider struct {
+-	mutex       sync.RWMutex
+-	name        string
+-	proxies     []C.Proxy
+-	healthCheck *HealthCheck
+-	version     uint32
+-	updateMutex sync.Mutex
+-	closed      bool
++	mutex           sync.RWMutex
++	name            string
++	proxies         []C.Proxy
++	healthCheck     *HealthCheck
++	version         uint32
++	updateMutex     sync.Mutex
++	closed          bool
++	xrayRevision    uint64
++	xrayNextID      uint64
++	xraySubscribers map[uint64]func([]C.Proxy, uint64)
+ }
+ 
+ func (bp *baseProvider) Name() string {
+@@ -118,19 +121,53 @@ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
+ 	bp.mutex.Lock()
+ 	bp.proxies = append([]C.Proxy(nil), proxies...)
+ 	bp.version++
++	bp.xrayRevision++
++	revision, published := bp.xrayRevision, bp.proxies
+ 	bp.mutex.Unlock()
++	for _, notify := range bp.xraySubscribers {
++		notify(published, revision)
++	}
+ }
+ 
+ func (bp *baseProvider) Close() error {
+ 	bp.updateMutex.Lock()
+ 	bp.mutex.Lock()
++	if bp.closed {
++		bp.mutex.Unlock()
++		bp.updateMutex.Unlock()
++		bp.healthCheck.close()
++		return nil
++	}
+ 	bp.closed = true
++	bp.xrayRevision++
++	revision := bp.xrayRevision
+ 	bp.mutex.Unlock()
++	for _, notify := range bp.xraySubscribers {
++		notify(nil, revision)
++	}
++	bp.xraySubscribers = nil
+ 	bp.updateMutex.Unlock()
+ 	bp.healthCheck.close()
+ 	return nil
+ }
+ 
++func (bp *baseProvider) xraySubscribe(notify func([]C.Proxy, uint64)) ([]C.Proxy, uint64, func(), error) {
++	bp.updateMutex.Lock()
++	defer bp.updateMutex.Unlock()
++	bp.mutex.RLock()
++	defer bp.mutex.RUnlock()
++	if bp.closed {
++		return nil, 0, nil, fmt.Errorf("xray observatory: source provider closed")
++	}
++	if bp.xraySubscribers == nil {
++		bp.xraySubscribers = map[uint64]func([]C.Proxy, uint64){}
++	}
++	bp.xrayNextID++
++	id := bp.xrayNextID
++	bp.xraySubscribers[id] = notify
++	return bp.proxies, bp.xrayRevision, func() { bp.updateMutex.Lock(); delete(bp.xraySubscribers, id); bp.updateMutex.Unlock() }, nil
++}
++
+ // ProxySetProvider for auto gc
+ type ProxySetProvider struct {
+ 	*proxySetProvider
+diff --git a/adapter/provider/xray_connectivity_test.go b/adapter/provider/xray_connectivity_test.go
+new file mode 100644
+index 0000000..c8bc207
+--- /dev/null
++++ b/adapter/provider/xray_connectivity_test.go
+@@ -0,0 +1,116 @@
++package provider
++
++import (
++	"context"
++	"fmt"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type xrayTestRoute struct{ calls atomic.Int32 }
++
++func (r *xrayTestRoute) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
++	r.calls.Add(1)
++	host, _, err := net.SplitHostPort(addr)
++	if err != nil || !net.ParseIP(host).IsLoopback() {
++		return nil, fmt.Errorf("test route permits loopback only")
++	}
++	return (&net.Dialer{}).DialContext(ctx, network, addr)
++}
++func TestXrayObserverConnectivityRoutingAndFailureAccounting(t *testing.T) {
++	for _, networkGood := range []bool{false, true} {
++		t.Run(fmt.Sprint(networkGood), func(t *testing.T) {
++			route := new(xrayTestRoute)
++			var followed atomic.Int32
++			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				if r.Method != "GET" || r.Header.Get("Sec-Fetch-Mode") != "navigate" {
++					t.Error("connectivity lost method/navigation headers")
++				}
++				if !networkGood {
++					hijacker := w.(http.Hijacker)
++					c, _, _ := hijacker.Hijack()
++					_ = c.Close()
++					return
++				}
++				if r.URL.Path == "/start" {
++					http.Redirect(w, r, "/followed", 302)
++					return
++				}
++				followed.Add(1)
++				w.WriteHeader(503)
++			}))
++			defer server.Close()
++			policy := XrayObserverPolicy{Measurement: XrayMeasurement{Mode: XrayBurst, URL: "http://127.0.0.1:1", Method: "GET"}, SubjectSelector: []string{""}, Interval: time.Hour, Sampling: 1, Connectivity: server.URL + "/start", MaxNodes: 2}
++			if _, err := NewXrayObservatory(policy, nil, nil, nil); err == nil {
++				t.Fatal("connectivity accepted without protect integration")
++			}
++			owner, err := NewXrayObservatory(policy, []C.Proxy{&observerTestProxy{name: "any"}}, nil, route)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer owner.Close()
++			clock := newFakeHealthClock()
++			owner.hc.clock = clock
++			owner.hc.jitter = func(period time.Duration) time.Duration { return period / 2 }
++			owner.hc.xray.stream.cancel()
++			owner.hc.resetXrayStream(owner.hc.xray)
++			owner.hc.xray.measure = func(context.Context, XrayMeasurement, C.Proxy) (time.Duration, error) {
++				return 0, fmt.Errorf("proxy failure")
++			}
++			lease, _ := owner.Acquire()
++			if err = owner.Activate(); err != nil {
++				t.Fatal(err)
++			}
++			waitHealth(t, clock, func() bool { return route.calls.Load() > 0 })
++			xrayIdle(t, owner, clock)
++			snapshots, err := lease.Snapshot()
++			if err != nil {
++				t.Fatal(err)
++			}
++			if networkGood {
++				if followed.Load() != 1 || snapshots[0].Statistics.All != 1 || snapshots[0].Statistics.Fail != 1 {
++					t.Fatalf("good connectivity failed to count proxy failure: %+v calls=%d", snapshots, followed.Load())
++				}
++			} else if snapshots[0].Statistics.All != 0 {
++				t.Fatalf("network failure counted as proxy death: %+v", snapshots)
++			}
++			_ = lease.Close()
++		})
++	}
++}
++func TestXrayHTTPDialOwnershipCancellationAndJoin(t *testing.T) {
++	started := make(chan struct{})
++	finished := make(chan struct{})
++	ctx, cancel := context.WithCancel(context.Background())
++	result := make(chan error, 1)
++	go func() {
++		_, err := measureXrayHTTP(ctx, XrayMeasurement{Mode: XrayBasic, URL: "http://127.0.0.1:1"}, func(ctx context.Context, _, _ string) (net.Conn, error) {
++			close(started)
++			<-ctx.Done()
++			close(finished)
++			return nil, ctx.Err()
++		})
++		result <- err
++	}()
++	<-started
++	cancel()
++	select {
++	case err := <-result:
++		if err == nil {
++			t.Fatal("canceled dial succeeded")
++		}
++	case <-time.After(time.Second):
++		t.Fatal("dial lifetime did not cancel")
++	}
++	select {
++	case <-finished:
++	default:
++		t.Fatal("measurement returned before detached dial joined")
++	}
++}
+diff --git a/adapter/provider/xray_http_adapter_test.go b/adapter/provider/xray_http_adapter_test.go
+new file mode 100644
+index 0000000..f1aa95f
+--- /dev/null
++++ b/adapter/provider/xray_http_adapter_test.go
+@@ -0,0 +1,15 @@
++package provider
++
++import (
++	"context"
++	"time"
++)
++
++func init() {
++	contractProbe = func(ctx context.Context, mode, method, url string, timeout time.Duration, dial contractDialer) (time.Duration, error) {
++		if mode == XrayBasic {
++			timeout = 0
++		}
++		return measureXrayHTTP(ctx, XrayMeasurement{Mode: mode, URL: url, Method: method, Timeout: timeout}, xrayProbeDial(dial))
++	}
++}
+diff --git a/adapter/provider/xray_http_contract_test.go b/adapter/provider/xray_http_contract_test.go
+new file mode 100644
+index 0000000..bd69866
+--- /dev/null
++++ b/adapter/provider/xray_http_contract_test.go
+@@ -0,0 +1,326 @@
++// This same test is executed against downstream and pinned Xray's real methods.
++// The relay and HTTP(S) endpoints only accept loopback traffic.
++package provider
++
++import (
++	"bufio"
++	"context"
++	"encoding/pem"
++	"fmt"
++	"io"
++	"log"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++type contractDialer func(context.Context, string, string) (net.Conn, error)
++
++var contractProbe func(context.Context, string, string, string, time.Duration, contractDialer) (time.Duration, error)
++
++func contractRelay(t *testing.T) (contractDialer, *atomic.Int64) {
++	t.Helper()
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var wg sync.WaitGroup
++	var count atomic.Int64
++	var mu sync.Mutex
++	connections := map[net.Conn]bool{}
++	track := func(c net.Conn) { mu.Lock(); connections[c] = true; mu.Unlock() }
++	forget := func(c net.Conn) { _ = c.Close(); mu.Lock(); delete(connections, c); mu.Unlock() }
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		for {
++			c, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			track(c)
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				defer forget(c)
++				_ = c.SetDeadline(time.Now().Add(12 * time.Second))
++				reader := bufio.NewReader(c)
++				addr, err := reader.ReadString('\n')
++				if err != nil {
++					return
++				}
++				addr = strings.TrimSpace(addr)
++				host, _, err := net.SplitHostPort(addr)
++				if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
++					return
++				}
++				upstream, err := net.DialTimeout("tcp", addr, time.Second)
++				if err != nil {
++					return
++				}
++				track(upstream)
++				defer forget(upstream)
++				count.Add(1)
++				_, _ = c.Write([]byte{1})
++				finished := make(chan struct{})
++				go func() { _, _ = io.Copy(upstream, reader); _ = upstream.Close(); close(finished) }()
++				_, _ = io.Copy(c, upstream)
++				_ = c.Close()
++				_ = upstream.Close()
++				<-finished
++			}()
++		}
++	}()
++	t.Cleanup(func() {
++		_ = listener.Close()
++		mu.Lock()
++		for c := range connections {
++			_ = c.Close()
++		}
++		mu.Unlock()
++		wg.Wait()
++	})
++	return func(ctx context.Context, network, addr string) (net.Conn, error) {
++		if network != "tcp" {
++			return nil, fmt.Errorf("non-TCP measurement: %s", network)
++		}
++		c, err := (&net.Dialer{}).DialContext(ctx, "tcp", listener.Addr().String())
++		if err != nil {
++			return nil, err
++		}
++		_, err = fmt.Fprintf(c, "%s\n", addr)
++		if err == nil {
++			var ack [1]byte
++			_, err = io.ReadFull(c, ack[:])
++			if err == nil && ack[0] != 1 {
++				err = fmt.Errorf("relay refused")
++			}
++		}
++		if err != nil {
++			_ = c.Close()
++			return nil, err
++		}
++		return c, nil
++	}, &count
++}
++
++func TestXrayHTTPContract(t *testing.T) {
++	dial, count := contractRelay(t)
++	var redirected atomic.Int64
++	requests := make(chan *http.Request, 32)
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		requests <- r.Clone(context.Background())
++		switch r.URL.Path {
++		case "/redirect":
++			w.Header().Set("Location", "/followed")
++			w.WriteHeader(302)
++		case "/followed":
++			redirected.Add(1)
++		case "/status":
++			w.WriteHeader(503)
++		default:
++			w.WriteHeader(204)
++		}
++	}))
++	defer server.Close()
++	for _, mode := range []string{"xray-basic", "xray-burst"} {
++		methods := []string{"GET"}
++		if mode == "xray-burst" {
++			methods = []string{"HEAD", "GET"}
++		}
++		for _, method := range methods {
++			for _, path := range []string{"/status", "/redirect", "/empty"} {
++				t.Run(mode+"/"+method+path, func(t *testing.T) {
++					ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
++					defer cancel()
++					rtt, err := contractProbe(ctx, mode, method, server.URL+path, 150*time.Millisecond, dial)
++					if err != nil || rtt < 0 {
++						t.Fatalf("RTT=%s error=%v", rtt, err)
++					}
++					r := <-requests
++					if r.Method != method {
++						t.Fatalf("method=%s", r.Method)
++					}
++					for name, want := range map[string]string{"Accept-Language": "en-US,en;q=0.9", "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none", "Sec-Fetch-User": "?1", "Upgrade-Insecure-Requests": "1"} {
++						if got := r.Header.Get(name); got != want {
++							t.Errorf("%s=%q want %q", name, got, want)
++						}
++					}
++					if !strings.Contains(r.Header.Get("User-Agent"), "Chrome/") || !strings.Contains(r.Header.Get("Accept"), "text/html") || r.Header.Get("Sec-Ch-Ua") == "" {
++						t.Fatalf("missing navigation headers: %v", r.Header)
++					}
++					if mode == "xray-burst" && !r.Close {
++						t.Fatal("burst reused keepalive")
++					}
++				})
++			}
++		}
++	}
++	if redirected.Load() != 0 || count.Load() != 9 {
++		t.Fatalf("followed=%d relay dials=%d", redirected.Load(), count.Load())
++	}
++}
++
++func TestXrayHTTPBodyBoundary(t *testing.T) {
++	dial, _ := contractRelay(t)
++	for _, mode := range []string{"xray-basic", "xray-burst"} {
++		for _, method := range []string{"GET", "HEAD"} {
++			if mode == "xray-basic" && method == "HEAD" {
++				continue
++			}
++			t.Run(mode+"/"+method, func(t *testing.T) {
++				flushed := make(chan struct{})
++				release := make(chan struct{})
++				var once sync.Once
++				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++					w.Header().Set("Content-Length", "8")
++					w.WriteHeader(200)
++					w.(http.Flusher).Flush()
++					close(flushed)
++					select {
++					case <-release:
++					case <-r.Context().Done():
++					}
++					_, _ = io.WriteString(w, "complete")
++				}))
++				defer server.Close()
++				defer once.Do(func() { close(release) })
++				result := make(chan error, 1)
++				go func() {
++					_, err := contractProbe(context.Background(), mode, method, server.URL, 2*time.Second, dial)
++					result <- err
++				}()
++				<-flushed
++				if mode == "xray-burst" && method == "GET" {
++					select {
++					case err := <-result:
++						t.Fatalf("GET ended before body: %v", err)
++					case <-time.After(50 * time.Millisecond):
++					}
++					once.Do(func() { close(release) })
++					if err := <-result; err != nil {
++						t.Fatal(err)
++					}
++				} else {
++					select {
++					case err := <-result:
++						if err != nil {
++							t.Fatal(err)
++						}
++					case <-time.After(time.Second):
++						t.Fatal("measurement waited for body")
++					}
++				}
++			})
++		}
++	}
++}
++
++func TestXrayHTTPBodyFailureAndTimeout(t *testing.T) {
++	dial, _ := contractRelay(t)
++	for _, path := range []string{"/short", "/slow-header", "/slow-body"} {
++		t.Run(path, func(t *testing.T) {
++			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				if path == "/slow-header" {
++					<-r.Context().Done()
++					return
++				}
++				w.Header().Set("Content-Length", "100")
++				_, _ = io.WriteString(w, "short")
++				w.(http.Flusher).Flush()
++				if path == "/slow-body" {
++					<-r.Context().Done()
++				}
++			}))
++			defer server.Close()
++			start := time.Now()
++			_, err := contractProbe(context.Background(), "xray-burst", "GET", server.URL+path, 80*time.Millisecond, dial)
++			if err == nil {
++				t.Fatal("accepted incomplete/timeout response")
++			}
++			if time.Since(start) > 2*time.Second {
++				t.Fatal("request timeout was not enforced")
++			}
++		})
++	}
++}
++
++func TestXrayHTTPTLSAndDefaultTrust(t *testing.T) {
++	if os.Getenv("MIHOMET_CONTRACT_TRUSTED_CHILD") == "1" {
++		dial, _ := contractRelay(t)
++		for _, mode := range []string{"xray-basic", "xray-burst"} {
++			if _, err := contractProbe(context.Background(), mode, "GET", os.Getenv("MIHOMET_CONTRACT_TLS_URL"), time.Second, dial); err != nil {
++				t.Fatal(err)
++			}
++		}
++		return
++	}
++	dial, _ := contractRelay(t)
++	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
++	server.Config.ErrorLog = log.New(io.Discard, "", 0)
++	server.StartTLS()
++	defer server.Close()
++	for _, mode := range []string{"xray-basic", "xray-burst"} {
++		if _, err := contractProbe(context.Background(), mode, "GET", server.URL, time.Second, dial); err == nil {
++			t.Fatal("trusted an untrusted localhost certificate")
++		}
++	}
++	certPath := filepath.Join(t.TempDir(), "root.pem")
++	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); err != nil {
++		t.Fatal(err)
++	}
++	// A separate process initializes Go's default root pool from the controlled CA.
++	command := exec.Command(os.Args[0], "-test.run=^TestXrayHTTPTLSAndDefaultTrust$", "-test.v")
++	command.Env = append(os.Environ(), "MIHOMET_CONTRACT_TRUSTED_CHILD=1", "MIHOMET_CONTRACT_TLS_URL="+server.URL, "SSL_CERT_FILE="+certPath, "SSL_CERT_DIR="+t.TempDir())
++	if output, err := command.CombinedOutput(); err != nil {
++		t.Fatalf("system-root child: %v\n%s", err, output)
++	} else {
++		t.Log(strings.TrimSpace(string(output)))
++	}
++}
++
++func TestXrayHTTPTLSHandshakeTimeout(t *testing.T) {
++	dial, _ := contractRelay(t)
++	listener, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var wg sync.WaitGroup
++	done := make(chan struct{})
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		for {
++			c, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			wg.Add(1)
++			go func() { defer wg.Done(); defer c.Close(); <-done }()
++		}
++	}()
++	defer func() { _ = listener.Close(); close(done); wg.Wait() }()
++	for _, mode := range []string{"xray-basic", "xray-burst"} {
++		start := time.Now()
++		_, err := contractProbe(context.Background(), mode, "GET", "https://"+listener.Addr().String(), 80*time.Millisecond, dial)
++		elapsed := time.Since(start)
++		if err == nil {
++			t.Fatal("accepted incomplete TLS handshake")
++		}
++		if mode == "xray-basic" {
++			if elapsed < 4*time.Second || elapsed > 7*time.Second {
++				t.Fatalf("basic TLS/request timeout: %s", elapsed)
++			}
++		} else if elapsed > time.Second {
++			t.Fatalf("burst request timeout: %s", elapsed)
++		}
++	}
++}
+diff --git a/adapter/provider/xray_measurement.go b/adapter/provider/xray_measurement.go
+new file mode 100644
+index 0000000..dc094b9
+--- /dev/null
++++ b/adapter/provider/xray_measurement.go
+@@ -0,0 +1,186 @@
++package provider
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/url"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter/provider/internal/xrayheaders"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++const (
++	XrayBasic = "xray-basic"
++	XrayBurst = "xray-burst"
++)
++
++// XrayMeasurement uses Go's default HTTP/TLS stack over the selected proxy.
++// It never uses ordinary URLTest history, custom Mihomo CA/fingerprint state,
++// environment HTTP proxies, unified-delay or expected-status filtering.
++type XrayMeasurement struct {
++	Mode, URL, Method string
++	Timeout           time.Duration
++}
++
++func normalizeXrayMeasurement(p XrayMeasurement) (XrayMeasurement, error) {
++	switch p.Mode {
++	case XrayBasic:
++		if p.Method != "" && p.Method != http.MethodGet || p.Timeout != 0 && p.Timeout != 5*time.Second {
++			return p, fmt.Errorf("xray observatory: basic requires GET and 5s timeout")
++		}
++		p.Method, p.Timeout = http.MethodGet, 5*time.Second
++		if p.URL == "" {
++			p.URL = "https://www.google.com/generate_204"
++		}
++	case XrayBurst:
++		if p.Method == "" {
++			p.Method = http.MethodHead
++		} else {
++			p.Method = strings.TrimSpace(p.Method)
++		}
++		p.URL = strings.TrimSpace(p.URL)
++		if p.URL == "" {
++			p.URL = "https://connectivitycheck.gstatic.com/generate_204"
++		}
++		if p.Timeout <= 0 {
++			p.Timeout = 5 * time.Second
++		}
++		if p.Method != http.MethodHead && p.Method != http.MethodGet {
++			return p, fmt.Errorf("xray observatory: only HEAD and GET measurement are supported")
++		}
++	default:
++		return p, fmt.Errorf("xray observatory: unknown measurement mode")
++	}
++	u, err := url.Parse(p.URL)
++	if err != nil || len(p.URL) > 2048 || u == nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
++		return p, fmt.Errorf("xray observatory: unsupported destination URL")
++	}
++	if p.Timeout > 5*time.Minute {
++		return p, fmt.Errorf("xray observatory: timeout exceeds 5m resource limit")
++	}
++	return p, nil
++}
++
++type xrayProbeDial func(context.Context, string, string) (net.Conn, error)
++
++func xrayProxyDial(proxy C.ProxyAdapter) xrayProbeDial {
++	return func(ctx context.Context, network, addr string) (net.Conn, error) {
++		m := &C.Metadata{NetWork: C.TCP, Type: C.INNER}
++		if err := m.SetRemoteAddress(addr); err != nil {
++			return nil, err
++		}
++		return proxy.DialContext(ctx, m)
++	}
++}
++
++func newXrayHTTPClient(p XrayMeasurement, dial xrayProbeDial) (*http.Client, *http.Transport) {
++	transport := &http.Transport{DialContext: dial}
++	if p.Mode == XrayBasic {
++		transport.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
++		transport.TLSHandshakeTimeout = 5 * time.Second
++	} else {
++		transport.DisableKeepAlives = true
++	}
++	return &http.Client{Transport: transport, Timeout: p.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, transport
++}
++
++func measureXrayHTTP(ctx context.Context, p XrayMeasurement, dial xrayProbeDial) (time.Duration, error) {
++	p, err := normalizeXrayMeasurement(p)
++	if err != nil {
++		return 0, err
++	}
++	dial, finishDials := ownXrayDials(ctx, p.Timeout, dial)
++	defer finishDials()
++	client, transport := newXrayHTTPClient(p, dial)
++	defer transport.CloseIdleConnections()
++	return doXrayHTTP(ctx, p, client)
++}
++
++func doXrayHTTP(ctx context.Context, p XrayMeasurement, client *http.Client) (time.Duration, error) {
++	start := time.Now() // basic measures construction, navigation headers and body.Close too.
++	req, err := http.NewRequestWithContext(ctx, p.Method, p.URL, nil)
++	if err != nil {
++		return 0, err
++	}
++	xrayheaders.TryDefaultHeadersWith(req.Header, "nav")
++	if p.Mode == XrayBurst {
++		start = time.Now()
++	}
++	response, err := client.Do(req)
++	if err != nil {
++		return 0, err
++	}
++	if p.Mode == XrayBurst && p.Method == http.MethodGet {
++		_, err = io.Copy(io.Discard, response.Body)
++	}
++	// Closing even on copy failure deliberately fixes the reference's leaked
++	// failed GET body, while preserving its failed-sample result.
++	_ = response.Body.Close()
++	if err != nil {
++		return 0, err
++	}
++	return time.Since(start), nil
++}
++
++func measureXrayConnectivity(ctx context.Context, p XrayMeasurement, route XrayConnectivityRoute) (time.Duration, error) {
++	if route == nil {
++		return 0, fmt.Errorf("xray observatory: missing protected connectivity route")
++	}
++	// The route owns socket protection. Unlike http.DefaultTransport, no process
++	// environment proxy can move this check to an unprotected alternate route.
++	dial, finishDials := ownXrayDials(ctx, p.Timeout, route.DialContext)
++	defer finishDials()
++	transport := &http.Transport{DialContext: dial, ForceAttemptHTTP2: true,
++		MaxIdleConns: 100, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second, ExpectContinueTimeout: time.Second}
++	defer transport.CloseIdleConnections()
++	return doXrayHTTP(ctx, p, &http.Client{Transport: transport, Timeout: p.Timeout})
++}
++
++// A Transport may return Client.Timeout while its detached dial is still
++// finishing. Retire and join owned dials before an observation worker exits.
++func ownXrayDials(parent context.Context, timeout time.Duration, dial xrayProbeDial) (xrayProbeDial, func()) {
++	var mu sync.Mutex
++	var workers sync.WaitGroup
++	closed := false
++	nextID := uint64(0)
++	cancels := map[uint64]context.CancelFunc{}
++	wrapped := func(ctx context.Context, network, addr string) (net.Conn, error) {
++		mu.Lock()
++		if closed {
++			mu.Unlock()
++			return nil, context.Canceled
++		}
++		ctx, cancel := context.WithTimeout(ctx, timeout)
++		stop := context.AfterFunc(parent, cancel)
++		nextID++
++		id := nextID
++		cancels[id] = cancel
++		workers.Add(1)
++		mu.Unlock()
++		defer func() {
++			stop()
++			cancel()
++			mu.Lock()
++			delete(cancels, id)
++			mu.Unlock()
++			workers.Done()
++		}()
++		return dial(ctx, network, addr)
++	}
++	finish := func() {
++		mu.Lock()
++		closed = true
++		for _, cancel := range cancels {
++			cancel()
++		}
++		mu.Unlock()
++		workers.Wait()
++	}
++	return wrapped, finish
++}
+diff --git a/adapter/provider/xray_observer.go b/adapter/provider/xray_observer.go
+new file mode 100644
+index 0000000..8604e89
+--- /dev/null
++++ b/adapter/provider/xray_observer.go
+@@ -0,0 +1,246 @@
++package provider
++
++import (
++	"context"
++	"fmt"
++	"reflect"
++	"sort"
++	"sync"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++type xrayMembership struct {
++	proxies  []C.Proxy
++	revision uint64
++	err      error
++}
++
++// XrayObservatory owns one existing HealthCheck pipeline for a named global
++// observatory. Balancers borrow leases, so overlapping selectors never probe
++// twice. Provider refreshes synchronously retire the old measurement generation.
++type XrayObservatory struct {
++	mu             sync.Mutex
++	hc             *HealthCheck
++	sources        map[int]xrayMembership
++	unsubscribers  []func()
++	refs           int
++	active, closed bool
++	closeDone      chan struct{}
++	err            error
++}
++type XrayObservationLease struct {
++	owner  *XrayObservatory
++	once   sync.Once
++	closed bool
++}
++
++func NewXrayObservatory(policy XrayObserverPolicy, static []C.Proxy, sources []P.ProxyProvider, route XrayConnectivityRoute) (*XrayObservatory, error) {
++	policy, err := normalizeXrayObserverPolicy(policy, route)
++	if err != nil {
++		return nil, err
++	}
++	if len(sources) > 16 {
++		return nil, fmt.Errorf("xray observatory: source provider limit exceeded")
++	}
++	hc := NewHealthCheck(nil, "", 5000, 0, false, nil)
++	state := &xrayObserverState{policy: policy, route: route, measure: func(ctx context.Context, p XrayMeasurement, proxy C.Proxy) (time.Duration, error) {
++		return measureXrayHTTP(ctx, p, xrayProxyDial(proxy))
++	}, connectivity: measureXrayConnectivity}
++	hc.xray = state
++	hc.resetXrayStream(state)
++	owner := &XrayObservatory{hc: hc, sources: map[int]xrayMembership{}, closeDone: make(chan struct{})}
++	owner.refreshSource(-1, static, 1)
++	seenSources := map[P.ProxyProvider]bool{}
++	for index, source := range sources {
++		if source == nil || !reflect.ValueOf(source).Comparable() || (reflect.ValueOf(source).Kind() == reflect.Pointer && reflect.ValueOf(source).IsNil()) || seenSources[source] {
++			_ = owner.Close()
++			return nil, fmt.Errorf("xray observatory: nil/duplicate source provider")
++		}
++		seenSources[source] = true
++		subscribable, ok := source.(interface {
++			xraySubscribe(func([]C.Proxy, uint64)) ([]C.Proxy, uint64, func(), error)
++		})
++		if !ok {
++			_ = owner.Close()
++			return nil, fmt.Errorf("xray observatory: provider has no owned membership subscription")
++		}
++		initial, revision, unsubscribe, err := subscribable.xraySubscribe(func(proxies []C.Proxy, revision uint64) { owner.refreshSource(index, proxies, revision) })
++		if err != nil {
++			_ = owner.Close()
++			return nil, err
++		}
++		owner.unsubscribers = append(owner.unsubscribers, unsubscribe)
++		owner.refreshSource(index, initial, revision)
++	}
++	owner.mu.Lock()
++	err = owner.err
++	owner.mu.Unlock()
++	if err != nil {
++		_ = owner.Close()
++		return nil, err
++	}
++	return owner, nil
++}
++
++func (o *XrayObservatory) refreshSource(index int, proxies []C.Proxy, revision uint64) {
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	if o.closed {
++		return
++	}
++	if old, ok := o.sources[index]; ok && old.revision >= revision {
++		return
++	}
++	membership := xrayMembership{revision: revision}
++	for _, proxy := range proxies {
++		if proxy == nil || (reflect.ValueOf(proxy).Kind() == reflect.Pointer && reflect.ValueOf(proxy).IsNil()) {
++			membership.err = fmt.Errorf("xray observatory: nil source subject")
++			break
++		}
++		if !xrayPrefixMatch(proxy.Name(), o.hc.xray.policy.SubjectSelector) {
++			continue
++		}
++		membership.proxies = append(membership.proxies, proxy)
++		if len(membership.proxies) > o.hc.xray.policy.MaxNodes {
++			membership.err = fmt.Errorf("xray observatory: selected membership exceeds max-nodes")
++			break
++		}
++	}
++	o.sources[index] = membership
++	byName := map[string]C.Proxy{}
++	o.err = nil
++	for _, source := range o.sources {
++		if source.err != nil {
++			o.err = source.err
++			break
++		}
++		for _, proxy := range source.proxies {
++			if old := byName[proxy.Name()]; old != nil && old != proxy {
++				o.err = fmt.Errorf("xray observatory: ambiguous subject %q", proxy.Name())
++				break
++			}
++			byName[proxy.Name()] = proxy
++		}
++	}
++	var selected []C.Proxy
++	if o.err == nil {
++		for _, proxy := range byName {
++			selected = append(selected, proxy)
++		}
++		sort.Slice(selected, func(i, j int) bool { return selected[i].Name() < selected[j].Name() })
++		if len(selected) > o.hc.xray.policy.MaxNodes {
++			o.err = fmt.Errorf("xray observatory: combined membership exceeds max-nodes")
++		}
++	}
++	if o.err != nil {
++		selected = nil
++	}
++	o.hc.setProxies(selected)
++}
++
++func (o *XrayObservatory) Acquire() (*XrayObservationLease, error) {
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	if o.closed || o.refs >= 64 {
++		return nil, fmt.Errorf("xray observatory: closed or lease limit reached")
++	}
++	o.refs++
++	return &XrayObservationLease{owner: o}, nil
++}
++
++// Activate is called after the full config graph and all budgets validate.
++func (o *XrayObservatory) Activate() error {
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	if o.closed || o.refs == 0 {
++		return fmt.Errorf("xray observatory: closed or unused declaration")
++	}
++	if o.err != nil {
++		return o.err
++	}
++	o.active = true
++	o.hc.start()
++	return nil
++}
++
++func (l *XrayObservationLease) Snapshot() ([]LeastLoadSnapshot, error) {
++	o := l.owner
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	if l.closed || o.closed {
++		return nil, fmt.Errorf("xray observatory: closed")
++	}
++	if o.err != nil {
++		return nil, o.err
++	}
++	hc := o.hc
++	hc.mu.Lock()
++	defer hc.mu.Unlock()
++	state := hc.xray
++	stream := state.stream
++	if hc.closed || stream.ctx.Err() != nil {
++		return nil, fmt.Errorf("xray observatory: measurement generation retired")
++	}
++	if state.err != nil {
++		return nil, state.err
++	}
++	snapshots := make([]LeastLoadSnapshot, 0, len(stream.nodes))
++	for _, node := range stream.nodes {
++		snapshot := LeastLoadSnapshot{Proxy: node.proxy, Generation: stream.generation, Alive: node.alive, DelayMillis: node.delay, Basic: state.policy.Measurement.Mode == XrayBasic}
++		if !snapshot.Basic {
++			snapshot.Statistics = node.window.stats(hc.clock.Now())
++			snapshot.Alive = snapshot.Statistics.All > snapshot.Statistics.Fail
++			snapshot.DelayMillis = snapshot.Statistics.Average.Milliseconds()
++		}
++		snapshots = append(snapshots, snapshot)
++	}
++	return snapshots, nil
++}
++func (l *XrayObservationLease) Close() error {
++	l.once.Do(func() {
++		o := l.owner
++		o.mu.Lock()
++		l.closed = true
++		o.refs--
++		last := o.refs == 0 && !o.closed
++		var unsubscribers []func()
++		if last {
++			unsubscribers = o.closeLocked()
++		}
++		o.mu.Unlock()
++		if last {
++			o.finishClose(unsubscribers)
++		}
++	})
++	return nil
++}
++func (o *XrayObservatory) closeLocked() []func() {
++	o.closed = true
++	unsubscribers := o.unsubscribers
++	o.unsubscribers = nil
++	o.sources = nil
++	return unsubscribers
++}
++func (o *XrayObservatory) finishClose(unsubscribers []func()) {
++	// Never hold the observation lock while waiting for a source update callback.
++	for _, unsubscribe := range unsubscribers {
++		unsubscribe()
++	}
++	o.hc.close()
++	close(o.closeDone)
++}
++func (o *XrayObservatory) Close() error {
++	o.mu.Lock()
++	if o.closed {
++		o.mu.Unlock()
++		<-o.closeDone
++		return nil
++	}
++	unsubscribers := o.closeLocked()
++	o.mu.Unlock()
++	o.finishClose(unsubscribers)
++	return nil
++}
+diff --git a/adapter/provider/xray_observer_test.go b/adapter/provider/xray_observer_test.go
+new file mode 100644
+index 0000000..68454d9
+--- /dev/null
++++ b/adapter/provider/xray_observer_test.go
+@@ -0,0 +1,394 @@
++package provider
++
++import (
++	"context"
++	"fmt"
++	"math"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++type xrayCall struct {
++	proxy   C.Proxy
++	ctx     context.Context
++	release chan bool
++}
++
++func newXrayTest(t *testing.T, mode string, proxies []C.Proxy) (*XrayObservatory, *XrayObservationLease, *fakeHealthClock, chan xrayCall) {
++	t.Helper()
++	policy := XrayObserverPolicy{Measurement: XrayMeasurement{Mode: mode, URL: "http://127.0.0.1:1"}, SubjectSelector: []string{""}, Interval: 10 * time.Second, MaxNodes: 32}
++	if mode == XrayBurst {
++		policy.Sampling = 2
++	}
++	owner, err := NewXrayObservatory(policy, proxies, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = owner.Close() })
++	clock := newFakeHealthClock()
++	owner.hc.clock = clock
++	owner.hc.jitter = func(period time.Duration) time.Duration { return period / 2 }
++	owner.hc.xray.stream.cancel()
++	owner.hc.resetXrayStream(owner.hc.xray)
++	calls := make(chan xrayCall, 512)
++	owner.hc.xray.measure = func(ctx context.Context, _ XrayMeasurement, proxy C.Proxy) (time.Duration, error) {
++		call := xrayCall{proxy: proxy, ctx: ctx, release: make(chan bool, 1)}
++		calls <- call
++		clock.signal()
++		select {
++		case good := <-call.release:
++			if good {
++				return 1234567, nil
++			}
++			return 0, fmt.Errorf("proxy failed")
++		case <-ctx.Done():
++			return 0, ctx.Err()
++		}
++	}
++	lease, err := owner.Acquire()
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = lease.Close() })
++	return owner, lease, clock, calls
++}
++func xrayNext(t *testing.T, calls chan xrayCall) xrayCall {
++	t.Helper()
++	select {
++	case call := <-calls:
++		return call
++	case <-time.After(2 * time.Second):
++		t.Fatal("no Xray probe started")
++		return xrayCall{}
++	}
++}
++func xrayIdle(t *testing.T, owner *XrayObservatory, clock *fakeHealthClock) {
++	t.Helper()
++	waitHealth(t, clock, func() bool {
++		owner.hc.mu.Lock()
++		defer owner.hc.mu.Unlock()
++		return owner.hc.xray.stream.inflight == 0 && clock.ActiveTimers() == 1
++	})
++}
++func TestXrayObserverBasicSerialLatestAndOrder(t *testing.T) {
++	owner, lease, clock, calls := newXrayTest(t, XrayBasic, []C.Proxy{&observerTestProxy{name: "ζ/arbitrary"}, &observerTestProxy{name: "A/東京"}})
++	if err := owner.Activate(); err != nil {
++		t.Fatal(err)
++	}
++	first := xrayNext(t, calls)
++	if first.proxy.Name() != "A/東京" {
++		t.Fatal("basic serial tags are unsorted")
++	}
++	clock.Advance(3 * time.Second)
++	first.release <- true
++	xrayIdle(t, owner, clock)
++	snapshot, _ := lease.Snapshot()
++	if !snapshot[0].Basic || !snapshot[0].Alive || snapshot[0].DelayMillis != 1 || snapshot[0].Statistics.All != 0 {
++		t.Fatalf("basic uses burst window: %+v", snapshot)
++	}
++	clock.Advance(9 * time.Second)
++	if len(calls) != 0 {
++		t.Fatal("interval is not measured after completion")
++	}
++	clock.Advance(time.Second)
++	second := xrayNext(t, calls)
++	if second.proxy.Name() != "ζ/arbitrary" {
++		t.Fatal(second.proxy.Name())
++	}
++	second.release <- false
++	xrayIdle(t, owner, clock)
++	snapshot, _ = lease.Snapshot()
++	if snapshot[1].Alive || snapshot[1].DelayMillis != 99999999 {
++		t.Fatalf("basic failure latest=%+v", snapshot)
++	}
++	clock.Advance(10 * time.Second)
++	again := xrayNext(t, calls)
++	if again.proxy.Name() != "A/東京" {
++		t.Fatal("serial did not wrap")
++	}
++	again.release <- false
++	xrayIdle(t, owner, clock)
++	snapshot, _ = lease.Snapshot()
++	if snapshot[0].Alive {
++		t.Fatal("basic kept old success alive")
++	}
++	_ = lease.Close()
++	if clock.ActiveTimers() != 0 {
++		t.Fatal("basic teardown left timer")
++	}
++	clock.Advance(time.Hour)
++	if len(calls) != 0 {
++		t.Fatal("basic ran after last lease closed")
++	}
++	if _, err := lease.Snapshot(); err == nil {
++		t.Fatal("closed lease reads")
++	}
++}
++func TestXrayObserverBasicConcurrencyWaitsForAll(t *testing.T) {
++	owner, _, clock, calls := newXrayTest(t, XrayBasic, []C.Proxy{&observerTestProxy{name: "one"}, &observerTestProxy{name: "two"}})
++	owner.hc.xray.policy.EnableConcurrency = true
++	if err := owner.Activate(); err != nil {
++		t.Fatal(err)
++	}
++	first, second := xrayNext(t, calls), xrayNext(t, calls)
++	first.release <- true
++	clock.Advance(time.Hour)
++	if len(calls) != 0 {
++		t.Fatal("next basic batch started before all results")
++	}
++	second.release <- true
++	xrayIdle(t, owner, clock)
++	clock.Advance(10 * time.Second)
++	a, b := xrayNext(t, calls), xrayNext(t, calls)
++	a.release <- true
++	b.release <- true
++	xrayIdle(t, owner, clock)
++}
++func TestXrayObserverBurstWarmupAndRoundCancellation(t *testing.T) {
++	owner, lease, clock, calls := newXrayTest(t, XrayBurst, []C.Proxy{&observerTestProxy{name: "opaque"}})
++	if err := owner.Activate(); err != nil {
++		t.Fatal(err)
++	}
++	warm := xrayNext(t, calls)
++	clock.Advance(10 * time.Second)
++	oldA, oldB := xrayNext(t, calls), xrayNext(t, calls)
++	clock.Advance(10 * time.Second)
++	waitHealth(t, clock, func() bool { owner.hc.mu.Lock(); defer owner.hc.mu.Unlock(); return owner.hc.xray.stream.round == 2 })
++	if warm.ctx.Err() != nil || oldA.ctx.Err() != nil || oldB.ctx.Err() != nil {
++		t.Fatal("round swap canceled fired requests or warmup")
++	}
++	warm.release <- true
++	oldA.release <- false
++	oldB.release <- false
++	xrayIdle(t, owner, clock)
++	snapshots, _ := lease.Snapshot()
++	if snapshots[0].Statistics.All != 1 || snapshots[0].Statistics.Fail != 0 {
++		t.Fatalf("warmup or canceled round: %+v", snapshots)
++	}
++	clock.Advance(10 * time.Second)
++	a, b := xrayNext(t, calls), xrayNext(t, calls)
++	a.release <- true
++	b.release <- false
++	xrayIdle(t, owner, clock)
++	snapshots, _ = lease.Snapshot()
++	if !snapshots[0].Alive || snapshots[0].Statistics.All != 2 || snapshots[0].Statistics.Fail != 1 {
++		t.Fatalf("ring population: %+v", snapshots)
++	}
++}
++func TestXrayObserverBurstDoesNotQueueAtLegacyTen(t *testing.T) {
++	var proxies []C.Proxy
++	for i := range 24 {
++		proxies = append(proxies, &observerTestProxy{name: fmt.Sprintf("node/%02d", i)})
++	}
++	owner, lease, clock, calls := newXrayTest(t, XrayBurst, proxies)
++	if err := owner.Activate(); err != nil {
++		t.Fatal(err)
++	}
++	initial := make([]xrayCall, 24)
++	for i := range initial {
++		initial[i] = xrayNext(t, calls)
++	}
++	clock.Advance(10 * time.Second)
++	scheduled := make([]xrayCall, 48)
++	for i := range scheduled {
++		scheduled[i] = xrayNext(t, calls)
++	}
++	owner.hc.mu.Lock()
++	inflight := owner.hc.xray.stream.inflight
++	legacySlots := len(owner.hc.slots)
++	owner.hc.mu.Unlock()
++	if inflight != 72 || legacySlots != 0 {
++		t.Fatalf("queued or borrowed legacy workers: inflight=%d slots=%d", inflight, legacySlots)
++	}
++	_ = lease.Close()
++	for _, call := range append(initial, scheduled...) {
++		if call.ctx.Err() == nil {
++			t.Fatal("inflight survived last lease")
++		}
++	}
++	if clock.ActiveTimers() != 0 {
++		t.Fatal("burst teardown left timer")
++	}
++}
++func TestXrayObserverPolicyDefaultsClampsAndAdmission(t *testing.T) {
++	defaults := XrayObserverPolicy{Measurement: XrayMeasurement{Mode: XrayBurst}, SubjectSelector: []string{""}}
++	p, err := normalizeXrayObserverPolicy(defaults, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if p.Interval != time.Minute || p.Sampling != 10 || p.Measurement.Method != "HEAD" || p.Measurement.Timeout != 5*time.Second || p.Measurement.URL != "https://connectivitycheck.gstatic.com/generate_204" {
++		t.Fatalf("burst defaults: %+v", p)
++	}
++	for _, interval := range []time.Duration{-1, 1, 9 * time.Second} {
++		p := defaults
++		p.Interval = interval
++		p.Sampling = -1
++		p.Measurement.Timeout = -1
++		p, err = normalizeXrayObserverPolicy(p, nil)
++		if err != nil || p.Interval != 10*time.Second || p.Sampling != 10 || p.Measurement.Timeout != 5*time.Second {
++			t.Fatalf("clamp: %+v / %v", p, err)
++		}
++	}
++	basic, err := normalizeXrayObserverPolicy(XrayObserverPolicy{Measurement: XrayMeasurement{Mode: XrayBasic}, SubjectSelector: []string{""}}, nil)
++	if err != nil || basic.Interval != 10*time.Second || basic.Measurement.Method != "GET" || basic.Measurement.Timeout != 5*time.Second || basic.Measurement.URL != "https://www.google.com/generate_204" {
++		t.Fatalf("basic defaults: %+v/%v", basic, err)
++	}
++	for i, change := range []func(*XrayObserverPolicy){
++		func(p *XrayObserverPolicy) { p.Measurement.Mode = "periodic" }, func(p *XrayObserverPolicy) { p.SubjectSelector = nil }, func(p *XrayObserverPolicy) { p.SubjectSelector = []string{"a", "a"} },
++		func(p *XrayObserverPolicy) { p.Sampling = 65 }, func(p *XrayObserverPolicy) { p.Interval = time.Duration(math.MaxInt64) }, func(p *XrayObserverPolicy) { p.Measurement.Method = "POST" }, func(p *XrayObserverPolicy) { p.Measurement.Method = " " },
++		func(p *XrayObserverPolicy) { p.Measurement.Timeout = 6 * time.Minute }, func(p *XrayObserverPolicy) { p.MaxNodes = 257 }, func(p *XrayObserverPolicy) { p.EnableConcurrency = true }, func(p *XrayObserverPolicy) { p.Connectivity = "http://127.0.0.1:1" },
++		func(p *XrayObserverPolicy) {
++			p.Interval = 10 * time.Second
++			p.Sampling = 64
++			p.MaxNodes = 256
++			p.Measurement.Timeout = 5 * time.Minute
++		},
++	} {
++		p := defaults
++		change(&p)
++		if _, err := normalizeXrayObserverPolicy(p, nil); err == nil {
++			t.Errorf("unsupported %d accepted", i)
++		}
++	}
++}
++func TestXrayObserverMembershipSharedLeasesAndRefresh(t *testing.T) {
++	proxy := &observerTestProxy{name: "prefix/a"}
++	sourceHC := NewHealthCheck(nil, "", 5000, 0, false, nil)
++	source, err := NewCompatibleProvider("source", []C.Proxy{proxy}, sourceHC)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer source.Close()
++	policy := XrayObserverPolicy{Measurement: XrayMeasurement{Mode: XrayBasic, URL: "http://127.0.0.1:1"}, SubjectSelector: []string{"prefix/", "other/"}, MaxNodes: 4}
++	owner, err := NewXrayObservatory(policy, nil, []P.ProxyProvider{source}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer owner.Close()
++	clock := newFakeHealthClock()
++	owner.hc.clock = clock
++	owner.hc.xray.stream.cancel()
++	owner.hc.resetXrayStream(owner.hc.xray)
++	var measurements atomic.Int32
++	started := make(chan C.Proxy, 8)
++	owner.hc.xray.measure = func(ctx context.Context, _ XrayMeasurement, p C.Proxy) (time.Duration, error) {
++		measurements.Add(1)
++		started <- p
++		<-ctx.Done()
++		return 0, ctx.Err()
++	}
++	one, _ := owner.Acquire()
++	two, _ := owner.Acquire()
++	if err := owner.Activate(); err != nil {
++		t.Fatal(err)
++	}
++	if <-started != proxy {
++		t.Fatal("source identity lost")
++	}
++	if measurements.Load() != 1 {
++		t.Fatal("shared leases duplicated probes")
++	}
++	_ = one.Close()
++	if _, err := one.Snapshot(); err == nil {
++		t.Fatal("closed lease still reads")
++	}
++	next := &observerTestProxy{name: "prefix/a"}
++	source.setProxies([]C.Proxy{next, &observerTestProxy{name: "excluded"}})
++	if <-started != next {
++		t.Fatal("refresh did not use new proxy instance")
++	}
++	snapshots, err := two.Snapshot()
++	if err != nil || len(snapshots) != 1 || snapshots[0].Proxy != next || snapshots[0].Alive {
++		t.Fatalf("stale generation %+v/%v", snapshots, err)
++	}
++	source.setProxies([]C.Proxy{&observerTestProxy{name: "unselected"}})
++	snapshots, err = two.Snapshot()
++	if err != nil || len(snapshots) != 0 {
++		t.Fatalf("removed history retained: %+v/%v", snapshots, err)
++	}
++	_ = two.Close()
++	source.updateMutex.Lock()
++	subscriptions := len(source.xraySubscribers)
++	source.updateMutex.Unlock()
++	if subscriptions != 0 || clock.ActiveTimers() != 0 {
++		t.Fatal("last lease retained source subscription or timer")
++	}
++}
++func TestXrayObserverConcurrentRefreshSnapshotAndClose(t *testing.T) {
++	p := &observerTestProxy{name: "any"}
++	source, _ := NewCompatibleProvider("source", []C.Proxy{p}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++	defer source.Close()
++	owner, err := NewXrayObservatory(XrayObserverPolicy{Measurement: XrayMeasurement{Mode: XrayBurst, URL: "http://127.0.0.1:1"}, SubjectSelector: []string{""}, MaxNodes: 4}, nil, []P.ProxyProvider{source}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	started := make(chan struct{}, 64)
++	owner.hc.xray.measure = func(ctx context.Context, _ XrayMeasurement, _ C.Proxy) (time.Duration, error) {
++		started <- struct{}{}
++		<-ctx.Done()
++		return 0, ctx.Err()
++	}
++	lease, _ := owner.Acquire()
++	if err = owner.Activate(); err != nil {
++		t.Fatal(err)
++	}
++	<-started
++	var wg sync.WaitGroup
++	for worker := range 3 {
++		wg.Add(1)
++		go func(worker int) {
++			defer wg.Done()
++			for range 30 {
++				if worker == 0 {
++					source.setProxies([]C.Proxy{&observerTestProxy{name: "any"}})
++				} else {
++					_, _ = lease.Snapshot()
++				}
++			}
++		}(worker)
++	}
++	wg.Add(1)
++	go func() { defer wg.Done(); _ = lease.Close(); _ = owner.Close() }()
++	wg.Wait()
++	_ = owner.Close()
++	source.updateMutex.Lock()
++	subscriptions := len(source.xraySubscribers)
++	source.updateMutex.Unlock()
++	if subscriptions != 0 {
++		t.Fatal("refresh/close leaked subscription")
++	}
++}
++
++func TestXrayObserverConstructorDuringRefresh(t *testing.T) {
++	source, _ := NewCompatibleProvider("source", []C.Proxy{&observerTestProxy{name: "any"}}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++	defer source.Close()
++	stop := make(chan struct{})
++	finished := make(chan struct{})
++	go func() {
++		defer close(finished)
++		for {
++			select {
++			case <-stop:
++				return
++			default:
++				source.setProxies([]C.Proxy{&observerTestProxy{name: "any"}})
++			}
++		}
++	}()
++	defer func() { close(stop); <-finished }()
++	policy := XrayObserverPolicy{Measurement: XrayMeasurement{Mode: XrayBasic, URL: "http://127.0.0.1:1"}, SubjectSelector: []string{""}, MaxNodes: 4}
++	for range 100 {
++		owner, err := NewXrayObservatory(policy, nil, []P.ProxyProvider{source}, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err = owner.Close(); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
+diff --git a/adapter/provider/xray_policy.go b/adapter/provider/xray_policy.go
+new file mode 100644
+index 0000000..8dbc562
+--- /dev/null
++++ b/adapter/provider/xray_policy.go
+@@ -0,0 +1,135 @@
++package provider
++
++import (
++	"context"
++	"fmt"
++	"net"
++	"strings"
++	"time"
++)
++
++const (
++	XrayMaxObservatories = 4
++	XrayMaxNodes         = 256
++	XrayMaxPrefixes      = 64
++	XrayMaxSampling      = 64
++	XrayMaxRequests      = 8192
++	XrayMaxSampleSlots   = 65536
++)
++
++// XrayConnectivityRoute must be supplied by the owner which actually protects
++// sockets from VPN/TProxy capture. No net.Dialer/DIRECT fallback exists here.
++// The application has no such integration yet; public configs cannot opt in.
++type XrayConnectivityRoute interface {
++	DialContext(context.Context, string, string) (net.Conn, error)
++}
++
++type XrayObserverPolicy struct {
++	Measurement       XrayMeasurement
++	SubjectSelector   []string
++	Interval          time.Duration
++	Sampling          int
++	EnableConcurrency bool
++	Connectivity      string
++	MaxNodes          int
++}
++
++func normalizeXrayObserverPolicy(p XrayObserverPolicy, route XrayConnectivityRoute) (XrayObserverPolicy, error) {
++	var err error
++	p.Measurement, err = normalizeXrayMeasurement(p.Measurement)
++	if err != nil {
++		return p, err
++	}
++	if p.MaxNodes == 0 {
++		p.MaxNodes = XrayMaxNodes
++	}
++	if p.MaxNodes < 1 || p.MaxNodes > XrayMaxNodes {
++		return p, fmt.Errorf("xray observatory: max-nodes must be in 1..%d", XrayMaxNodes)
++	}
++	if len(p.SubjectSelector) == 0 || len(p.SubjectSelector) > XrayMaxPrefixes {
++		return p, fmt.Errorf("xray observatory: subject-selector needs 1..%d prefixes", XrayMaxPrefixes)
++	}
++	p.SubjectSelector = append([]string(nil), p.SubjectSelector...)
++	seen := map[string]bool{}
++	for _, prefix := range p.SubjectSelector {
++		if len(prefix) > 256 || seen[prefix] {
++			return p, fmt.Errorf("xray observatory: duplicate or oversized subject prefix")
++		}
++		seen[prefix] = true
++	}
++	switch p.Measurement.Mode {
++	case XrayBasic:
++		if p.Interval == 0 {
++			p.Interval = 10 * time.Second
++		}
++		if p.Sampling != 0 || p.Connectivity != "" {
++			return p, fmt.Errorf("xray observatory: basic has no sampling/connectivity")
++		}
++	case XrayBurst:
++		if p.EnableConcurrency {
++			return p, fmt.Errorf("xray observatory: enable-concurrency belongs to basic only")
++		}
++		if p.Interval == 0 {
++			p.Interval = time.Minute
++		} else if p.Interval < 10*time.Second {
++			p.Interval = 10 * time.Second
++		}
++		if p.Sampling <= 0 {
++			p.Sampling = 10
++		}
++		if p.Sampling > XrayMaxSampling {
++			return p, fmt.Errorf("xray observatory: sampling exceeds %d", XrayMaxSampling)
++		}
++		if _, err = leastLoadValidity(p.Interval, p.Sampling); err != nil {
++			return p, err
++		}
++		p.Connectivity = strings.TrimSpace(p.Connectivity)
++		if p.Connectivity != "" {
++			if route == nil {
++				return p, fmt.Errorf("xray observatory: connectivity requires an installed socket routing/protect hook; client integration is gated")
++			}
++			if _, err = normalizeXrayMeasurement(XrayMeasurement{Mode: XrayBurst, URL: p.Connectivity, Method: p.Measurement.Method, Timeout: p.Measurement.Timeout}); err != nil {
++				return p, err
++			}
++		}
++	}
++	if p.Interval <= 0 || p.Interval > time.Hour {
++		return p, fmt.Errorf("xray observatory: interval must be positive and at most 1h after defaults/clamps")
++	}
++	if xrayRequestReservation(p) > XrayMaxRequests {
++		return p, fmt.Errorf("xray observatory: request reservation exceeds %d; reduce max-nodes/sampling/timeout", XrayMaxRequests)
++	}
++	return p, nil
++}
++
++func xrayRequestReservation(p XrayObserverPolicy) int {
++	if p.Measurement.Mode == XrayBasic {
++		if p.EnableConcurrency {
++			return p.MaxNodes
++		}
++		return 1
++	}
++	period := p.Interval * time.Duration(p.Sampling)
++	lifetime := p.Measurement.Timeout
++	if p.Connectivity != "" {
++		lifetime *= 2
++	}
++	// Include both edges of the lifetime plus a completion/collector turn. Pending
++	// jitter timers do not consume requests; warmup is independent of round swaps.
++	rounds := int((lifetime+period-1)/period) + 2
++	return p.MaxNodes * (1 + p.Sampling*rounds)
++}
++
++func xrayPrefixMatch(tag string, prefixes []string) bool {
++	for _, prefix := range prefixes {
++		if strings.HasPrefix(tag, prefix) {
++			return true
++		}
++	}
++	return false
++}
++
++func ValidateXrayObserverPolicy(p XrayObserverPolicy, route XrayConnectivityRoute) error {
++	_, err := normalizeXrayObserverPolicy(p, route)
++	return err
++}
+diff --git a/adapter/provider/xray_registry.go b/adapter/provider/xray_registry.go
+new file mode 100644
+index 0000000..31c319f
+--- /dev/null
++++ b/adapter/provider/xray_registry.go
+@@ -0,0 +1,110 @@
++package provider
++
++import (
++	"encoding/json"
++	"fmt"
++	"sort"
++	"strings"
++
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++const XrayProviderPrefix = "__mihomet_xray_observatory/"
++
++type XrayObservatoryRegistry struct{ observers map[string]*XrayObservatory }
++
++func NewXrayObservatoryRegistry(policies map[string]XrayObserverPolicy, static []C.Proxy, sources []P.ProxyProvider, route XrayConnectivityRoute) (*XrayObservatoryRegistry, error) {
++	if len(policies) > XrayMaxObservatories {
++		return nil, fmt.Errorf("xray observatory: at most %d declarations", XrayMaxObservatories)
++	}
++	// Reserve the declared maximum membership before subscribing or starting work.
++	requests, slots := 0, 0
++	normalized := make(map[string]XrayObserverPolicy, len(policies))
++	for name, policy := range policies {
++		if len(name) == 0 || len(name) > 128 || strings.TrimSpace(name) != name {
++			return nil, fmt.Errorf("xray observatory: invalid declaration name")
++		}
++		p, err := normalizeXrayObserverPolicy(policy, route)
++		if err != nil {
++			return nil, err
++		}
++		requests += xrayRequestReservation(p)
++		slots += p.MaxNodes * max(p.Sampling, 1)
++		normalized[name] = p
++	}
++	if requests > XrayMaxRequests || slots > XrayMaxSampleSlots {
++		return nil, fmt.Errorf("xray observatory: per-config request/sample reservation exceeded")
++	}
++	registry := &XrayObservatoryRegistry{observers: map[string]*XrayObservatory{}}
++	for name, policy := range normalized {
++		observer, err := NewXrayObservatory(policy, static, sources, route)
++		if err != nil {
++			_ = registry.Close()
++			return nil, err
++		}
++		registry.observers[name] = observer
++	}
++	return registry, nil
++}
++func (r *XrayObservatoryRegistry) Acquire(name string) (*XrayObservationLease, error) {
++	if r == nil || r.observers[name] == nil {
++		return nil, fmt.Errorf("least-load: named observatory does not exist")
++	}
++	return r.observers[name].Acquire()
++}
++func (r *XrayObservatoryRegistry) CheckUsed() error {
++	for _, observer := range r.observers {
++		observer.mu.Lock()
++		used := observer.refs > 0 && !observer.closed
++		observer.mu.Unlock()
++		if !used {
++			return fmt.Errorf("xray observatory: unused declaration")
++		}
++	}
++	return nil
++}
++func (r *XrayObservatoryRegistry) Providers() map[string]P.ProxyProvider {
++	providers := map[string]P.ProxyProvider{}
++	for name, observer := range r.observers {
++		name = XrayProviderPrefix + name
++		providers[name] = &xrayObservationProvider{baseProvider: baseProvider{name: name, healthCheck: observer.hc}, observer: observer}
++	}
++	return providers
++}
++func (r *XrayObservatoryRegistry) Close() error {
++	if r != nil {
++		for _, observer := range r.observers {
++			_ = observer.Close()
++		}
++	}
++	return nil
++}
++
++// It joins the existing executor loadProvider/retirement lifecycle. It is added
++// after group parsing and excluded from include-all/provider source selection.
++type xrayObservationProvider struct {
++	baseProvider
++	observer *XrayObservatory
++}
++
++func (p *xrayObservationProvider) Initial() error             { return p.observer.Activate() }
++func (p *xrayObservationProvider) Close() error               { return p.observer.Close() }
++func (p *xrayObservationProvider) VehicleType() P.VehicleType { return P.Compatible }
++func (p *xrayObservationProvider) Update() error              { return nil }
++func (p *xrayObservationProvider) Touch()                     {}
++func (p *xrayObservationProvider) HealthCheck()               {}
++func (p *xrayObservationProvider) RegisterHealthCheckTask(string, utils.IntRanges[uint16], string, uint) {
++}
++func (p *xrayObservationProvider) Proxies() []C.Proxy {
++	p.observer.hc.mu.Lock()
++	defer p.observer.hc.mu.Unlock()
++	return append([]C.Proxy(nil), p.observer.hc.proxies...)
++}
++func (p *xrayObservationProvider) Count() int { return len(p.Proxies()) }
++func (p *xrayObservationProvider) MarshalJSON() ([]byte, error) {
++	proxies := p.Proxies()
++	sort.Slice(proxies, func(i, j int) bool { return proxies[i].Name() < proxies[j].Name() })
++	return json.Marshal(providerForApi{Name: p.Name(), Type: p.Type().String(), VehicleType: p.VehicleType().String(), Proxies: proxies})
++}
+diff --git a/adapter/provider/xray_schedule.go b/adapter/provider/xray_schedule.go
+new file mode 100644
+index 0000000..7d11c10
+--- /dev/null
++++ b/adapter/provider/xray_schedule.go
+@@ -0,0 +1,197 @@
++package provider
++
++import (
++	"context"
++	"fmt"
++	"sort"
++	"sync"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type xrayNode struct {
++	proxy  C.Proxy
++	window leastLoadWindow
++	alive  bool
++	delay  int64
++}
++
++type xrayEvent struct {
++	at   time.Time
++	node int
++	warm bool
++}
++type xrayStream struct {
++	ctx          context.Context
++	cancel       context.CancelFunc
++	wg           sync.WaitGroup
++	generation   uint64
++	nodes        []xrayNode
++	events       []xrayEvent
++	nextRound    time.Time
++	round        uint64
++	inflight     int
++	basicRunning int
++	basicIndex   int
++	basicWake    time.Time
++}
++type xrayObserverState struct {
++	policy       XrayObserverPolicy
++	route        XrayConnectivityRoute
++	stream       *xrayStream
++	err          error
++	measure      func(context.Context, XrayMeasurement, C.Proxy) (time.Duration, error)
++	connectivity func(context.Context, XrayMeasurement, XrayConnectivityRoute) (time.Duration, error)
++}
++
++func (hc *HealthCheck) resetXrayStream(state *xrayObserverState) {
++	ctx, cancel := context.WithCancel(hc.ctx)
++	stream := &xrayStream{ctx: ctx, cancel: cancel, generation: hc.generation, nextRound: hc.clock.Now(), basicWake: hc.clock.Now()}
++	state.stream = stream
++	state.err = nil
++	if len(hc.proxies) > state.policy.MaxNodes {
++		state.err = fmt.Errorf("xray observatory: membership exceeds max-nodes %d", state.policy.MaxNodes)
++		cancel()
++		return
++	}
++	proxies := append([]C.Proxy(nil), hc.proxies...)
++	sort.Slice(proxies, func(i, j int) bool { return proxies[i].Name() < proxies[j].Name() })
++	names := map[string]bool{}
++	for _, proxy := range proxies {
++		if proxy == nil || names[proxy.Name()] {
++			state.err = fmt.Errorf("xray observatory: nil/ambiguous subject identity")
++			stream.nodes = nil
++			cancel()
++			return
++		}
++		names[proxy.Name()] = true
++		node := xrayNode{proxy: proxy, delay: 99999999}
++		if state.policy.Measurement.Mode == XrayBurst {
++			validity, _ := leastLoadValidity(state.policy.Interval, state.policy.Sampling)
++			node.window = leastLoadWindow{samples: make([]leastLoadSample, state.policy.Sampling), validity: validity}
++		}
++		stream.nodes = append(stream.nodes, node)
++	}
++}
++
++func (hc *HealthCheck) scheduleXray(now time.Time, deadline *time.Time) {
++	state := hc.xray
++	if state == nil || state.err != nil || state.stream.ctx.Err() != nil {
++		return
++	}
++	stream, p := state.stream, state.policy
++	if p.Measurement.Mode == XrayBasic {
++		if stream.basicRunning > 0 {
++			return
++		}
++		if now.Before(stream.basicWake) {
++			setHealthDeadline(deadline, stream.basicWake)
++			return
++		}
++		if len(stream.nodes) == 0 {
++			stream.basicWake = now.Add(p.Interval)
++			setHealthDeadline(deadline, stream.basicWake)
++			return
++		}
++		if p.EnableConcurrency {
++			for index := range stream.nodes {
++				hc.launchXray(state, stream, index, 0, false)
++			}
++		} else {
++			if stream.basicIndex >= len(stream.nodes) {
++				stream.basicIndex = 0
++			}
++			hc.launchXray(state, stream, stream.basicIndex, 0, false)
++			stream.basicIndex++
++		}
++		return
++	}
++	period := p.Interval * time.Duration(p.Sampling)
++	if !now.Before(stream.nextRound) {
++		initial := stream.round == 0
++		stream.round++
++		stream.events = nil // Drop old pending timers; fired work keeps its own lifetime.
++		for node := range stream.nodes {
++			if initial {
++				stream.events = append(stream.events, xrayEvent{now, node, true})
++			}
++			for range p.Sampling {
++				stream.events = append(stream.events, xrayEvent{now.Add(hc.jitter(period)), node, false})
++			}
++		}
++		sort.SliceStable(stream.events, func(i, j int) bool { return stream.events[i].at.Before(stream.events[j].at) })
++		if initial {
++			stream.nextRound = now.Add(period)
++		} else {
++			stream.nextRound = now.Add(period - now.Sub(stream.nextRound)%period)
++		}
++	}
++	for len(stream.events) > 0 && !stream.events[0].at.After(now) {
++		event := stream.events[0]
++		stream.events = stream.events[1:]
++		hc.launchXray(state, stream, event.node, stream.round, event.warm)
++		if state.err != nil {
++			return
++		}
++	}
++	setHealthDeadline(deadline, stream.nextRound)
++	if len(stream.events) > 0 {
++		setHealthDeadline(deadline, stream.events[0].at)
++	}
++}
++
++func (hc *HealthCheck) launchXray(state *xrayObserverState, stream *xrayStream, index int, round uint64, warm bool) {
++	if stream.inflight >= xrayRequestReservation(state.policy) {
++		state.err = fmt.Errorf("xray observatory: request lifetime invariant exceeded; no cadence queue is permitted")
++		stream.cancel()
++		return
++	}
++	stream.inflight++
++	if state.policy.Measurement.Mode == XrayBasic {
++		stream.basicRunning++
++	}
++	node := stream.nodes[index]
++	hc.wg.Add(1)
++	stream.wg.Add(1)
++	go func() {
++		defer hc.wg.Done()
++		defer stream.wg.Done()
++		// Client.Timeout starts at Do, as in Xray; construction/header work is
++		// outside that deadline. The owned transport separately bounds/joins dials.
++		ctx := stream.ctx
++		rtt, err := state.measure(ctx, state.policy.Measurement, node.proxy)
++		networkGood := true
++		if err != nil && stream.ctx.Err() == nil && state.policy.Connectivity != "" {
++			connectivity := state.policy.Measurement
++			connectivity.URL = state.policy.Connectivity
++			_, connectErr := state.connectivity(ctx, connectivity, state.route)
++			networkGood = connectErr == nil
++		}
++		hc.mu.Lock()
++		stream.inflight--
++		if state.policy.Measurement.Mode == XrayBasic {
++			stream.basicRunning--
++			if stream.basicRunning == 0 {
++				stream.basicWake = hc.clock.Now().Add(state.policy.Interval)
++			}
++		}
++		if !hc.closed && hc.xray == state && state.stream == stream && stream.ctx.Err() == nil {
++			if state.policy.Measurement.Mode == XrayBasic {
++				stream.nodes[index].alive = err == nil
++				stream.nodes[index].delay = 99999999
++				if err == nil {
++					stream.nodes[index].delay = rtt.Milliseconds()
++				}
++			} else if (warm || round == stream.round) && networkGood {
++				if err != nil {
++					stream.nodes[index].window.put(hc.clock.Now(), 0, true)
++				} else if rtt > 0 {
++					stream.nodes[index].window.put(hc.clock.Now(), rtt, false)
++				}
++			}
++		}
++		hc.mu.Unlock()
++		hc.notify()
++	}()
++}
+diff --git a/config/config.go b/config/config.go
+index 076080b..2c75e37 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -403,6 +403,7 @@ type RawTLS struct {
+ }
+ 
+ type RawConfig struct {
++	XrayObservatories             yamlv3.Node             `yaml:"xray-observatories" json:"-"`
+ 	RequiredCapabilities          yamlv3.Node             `yaml:"required-capabilities" json:"-"`
+ 	Port                          int                     `yaml:"port" json:"port"`
+ 	SocksPort                     int                     `yaml:"socks-port" json:"socks-port"`
+@@ -907,6 +908,16 @@ func parseProxies(cfg *RawConfig, budgets ...*outboundgroup.LeastLoadBudget) (pr
+ 	if len(budgets) > 0 {
+ 		budget = budgets[0]
+ 	}
++	xrayPolicies, err := parseXrayObservatories(cfg.XrayObservatories)
++	if err != nil {
++		return nil, nil, err
++	}
++	var xrayRegistry *provider.XrayObservatoryRegistry
++	defer func() {
++		if !succeeded && xrayRegistry != nil {
++			_ = xrayRegistry.Close()
++		}
++	}()
+ 	proxiesConfig := cfg.Proxy
+ 	groupsConfig := cfg.ProxyGroup
+ 	providersConfig := cfg.ProxyProvider
+@@ -963,7 +974,7 @@ func parseProxies(cfg *RawConfig, budgets ...*outboundgroup.LeastLoadBudget) (pr
+ 	var AllProviders []string
+ 	// parse and initial providers
+ 	for name, mapping := range providersConfig {
+-		if name == provider.ReservedName {
++		if name == provider.ReservedName || strings.HasPrefix(name, provider.XrayProviderPrefix) {
+ 			return nil, nil, fmt.Errorf("can not defined a provider called `%s`", provider.ReservedName)
+ 		}
+ 
+@@ -979,6 +990,26 @@ func parseProxies(cfg *RawConfig, budgets ...*outboundgroup.LeastLoadBudget) (pr
+ 	slices.Sort(AllProxies)
+ 	slices.Sort(AllProviders)
+ 
++	if len(xrayPolicies) > 0 {
++		static := make([]C.Proxy, 0, len(AllProxies))
++		for _, name := range AllProxies {
++			static = append(static, proxies[name])
++		}
++		// Builtins have explicit stable tags too, but PASS/COMPATIBLE are not
++		// dispatcher endpoints and must never become implicit outbound routes.
++		static = append(static, proxies["DIRECT"], proxies["REJECT"], proxies["REJECT-DROP"])
++		sources := make([]P.ProxyProvider, 0, len(AllProviders))
++		for _, name := range AllProviders {
++			sources = append(sources, providersMap[name])
++		}
++		xrayRegistry, err = provider.NewXrayObservatoryRegistry(xrayPolicies, static, sources, nil)
++		if err != nil {
++			return nil, nil, err
++		}
++		if err = budget.BindXrayObservatories(xrayRegistry); err != nil {
++			return nil, nil, err
++		}
++	}
+ 	// parse proxy group
+ 	for idx, mapping := range groupsConfig {
+ 		group, err := outboundgroup.ParseProxyGroup(mapping, proxies, providersMap, AllProxies, AllProviders, budget)
+@@ -1025,6 +1056,17 @@ func parseProxies(cfg *RawConfig, budgets ...*outboundgroup.LeastLoadBudget) (pr
+ 		return nil, nil, err
+ 	}
+ 
++	if xrayRegistry != nil {
++		if err = xrayRegistry.CheckUsed(); err != nil {
++			return nil, nil, err
++		}
++		for name, pd := range xrayRegistry.Providers() {
++			if _, exists := providersMap[name]; exists {
++				return nil, nil, fmt.Errorf("xray observatory: reserved provider collision")
++			}
++			providersMap[name] = pd
++		}
++	}
+ 	succeeded = true
+ 	return proxies, providersMap, nil
+ }
+diff --git a/config/xray_observatories.go b/config/xray_observatories.go
+new file mode 100644
+index 0000000..576cb81
+--- /dev/null
++++ b/config/xray_observatories.go
+@@ -0,0 +1,174 @@
++package config
++
++import (
++	"bytes"
++	"encoding/json"
++	"fmt"
++	"strconv"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter/provider"
++	yamlv3 "go.yaml.in/yaml/v3"
++)
++
++type xrayDuration time.Duration
++
++func (d *xrayDuration) UnmarshalJSON(raw []byte) error {
++	var text string
++	if err := json.Unmarshal(raw, &text); err != nil {
++		return fmt.Errorf("xray observatory: duration must be a string")
++	}
++	parsed, err := time.ParseDuration(text)
++	if err != nil {
++		return err
++	}
++	*d = xrayDuration(parsed)
++	return nil
++}
++
++type xrayObserverConfig struct {
++	Mode              string       `json:"mode"`
++	SubjectSelector   []string     `json:"subject-selector"`
++	ProbeURL          string       `json:"probe-url"`
++	ProbeInterval     xrayDuration `json:"probe-interval"`
++	EnableConcurrency bool         `json:"enable-concurrency"`
++	MaxNodes          int          `json:"max-nodes"`
++	Ping              *struct {
++		Destination  string       `json:"destination"`
++		Connectivity string       `json:"connectivity"`
++		Interval     xrayDuration `json:"interval"`
++		Sampling     int          `json:"sampling"`
++		Timeout      xrayDuration `json:"timeout"`
++		Method       string       `json:"http-method"`
++	} `json:"ping-config"`
++}
++
++// Shape validation precedes indexing/decoding, including programmatic raw Nodes.
++// Only this opt-in subtree is strict; ordinary legacy YAML keeps its behavior.
++func xrayStrictNode(node *yamlv3.Node, depth int) (any, error) {
++	if node == nil || depth > 8 || node.Anchor != "" || node.Alias != nil {
++		return nil, fmt.Errorf("xray observatory: invalid node shape/depth")
++	}
++	switch node.Kind {
++	case yamlv3.MappingNode:
++		if len(node.Content)%2 != 0 || len(node.Content) > 128 {
++			return nil, fmt.Errorf("xray observatory: invalid mapping shape/size")
++		}
++		out := map[string]any{}
++		for i := 0; i < len(node.Content); i += 2 {
++			key := node.Content[i]
++			if key == nil || key.Kind != yamlv3.ScalarNode || key.Tag != "!!str" || len(key.Content) != 0 || key.Alias != nil || key.Anchor != "" {
++				return nil, fmt.Errorf("xray observatory: invalid mapping key")
++			}
++			if _, exists := out[key.Value]; exists {
++				return nil, fmt.Errorf("xray observatory: duplicate field")
++			}
++			value, err := xrayStrictNode(node.Content[i+1], depth+1)
++			if err != nil {
++				return nil, err
++			}
++			out[key.Value] = value
++		}
++		return out, nil
++	case yamlv3.SequenceNode:
++		if len(node.Content) > 64 {
++			return nil, fmt.Errorf("xray observatory: sequence limit exceeded")
++		}
++		out := make([]any, 0, len(node.Content))
++		for _, child := range node.Content {
++			v, err := xrayStrictNode(child, depth+1)
++			if err != nil {
++				return nil, err
++			}
++			out = append(out, v)
++		}
++		return out, nil
++	case yamlv3.ScalarNode:
++		if len(node.Content) != 0 || len(node.Value) > 2048 {
++			return nil, fmt.Errorf("xray observatory: invalid scalar")
++		}
++		switch node.Tag {
++		case "!!str":
++			return node.Value, nil
++		case "!!bool":
++			if node.Value != "true" && node.Value != "false" {
++				break
++			}
++			return node.Value == "true", nil
++		case "!!int":
++			v, err := strconv.ParseInt(node.Value, 10, 64)
++			if err == nil {
++				return v, nil
++			}
++		}
++	}
++	return nil, fmt.Errorf("xray observatory: unsupported YAML node/tag")
++}
++
++func parseXrayObservatories(raw yamlv3.Node) (map[string]provider.XrayObserverPolicy, error) {
++	if raw.IsZero() {
++		return nil, nil
++	}
++	if raw.Kind == 0 {
++		return nil, fmt.Errorf("xray observatory: invalid zero-kind node")
++	}
++	value, err := xrayStrictNode(&raw, 0)
++	if err != nil {
++		return nil, err
++	}
++	entries, ok := value.(map[string]any)
++	if !ok || len(entries) == 0 || len(entries) > provider.XrayMaxObservatories {
++		return nil, fmt.Errorf("xray observatory: declarations map required (1..4)")
++	}
++	policies := map[string]provider.XrayObserverPolicy{}
++	for name, entry := range entries {
++		fields, ok := entry.(map[string]any)
++		if !ok {
++			return nil, fmt.Errorf("xray observatory: declaration must be a mapping")
++		}
++		data, err := json.Marshal(fields)
++		if err != nil {
++			return nil, err
++		}
++		var cfg xrayObserverConfig
++		decoder := json.NewDecoder(bytes.NewReader(data))
++		decoder.DisallowUnknownFields()
++		if err = decoder.Decode(&cfg); err != nil {
++			return nil, fmt.Errorf("xray observatory: invalid declaration: %w", err)
++		}
++		p := provider.XrayObserverPolicy{SubjectSelector: cfg.SubjectSelector, MaxNodes: cfg.MaxNodes}
++		switch cfg.Mode {
++		case "basic":
++			if cfg.Ping != nil {
++				return nil, fmt.Errorf("xray observatory: basic does not accept ping-config")
++			}
++			p.Measurement = provider.XrayMeasurement{Mode: provider.XrayBasic, URL: cfg.ProbeURL}
++			p.Interval = time.Duration(cfg.ProbeInterval)
++			p.EnableConcurrency = cfg.EnableConcurrency
++		case "burst":
++			if _, ok := fields["probe-url"]; ok {
++				return nil, fmt.Errorf("xray observatory: burst does not accept probe-url")
++			}
++			if _, ok := fields["probe-interval"]; ok {
++				return nil, fmt.Errorf("xray observatory: burst does not accept probe-interval")
++			}
++			if _, ok := fields["enable-concurrency"]; ok {
++				return nil, fmt.Errorf("xray observatory: burst does not accept enable-concurrency")
++			}
++			if cfg.Ping == nil {
++				return nil, fmt.Errorf("xray observatory: burst requires ping-config (an empty mapping selects Xray defaults)")
++			}
++			p.Measurement = provider.XrayMeasurement{Mode: provider.XrayBurst, URL: cfg.Ping.Destination, Method: cfg.Ping.Method, Timeout: time.Duration(cfg.Ping.Timeout)}
++			p.Interval = time.Duration(cfg.Ping.Interval)
++			p.Sampling = cfg.Ping.Sampling
++			p.Connectivity = cfg.Ping.Connectivity
++		default:
++			return nil, fmt.Errorf("xray observatory: mode must be basic or burst")
++		}
++		if err := provider.ValidateXrayObserverPolicy(p, nil); err != nil {
++			return nil, err
++		}
++		policies[name] = p
++	}
++	return policies, nil
++}
+diff --git a/config/xray_observatories_test.go b/config/xray_observatories_test.go
+new file mode 100644
+index 0000000..eb7037e
+--- /dev/null
++++ b/config/xray_observatories_test.go
+@@ -0,0 +1,91 @@
++package config
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter/provider"
++	C "github.com/metacubex/mihomo/constant"
++	yamlv3 "go.yaml.in/yaml/v3"
++)
++
++func xrayNodeFor(t *testing.T, source string) yamlv3.Node {
++	t.Helper()
++	var node yamlv3.Node
++	if err := yamlv3.Unmarshal([]byte(source), &node); err != nil {
++		t.Fatal(err)
++	}
++	return *node.Content[0]
++}
++func TestXrayNativeConfigStrictDefaultsAndShapes(t *testing.T) {
++	for _, mode := range []string{"basic", "burst"} {
++		text := "named:\n  mode: " + mode + "\n  subject-selector: [opaque/, other/]\n  max-nodes: 8\n"
++		if mode == "burst" {
++			text += "  ping-config: {}\n"
++		}
++		policies, err := parseXrayObservatories(xrayNodeFor(t, text))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if len(policies) != 1 || policies["named"].Measurement.Mode != "xray-"+mode {
++			t.Fatal(policies)
++		}
++	}
++	for i, text := range []string{
++		"[]", "{}", "null", "named: null", "named: {mode: basic, subject-selector: null}", "named: {mode: burst, subject-selector: [a]}",
++		"named: {mode: basic, subject-selector: [a], ping-config: {}}", "named: {mode: burst, subject-selector: [a], ping-config: {}, enable-concurrency: false}",
++		"named: {mode: burst, subject-selector: [a], ping-config: {}, probe-url: ''}", "named: {mode: basic, subject-selector: [a], unknown: true}",
++		"named: {mode: basic, subject-selector: [a], max-nodes: 1.0}", "named: {mode: basic, subject-selector: [a], enable-concurrency: 'true'}",
++		"named: {mode: basic, subject-selector: [a], probe-interval: 10}", "named: {mode: basic, subject-selector: [a], max-nodes: 2, max-nodes: 3}",
++		"named: {mode: burst, subject-selector: [a], ping-config: {connectivity: 'http://127.0.0.1:1'}}",
++		"named: {mode: burst, subject-selector: [a], ping-config: {http-method: POST}}", "named: &alias {mode: basic, subject-selector: [a]}",
++	} {
++		if _, err := parseXrayObservatories(xrayNodeFor(t, text)); err == nil {
++			t.Errorf("invalid YAML case %d accepted", i)
++		}
++	}
++	for _, node := range []yamlv3.Node{
++		{Kind: yamlv3.MappingNode, Content: []*yamlv3.Node{nil}},
++		{Kind: yamlv3.MappingNode, Content: []*yamlv3.Node{{Kind: yamlv3.ScalarNode, Tag: "!!str", Value: "named"}, nil}},
++		{Kind: yamlv3.MappingNode, Content: []*yamlv3.Node{nil, {Kind: yamlv3.MappingNode}}},
++		{Value: "malformed zero kind"},
++	} {
++		if _, err := parseXrayObservatories(node); err == nil {
++			t.Fatal("programmatic malformed shape accepted")
++		}
++	}
++}
++func TestXrayNativeParsedConfigOwnershipAndNoProbeOnParse(t *testing.T) {
++	raw := DefaultRawConfig()
++	raw.XrayObservatories = xrayNodeFor(t, "named: {mode: basic, subject-selector: [arbitrary/], max-nodes: 8, probe-url: 'http://127.0.0.1:1'}")
++	raw.Proxy = []map[string]any{{"name": "arbitrary/東京", "type": "direct"}, {"name": "backup", "type": "direct"}}
++	raw.ProxyGroup = []map[string]any{
++		{"name": "choose/a", "type": "load-balance", "strategy": "least-load", "least-load": map[string]any{"observatory": "named", "selector": []string{"arbitrary/"}}, "fallback": "later"},
++		{"name": "choose/b", "type": "load-balance", "strategy": "least-load", "least-load": map[string]any{"observatory": "named", "selector": []string{"arbitrary/", "overlap/"}}},
++		{"name": "later", "type": "select", "proxies": []string{"backup"}},
++	}
++	proxies, providers, err := parseProxies(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer closeProxyResources(proxies, providers)
++	if len(providers) != 3 || providers[provider.XrayProviderPrefix+"named"] == nil {
++		t.Fatalf("unowned observatory: %v", providers)
++	}
++	if len(proxies["choose/a"].Adapter().(interface{ Proxies() []C.Proxy }).Proxies()) != 1 {
++		t.Fatal("subject/selector membership missing")
++	}
++	// The internal provider is absent from include-all inputs and cannot be named
++	// as a user provider, including later replacements/reloads.
++	raw.ProxyProvider = map[string]map[string]any{provider.XrayProviderPrefix + "named": {"type": "inline"}}
++	if p, owners, err := parseProxies(raw); err == nil {
++		closeProxyResources(p, owners)
++		t.Fatal("reserved observation provider name accepted")
++	}
++	raw.ProxyProvider = nil
++	raw.ProxyGroup = nil
++	if p, owners, err := parseProxies(raw); err == nil || !strings.Contains(err.Error(), "unused") {
++		closeProxyResources(p, owners)
++		t.Fatalf("unused observer=%v", err)
++	}
++}

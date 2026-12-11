@@ -1,0 +1,6 @@
+{
+  "origin": "/home/misha/Projects/mihomet-collaboration/goals-2026-12-11/core-stage5-review/constructor-race/mihomo/adapter/provider/coordinator_constructor_race_test.go",
+  "sha256": "19959609a32ec55ba6dccc6bb37475bda66f079497d10aa2ee5bb0846a09b8b0",
+  "changes": [],
+  "purpose": "Original independent constructor/refresh race regression, preserved byte-for-byte"
+}

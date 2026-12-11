@@ -279,3 +279,24 @@ remain separate required gates.
   policies, lazy wakeup and reload are bounded and deterministic under tests.
 - Concurrent sampling, selection, provider refresh and reload pass the race
   detector; existing load-balance strategies and REST output remain compatible.
+
+## Step 5 source checkpoint 1 (2026-12-12, in progress)
+
+The first stage-5 checkpoint adds real pinned-Xray-style basic GET and burst
+HEAD/GET HTTP/TLS measurements to owned named observers in the existing
+provider HealthCheck/executor pipeline. Subject and balancer prefix sets are
+independent, overlapping balancers share leases, and old bounded-burst remains
+separate. Default/clamp, warmup/round cancellation and no-ten-worker-queue
+behavior have actual pinned reference tests. Native parsed HTTP observations
+exercise costs/baselines, arbitrary labels, explicit fallback and TCP/UDP.
+The original independent constructor-refresh race is fixed and its unchanged
+regression passes ordinary and race count=3 on fresh canonical application.
+
+This is **not stage completion**: unified old/new reservation accounting,
+remaining lifecycle/reference/admission cases, the new capability revision and
+final proof/bundle audit remain source-level work. Connectivity is implemented
+only behind an explicit core routing/protect hook; public admission remains
+gated on actual client integration. No exact/lossless imported-Xray claim is
+made. The [stage-5 measurement record](xray-observer-compatibility.md) records
+current mapping, finite limits, actual commands/results and remaining gates.
+The active goal retains the full assigned core-stage5.md scope.
