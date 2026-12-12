@@ -39,10 +39,18 @@ import (
 type record map[string]any
 type suite struct {
 	root, core, version string
+	newImage            string
+	legacyImage         string
+	newHash             string
+	legacyHash          string
+	expectedCoreHash    string
 	caps                map[string]any
 	records             []record
 	children            []*child
+	fixtures            *fixtures
 }
+
+const controllerSecret = "stage8-local-secret"
 
 func must(err error) {
 	if err != nil {
@@ -62,6 +70,34 @@ func (s *suite) note(name string, v record) {
 func (s *suite) require(ok bool, format string, args ...any) {
 	if !ok {
 		panic(fmt.Sprintf(format, args...))
+	}
+}
+
+func combinedDiagnostics(stdout, stderr []byte) []byte {
+	diagnostics := make([]byte, 0, len(stdout)+len(stderr))
+	diagnostics = append(diagnostics, stdout...)
+	diagnostics = append(diagnostics, stderr...)
+	return diagnostics
+}
+
+func matchesExpectedDiagnostic(stdout, stderr []byte, expected string) bool {
+	if expected == "" {
+		return true
+	}
+	return bytes.Contains(combinedDiagnostics(stdout, stderr), []byte(expected))
+}
+
+func admissionDiagnosticRecord(code int, accepted bool, stdout, stderr []byte, expected string) record {
+	diagnostics := combinedDiagnostics(stdout, stderr)
+	return record{
+		"exitCode":       code,
+		"accepted":       accepted,
+		"expectedError":  expected,
+		"errorMatched":   matchesExpectedDiagnostic(stdout, stderr, expected),
+		"diagnostics":    string(diagnostics),
+		"stdout":         string(stdout),
+		"stderr":         string(stderr),
+		"networkStarted": false,
 	}
 }
 func fullJSON(data []byte) (map[string]any, error) {
@@ -180,9 +216,9 @@ func (s *suite) cli() {
 	caps, e := fullJSON(out)
 	must(e)
 	s.require(caps["meta"] == true && caps["version"] == s.version && caps["implementation"] == "mihomet-core" && caps["schemaVersion"] == json.Number("1"), "capability report: %v", caps)
-	expected := map[string]bool{"mihomet.least-load.native-bounded-burst": false, "mihomet.reality.mldsa65-verify": false, "mihomet.least-load.xray-observatory-finite": false}
+	expected := map[string]bool{"mihomet.least-load.native-bounded-burst": false, "mihomet.reality.mldsa65-verify": false, "mihomet.least-load.xray-observatory-finite": false, "mihomet.least-load.scoped-subjects": false}
 	items, ok := caps["capabilities"].([]any)
-	s.require(ok && len(items) == 3, "capability list")
+	s.require(ok && len(items) == 4, "capability list")
 	for _, entry := range items {
 		m, ok := entry.(map[string]any)
 		s.require(ok, "entry")
@@ -191,6 +227,9 @@ func (s *suite) cli() {
 		_, known := expected[id]
 		s.require(known, "unknown ID")
 		expected[id] = true
+	}
+	for id, found := range expected {
+		s.require(found, "missing exact capability %s", id)
 	}
 	_, e = os.Stat(home)
 	s.require(os.IsNotExist(e), "discovery created home")
@@ -204,12 +243,15 @@ func (s *suite) cli() {
 		admit      bool
 	}{
 		{"legacy", base, true},
-		{"known-revisions", base + "required-capabilities:\n - {id: mihomet.least-load.native-bounded-burst, revision: 1}\n - {id: mihomet.reality.mldsa65-verify, revision: 1}\n - {id: mihomet.least-load.xray-observatory-finite, revision: 1}\n", true},
+		{"known-revisions", base + "required-capabilities:\n - {id: mihomet.least-load.native-bounded-burst, revision: 1}\n - {id: mihomet.reality.mldsa65-verify, revision: 1}\n - {id: mihomet.least-load.xray-observatory-finite, revision: 1}\n - {id: mihomet.least-load.scoped-subjects, revision: 1}\n", true},
+		{"scoped-only-requirement-no-map", base + "required-capabilities: [{id: mihomet.least-load.scoped-subjects, revision: 1}]\n", true},
 		{"unknown-requirement", base + "required-capabilities: [{id: fixture.unavailable, revision: 1}]\n", false},
 		{"future-revision", base + "required-capabilities: [{id: mihomet.least-load.xray-observatory-finite, revision: 2}]\n", false},
+		{"future-scoped-revision", base + "required-capabilities: [{id: mihomet.least-load.scoped-subjects, revision: 2}]\n", false},
 		{"malformed-requirement", base + "required-capabilities: {}\n", false},
 		{"requirement-schema", base + "required-capabilities: [{id: mihomet.least-load.xray-observatory-finite, revision: 1, schemaVersion: 2}]\n", false},
 		{"quoted-revision", base + "required-capabilities: [{id: mihomet.least-load.xray-observatory-finite, revision: '1'}]\n", false},
+		{"duplicate-requirement", base + "required-capabilities: [{id: mihomet.least-load.scoped-subjects, revision: 1}, {id: mihomet.least-load.scoped-subjects, revision: 1}]\n", false},
 		{"unsupported-mode", base + "xray-observatories: {unused: {mode: invented, subject-selector: [opaque/]}}\n", false},
 		{"unsupported-method", base + "xray-observatories: {unused: {mode: burst, subject-selector: [opaque/], ping-config: {http-method: POST}}}\n", false},
 		{"unprotected-connectivity", base + "xray-observatories: {unused: {mode: burst, subject-selector: [opaque/], ping-config: {connectivity: 'http://127.0.0.1:1/'}}}\n", false},
@@ -228,6 +270,816 @@ func (s *suite) cli() {
 	}
 }
 
+func fileSHA256(path string) string {
+	b, err := os.ReadFile(path)
+	must(err)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func installSelectedImage(source, selected string) {
+	input, err := os.Open(source)
+	must(err)
+	defer input.Close()
+	temp, err := os.CreateTemp(filepath.Dir(selected), ".selected-core-*")
+	must(err)
+	name := temp.Name()
+	defer os.Remove(name)
+	_, copyErr := io.Copy(temp, input)
+	if copyErr == nil {
+		copyErr = temp.Chmod(0700)
+	}
+	if copyErr == nil {
+		copyErr = temp.Sync()
+	}
+	closeErr := temp.Close()
+	must(copyErr)
+	must(closeErr)
+	must(os.Rename(name, selected))
+}
+
+func semanticSubjectMap(scope, tags, runtimeNames string) string {
+	return fmt.Sprintf(`mode: rule
+allow-lan: false
+bind-address: 127.0.0.1
+log-level: debug
+profile: {store-selected: false, store-fake-ip: false}
+dns: {enable: false}
+required-capabilities:
+  - {id: mihomet.least-load.xray-observatory-finite, revision: 1}
+  - {id: mihomet.least-load.scoped-subjects, revision: 1}
+proxies:
+  - {name: "display primary Ω (2)", type: direct}
+  - {name: "display equal Ω", type: direct}
+  - {name: "display cost x9", type: direct}
+  - {name: "observer only 東京", type: direct}
+xray-observatories:
+  semantic:
+    mode: basic
+    probe-url: "http://127.0.0.1:1/check"
+    probe-interval: 1h
+    enable-concurrency: true
+    subject-selector: ["original/", "observer/"]
+    max-nodes: 4
+    subject-map:
+      scope: %q
+      entries:
+%s
+proxy-groups:
+  - name: semantic-group
+    type: load-balance
+    strategy: least-load
+    fallback: DIRECT
+    least-load:
+      observatory: semantic
+      selector: ["original/"]
+      costs:
+%s
+      expected: 1
+      baselines: [1ms, 10s]
+rules: ['MATCH,semantic-group']
+`, scope, tags, runtimeNames)
+}
+
+func (s *suite) mappingAdmissionConfig(scope, capabilitySet string) string {
+	marker := ""
+	switch capabilitySet {
+	case "both":
+		marker = "  - {id: mihomet.least-load.xray-observatory-finite, revision: 1}\n  - {id: mihomet.least-load.scoped-subjects, revision: 1}\n"
+	case "finite-only":
+		marker = "  - {id: mihomet.least-load.xray-observatory-finite, revision: 1}\n"
+	case "scoped-only":
+		marker = "  - {id: mihomet.least-load.scoped-subjects, revision: 1}\n"
+	}
+	requirement := ""
+	if capabilitySet != "none" {
+		requirement = "required-capabilities:\n" + marker
+	}
+	return fmt.Sprintf(`mode: rule
+profile: {store-selected: false, store-fake-ip: false}
+dns: {enable: false}
+%sproxies:
+  - {name: "display Ω", type: direct}
+xray-observatories:
+  mapped:
+    mode: basic
+    probe-url: "http://127.0.0.1:1/check"
+    probe-interval: 1h
+    subject-selector: ["original/"]
+    max-nodes: 1
+    subject-map:
+      scope: %q
+      entries: [{tag: "original/subject x0", proxy: "display Ω"}]
+proxy-groups:
+  - name: mapped-group
+    type: load-balance
+    strategy: least-load
+    fallback: DIRECT
+    least-load: {observatory: mapped, selector: ["original/"], expected: 1}
+rules: ['MATCH,mapped-group']
+`, requirement, scope)
+}
+
+func mappedSubjectAdmissionConfig(probeURL, proxyRows, subjectRows, extraGroups string) string {
+	return fmt.Sprintf(`mode: rule
+profile: {store-selected: false, store-fake-ip: false}
+dns: {enable: false}
+required-capabilities:
+  - {id: mihomet.least-load.xray-observatory-finite, revision: 1}
+  - {id: mihomet.least-load.scoped-subjects, revision: 1}
+proxies:
+%s
+xray-observatories:
+  mapped:
+    mode: basic
+    probe-url: %q
+    probe-interval: 1h
+    subject-selector: ["original/"]
+    max-nodes: 4
+    subject-map:
+      scope: "stage8 admission/東京"
+      entries:
+%s
+proxy-groups:
+%s
+rules: ['MATCH,DIRECT']
+`, proxyRows, probeURL, subjectRows, extraGroups)
+}
+
+func (s *suite) scopedSubjectAdmissionCases() {
+	baseGroup := `  - name: mapped-group
+    type: load-balance
+    strategy: least-load
+    fallback: DIRECT
+    least-load: {observatory: mapped, selector: ["original/"]}
+`
+	fixtures := newFixtures(s.root)
+	defer fixtures.close()
+	probeURL := fmt.Sprintf("http://127.0.0.1:%d/check", fixtures.http)
+	cases := []struct {
+		name, config, expectedError string
+		accept                      bool
+	}{
+		{
+			name: "scoped-direct-reject-positive",
+			config: mappedSubjectAdmissionConfig(
+				probeURL,
+				`  - {name: "named direct A", type: direct}
+  - {name: "named direct B", type: direct}
+  - {name: "named reject", type: reject}`,
+				`        - {tag: "original/direct-A", proxy: "named direct A"}
+        - {tag: "original/direct-B", proxy: "named direct B"}
+        - {tag: "original/reject", proxy: "named reject"}`,
+				baseGroup),
+			accept: true,
+		},
+		{
+			name: "scoped-ambiguous-runtime-alias-rejected",
+			config: mappedSubjectAdmissionConfig(
+				probeURL,
+				`  - {name: "one endpoint", type: direct}`,
+				`        - {tag: "original/A", proxy: "one endpoint"}
+        - {tag: "original/B", proxy: "one endpoint"}`,
+				baseGroup),
+			expectedError: "each runtime adapter must represent exactly one original tag",
+		},
+		{
+			name: "scoped-duplicate-original-tag-rejected",
+			config: mappedSubjectAdmissionConfig(
+				probeURL,
+				`  - {name: "runtime A", type: direct}
+  - {name: "runtime B", type: direct}`,
+				`        - {tag: "original/A", proxy: "runtime A"}
+        - {tag: "original/A", proxy: "runtime B"}`,
+				baseGroup),
+			expectedError: "invalid or duplicate original tag/runtime name",
+		},
+		{
+			name: "scoped-expanded-group-target-rejected",
+			config: mappedSubjectAdmissionConfig(
+				probeURL,
+				`  - {name: "endpoint A", type: direct}
+  - {name: "endpoint B", type: direct}`,
+				`        - {tag: "original/expanded", proxy: "expanded pool"}`,
+				`  - name: expanded pool
+    type: select
+    proxies: ["endpoint A", "endpoint B"]
+`+baseGroup),
+			expectedError: "unresolved runtime adapter in initial membership",
+		},
+		{
+			name: "scoped-multiuser-expansion-rejected",
+			config: mappedSubjectAdmissionConfig(
+				probeURL,
+				`  - {name: "runtime A", type: direct}`,
+				`        - {tag: "original/A", proxy: "runtime A", users: ["one", "two"]}`,
+				baseGroup),
+			expectedError: `unknown field \"users\"`,
+		},
+		{
+			name: "scoped-endpoint-expansion-rejected",
+			config: mappedSubjectAdmissionConfig(
+				probeURL,
+				`  - {name: "runtime A", type: direct}`,
+				`        - {tag: "original/A", proxy: "runtime A", endpoints: ["one", "two"]}`,
+				baseGroup),
+			expectedError: `unknown field \"endpoints\"`,
+		},
+	}
+	for _, tc := range cases {
+		path := s.config(tc.name, tc.config)
+		home := filepath.Join(s.root, tc.name+"-home")
+		must(os.Mkdir(home, 0700))
+		beforeRequests := fixtures.requestCount()
+		_, code := s.run(tc.name, "-t", "-d", home, "-f", path)
+		requestDelta := fixtures.requestCount() - beforeRequests
+		stderr, err := os.ReadFile(filepath.Join(s.root, tc.name+".stderr"))
+		must(err)
+		stdout, err := os.ReadFile(filepath.Join(s.root, tc.name+".stdout"))
+		must(err)
+		diagnostics := combinedDiagnostics(stdout, stderr)
+		errorMatched := matchesExpectedDiagnostic(stdout, stderr, tc.expectedError)
+		record := admissionDiagnosticRecord(code, tc.accept, stdout, stderr, tc.expectedError)
+		record["networkRequestDelta"] = requestDelta
+		record["networkStarted"] = requestDelta != 0
+		s.note(tc.name, record)
+		s.require(code != 124 && (code == 0) == tc.accept, "%s admission=%d expected=%v: %s", tc.name, code, tc.accept, diagnostics)
+		s.require(errorMatched, "%s refusal did not identify expected contract error %q: %s", tc.name, tc.expectedError, diagnostics)
+		s.require(requestDelta == 0, "%s started observer HTTP requests during parse-only admission: delta=%d", tc.name, requestDelta)
+	}
+}
+
+func (s *suite) selectedCapabilities(name, source string, wantScoped bool) {
+	s.require(fileSHA256(s.core) == fileSHA256(source), "selected image hash does not match source %s", source)
+	version, code := s.run(name+"-version", "-v")
+	s.require(code == 0 && bytes.Contains(version, []byte(s.version)), "same-version selected control failed: %s", version)
+	output, code := s.run(name+"-capabilities", "-capabilities")
+	s.require(code == 0, "selected capabilities failed: %d", code)
+	report, err := fullJSON(output)
+	must(err)
+	s.require(report["version"] == s.version && report["schemaVersion"] == json.Number("1"), "selected image version/schema mismatch: %v", report)
+	known := map[string]bool{
+		"mihomet.least-load.native-bounded-burst":    false,
+		"mihomet.reality.mldsa65-verify":             false,
+		"mihomet.least-load.xray-observatory-finite": false,
+		"mihomet.least-load.scoped-subjects":         false,
+	}
+	entries, ok := report["capabilities"].([]any)
+	expectedCount := 3
+	if wantScoped {
+		expectedCount = 4
+	}
+	s.require(ok && len(entries) == expectedCount, "selected capability count: %v", report)
+	for _, entry := range entries {
+		row, ok := entry.(map[string]any)
+		s.require(ok, "capability must be an object")
+		id, ok := row["id"].(string)
+		s.require(ok && known[id] == false && row["revision"] == json.Number("1"), "unknown/duplicate capability row: %v", row)
+		known[id] = true
+	}
+	for id, present := range known {
+		if id == "mihomet.least-load.scoped-subjects" && !wantScoped {
+			s.require(!present, "legacy control unexpectedly advertises scoped subjects")
+		} else {
+			s.require(present, "selected capability missing %s", id)
+		}
+	}
+	s.note(name+"-selected-image", record{"sha256": fileSHA256(s.core), "version": s.version, "scopedSubjectsRevision1": wantScoped})
+}
+
+func (s *suite) selectedAdmission(name, config string, expectAccept bool) {
+	path := s.config(name, config)
+	home := filepath.Join(s.root, name+"-home")
+	must(os.Mkdir(home, 0700))
+	_, code := s.run(name+"-admission", "-t", "-d", home, "-f", path)
+	s.require(code != 124 && (code == 0) == expectAccept, "selected parser %s admission=%d expected=%v", name, code, expectAccept)
+}
+
+func (s *suite) selectedGate() {
+	s.require(fileSHA256(s.newImage) == s.newHash, "new stage8 image hash mismatch")
+	s.require(fileSHA256(s.legacyImage) == s.legacyHash, "legacy control image hash mismatch")
+	s.require(fileSHA256(s.core) == s.newHash, "selected path must begin with new image")
+	newImage, err := os.Stat(s.newImage)
+	must(err)
+	selected, err := os.Stat(s.core)
+	must(err)
+	s.require(newImage.Size() > 0 && selected.Mode().IsRegular(), "bad selected/new image type")
+
+	sequences := []struct {
+		name   string
+		images []struct {
+			path       string
+			newImage   bool
+			mappingOK  bool
+			legacyOkay bool
+		}
+	}{
+		{name: "old-new-old", images: []struct {
+			path       string
+			newImage   bool
+			mappingOK  bool
+			legacyOkay bool
+		}{{s.legacyImage, false, false, true}, {s.newImage, true, true, true}, {s.legacyImage, false, false, true}}},
+		{name: "new-old-new", images: []struct {
+			path       string
+			newImage   bool
+			mappingOK  bool
+			legacyOkay bool
+		}{{s.newImage, true, true, true}, {s.legacyImage, false, false, true}, {s.newImage, true, true, true}}},
+	}
+	for _, sequence := range sequences {
+		for index, image := range sequence.images {
+			installSelectedImage(image.path, s.core)
+			rowName := fmt.Sprintf("selected-%s-%d", sequence.name, index)
+			s.selectedCapabilities(rowName, image.path, image.newImage)
+			s.selectedAdmission(rowName+"-mapped", s.mappingAdmissionConfig("scope/東京", "both"), image.mappingOK)
+			s.selectedAdmission(rowName+"-legacy", base+"required-capabilities: [{id: mihomet.least-load.xray-observatory-finite, revision: 1}]\n", true)
+		}
+	}
+	// The latest selected image in the new→old→new control is new. Refuse any
+	// cache keyed only by the path/version and explicitly exercise strict shape
+	// and revision refusals on that exact selected path.
+	s.require(fileSHA256(s.core) == s.newHash, "selected path did not finish on new stage8 bytes")
+	negative := []struct {
+		name string
+		text string
+	}{
+		{"new-unknown-requirement", base + "required-capabilities: [{id: fixture.unavailable, revision: 1}]\n"},
+		{"new-future-scoped-revision", base + "required-capabilities: [{id: mihomet.least-load.scoped-subjects, revision: 2}]\n"},
+		{"new-duplicate-requirement", base + "required-capabilities: [{id: mihomet.least-load.scoped-subjects, revision: 1}, {id: mihomet.least-load.scoped-subjects, revision: 1}]\n"},
+		{"new-requirement-schema", base + "required-capabilities: [{id: mihomet.least-load.scoped-subjects, revision: 1, schemaVersion: 2}]\n"},
+	}
+	for _, row := range negative {
+		path := s.config(row.name, row.text)
+		home := filepath.Join(s.root, row.name+"-home")
+		must(os.Mkdir(home, 0700))
+		_, code := s.run(row.name, "-t", "-d", home, "-f", path)
+		s.require(code != 0 && code != 124, "new strict parser accepted %s", row.name)
+	}
+	// subject-map must opt in to both exact capabilities; either one alone is
+	// insufficient. Standalone scoped capability without a mapping is positive.
+	s.selectedAdmission("mapping-missing-scoped", s.mappingAdmissionConfig("scope/東京", "finite-only"), false)
+	s.selectedAdmission("mapping-missing-finite", s.mappingAdmissionConfig("scope/東京", "scoped-only"), false)
+	s.selectedAdmission("mapping-requires-optin", s.mappingAdmissionConfig("scope/東京", "none"), false)
+	s.selectedAdmission("scoped-only-no-mapping", base+"required-capabilities: [{id: mihomet.least-load.scoped-subjects, revision: 1}]\n", true)
+	s.scopedSubjectAdmissionCases()
+	s.note("selected-capability-admission", record{"samePath": true, "sameVersion": s.version, "oldNewOld": []bool{false, true, false}, "newOldNew": []bool{true, false, true}, "mappedRequiresFiniteAndScoped": true})
+}
+
+func (s *suite) semanticConfig(f *fixtures, socks, controller int, route, probeURL string) string {
+	return fmt.Sprintf(`mode: rule
+allow-lan: false
+bind-address: 127.0.0.1
+log-level: debug
+socks-port: %d
+external-controller: 127.0.0.1:%d
+secret: %s
+profile: {store-selected: false, store-fake-ip: false}
+dns: {enable: false}
+required-capabilities:
+  - {id: mihomet.least-load.xray-observatory-finite, revision: 1}
+  - {id: mihomet.least-load.scoped-subjects, revision: 1}
+proxies:
+  - {name: "display primary Ω (2)", type: socks5, server: 127.0.0.1, port: %d, udp: true}
+  - {name: "display equal Ω", type: socks5, server: 127.0.0.1, port: %d, udp: true}
+  - {name: "display cost x9", type: socks5, server: 127.0.0.1, port: %d, udp: true}
+  - {name: "observer only 東京", type: socks5, server: 127.0.0.1, port: %d, udp: true}
+  - {name: "scope β runtime", type: socks5, server: 127.0.0.1, port: %d, udp: true}
+  - {name: "explicit fallback Ω", type: socks5, server: 127.0.0.1, port: %d, udp: true}
+xray-observatories:
+  scope-a:
+    mode: basic
+    probe-url: %q
+    probe-interval: 1s
+    enable-concurrency: true
+    subject-selector: ["original/", "observer/"]
+    max-nodes: 4
+    subject-map:
+      scope: "explicit/source α"
+      entries:
+        - {tag: "original/cheap x0,東京", proxy: "display primary Ω (2)"}
+        - {tag: "original/equal x0,東京", proxy: "display equal Ω"}
+        - {tag: "original/cost x9", proxy: "display cost x9"}
+        - {tag: "observer/only", proxy: "observer only 東京"}
+  scope-b:
+    mode: basic
+    probe-url: %q
+    probe-interval: 1s
+    enable-concurrency: true
+    subject-selector: ["original/"]
+    max-nodes: 1
+    subject-map:
+      scope: "explicit/source β"
+      entries:
+        - {tag: "original/cheap x0,東京", proxy: "scope β runtime"}
+proxy-groups:
+  - name: semantic-scope-a
+    type: load-balance
+    strategy: least-load
+    fallback: "explicit fallback Ω"
+    least-load:
+      observatory: scope-a
+      selector: ["original/"]
+      costs:
+        - {match: "x0", regexp: true, value: 0}
+        - {match: "x[0-9]+", regexp: true, value: 99}
+      baselines: [1ns]
+      expected: 2
+  - name: semantic-scope-b
+    type: load-balance
+    strategy: least-load
+    fallback: "explicit fallback Ω"
+    least-load:
+      observatory: scope-b
+      selector: ["original/"]
+      costs: [{match: "x0", regexp: true, value: 0}]
+      baselines: [1ns]
+      expected: 1
+rules: ['MATCH,%s']
+`, socks, controller, controllerSecret, f.primary, f.primary, f.alternate,
+		f.observerOnly, f.alternate, f.backup, probeURL, probeURL, route)
+}
+
+func (s *suite) semanticReplacementConfig(f *fixtures, socks, controller, targetPort int, tag string) string {
+	return fmt.Sprintf(`mode: rule
+allow-lan: false
+bind-address: 127.0.0.1
+log-level: debug
+socks-port: %d
+external-controller: 127.0.0.1:%d
+secret: %s
+profile: {store-selected: false, store-fake-ip: false}
+dns: {enable: false}
+required-capabilities:
+  - {id: mihomet.least-load.xray-observatory-finite, revision: 1}
+  - {id: mihomet.least-load.scoped-subjects, revision: 1}
+proxies:
+  - {name: "stable runtime Ω", type: socks5, server: 127.0.0.1, port: %d, udp: true}
+  - {name: "explicit fallback", type: socks5, server: 127.0.0.1, port: %d, udp: true}
+xray-observatories:
+  mapped:
+    mode: basic
+    probe-url: "http://127.0.0.1:%d/body"
+    probe-interval: 1s
+    enable-concurrency: true
+    subject-selector: ["original/"]
+    max-nodes: 1
+    subject-map:
+      scope: "refresh scope/東京"
+      entries: [{tag: %q, proxy: "stable runtime Ω"}]
+proxy-groups:
+  - name: refresh-group
+    type: load-balance
+    strategy: least-load
+    fallback: "explicit fallback"
+    least-load: {observatory: mapped, selector: ["original/"]}
+rules: ['MATCH,refresh-group']
+`, socks, controller, controllerSecret, targetPort, f.backup, f.http, tag)
+}
+
+func (s *suite) semanticReplacementRuntime(f *fixtures) {
+	socks, controller := freePort(), freePort()
+	oldText := s.semanticReplacementConfig(f, socks, controller, f.primary, "original/selected")
+	parsePath := s.config("semantic-replacement-initial-parse", oldText)
+	_, code := s.run("semantic-replacement-initial-parse", "-t", "-d", filepath.Join(s.root, "semantic-replacement-parse-home"), "-f", parsePath)
+	s.require(code == 0, "initial same-name replacement config rejected")
+
+	primaryMeasurementBefore := f.hits("primary", "tcp", f.http)
+	c := s.start("semantic-same-name-replacement", oldText, nil)
+	defer func() {
+		if !c.stopped {
+			s.stop("semantic-same-name-replacement", c)
+			c.cancel()
+		}
+	}()
+	s.ready(controller)
+	s.auth(controller)
+	s.waitRelayIncrease("primary", f.http, primaryMeasurementBefore, 12*time.Second, "semantic-old-identity-measurement")
+	s.semanticTraffic("semantic-old-identity", f, socks, "primary", nil)
+
+	// A rejected capability update must leave the old mapped adapter live.
+	badText := strings.Replace(oldText, "id: mihomet.least-load.scoped-subjects, revision: 1", "id: mihomet.least-load.scoped-subjects, revision: 2", 1)
+	badPath := s.config(filepath.Join("semantic-same-name-replacement-home", "bad-capability-update"), badText)
+	body, err := json.Marshal(map[string]string{"path": badPath})
+	must(err)
+	status, rejected, err := httpRequest(controller, "PUT", "/configs", "Bearer "+controllerSecret, body)
+	must(err)
+	var rejection map[string]any
+	if status == 400 {
+		rejection, err = fullJSON(rejected)
+		must(err)
+	}
+	s.require(status == 400 && strings.Contains(fmt.Sprint(rejection["message"]), "unsupported contract revision"), "semantic capability refusal: status=%d body=%s", status, rejected)
+	s.semanticTraffic("semantic-old-route-survives-refusal", f, socks, "primary", nil)
+	s.note("semantic-same-name-rejected-update", record{"status": status, "response": rejection, "oldRouteStillCarriesTCPUDP": true})
+
+	// Keep the runtime name while replacing its outbound endpoint and its
+	// original semantic tag. The new stream must probe/use the new endpoint;
+	// after valid reload, the old stream must stop producing HTTP probes.
+	newText := s.semanticReplacementConfig(f, socks, controller, f.replacement, "original/replacement")
+	newPath := s.config(filepath.Join("semantic-same-name-replacement-home", "valid-replacement-update"), newText)
+	body, err = json.Marshal(map[string]string{"path": newPath})
+	must(err)
+	oldProbeAtReload := f.hits("primary", "tcp", f.http)
+	status, accepted, err := httpRequest(controller, "PUT", "/configs", "Bearer "+controllerSecret, body)
+	must(err)
+	s.require(status == 204, "semantic valid replacement reload: %d %s", status, accepted)
+	replacementProbeBefore := f.hits("replacement", "tcp", f.http)
+	s.waitRelayIncrease("replacement", f.http, replacementProbeBefore, 12*time.Second, "semantic-new-identity-measurement")
+	s.semanticTraffic("semantic-new-identity", f, socks, "replacement", nil)
+	primaryAfterReload := f.hits("primary", "tcp", f.http)
+	time.Sleep(1200 * time.Millisecond)
+	s.require(f.hits("primary", "tcp", f.http) == primaryAfterReload, "retired semantic identity continued probing old endpoint after valid reload")
+	s.require(primaryAfterReload >= oldProbeAtReload, "old endpoint counter regressed")
+	s.note("semantic-same-name-replacement", record{"reloadStatus": status, "runtimeNamePreserved": "stable runtime Ω", "oldTargetPort": f.primary, "newTargetPort": f.replacement, "oldSemanticTag": "original/selected", "newSemanticTag": "original/replacement", "newEndpointProbeObserved": true, "applicationTCPUDPOnReplacement": true, "retiredOldEndpointProbeDeltaAfterReload": 0})
+
+	// Removing the observer through a valid reload must retire the last lease.
+	// A legacy replacement removes the observer and its group together.
+	xrayStart := strings.Index(newText, "xray-observatories:\n")
+	rulesStart := strings.Index(newText, "rules: ['MATCH,refresh-group']")
+	s.require(xrayStart >= 0 && rulesStart > xrayStart, "could not locate semantic observer/group config sections")
+	noObserver := newText[:xrayStart] + newText[rulesStart:]
+	noObserver = strings.Replace(noObserver, "rules: ['MATCH,refresh-group']", "rules: ['MATCH,DIRECT']", 1)
+	removePath := s.config(filepath.Join("semantic-same-name-replacement-home", "remove-observer-update"), noObserver)
+	body, err = json.Marshal(map[string]string{"path": removePath})
+	must(err)
+	status, accepted, err = httpRequest(controller, "PUT", "/configs", "Bearer "+controllerSecret, body)
+	must(err)
+	s.require(status == 204, "semantic observer removal reload: %d %s", status, accepted)
+	replacementAtRemoval := f.hits("replacement", "tcp", f.http)
+	time.Sleep(1200 * time.Millisecond)
+	s.require(f.hits("replacement", "tcp", f.http) == replacementAtRemoval, "semantic observer probed after last lease removal")
+	s.note("semantic-observer-removed", record{"reloadStatus": status, "replacementProbeDeltaAfterRemoval": 0, "lastLeaseRetired": true})
+}
+
+func (s *suite) semanticDirectRejectRuntime(f *fixtures) {
+	socks, controller := freePort(), freePort()
+	text := fmt.Sprintf(`mode: rule
+allow-lan: false
+bind-address: 127.0.0.1
+log-level: debug
+socks-port: %d
+external-controller: 127.0.0.1:%d
+secret: %s
+profile: {store-selected: false, store-fake-ip: false}
+dns: {enable: false}
+required-capabilities:
+  - {id: mihomet.least-load.xray-observatory-finite, revision: 1}
+  - {id: mihomet.least-load.scoped-subjects, revision: 1}
+proxies:
+  - {name: "named direct A", type: direct}
+  - {name: "named direct B", type: direct}
+  - {name: "named reject", type: reject}
+  - {name: "controlled fallback", type: socks5, server: 127.0.0.1, port: %d, udp: true}
+xray-observatories:
+  named:
+    mode: basic
+    probe-url: "http://127.0.0.1:%d/body"
+    probe-interval: 1h
+    enable-concurrency: true
+    subject-selector: ["original/"]
+    max-nodes: 3
+    subject-map:
+      scope: "named/targets"
+      entries:
+        - {tag: "original/direct-A", proxy: "named direct A"}
+        - {tag: "original/direct-B", proxy: "named direct B"}
+        - {tag: "original/reject", proxy: "named reject"}
+proxy-groups:
+  - name: direct-reject-group
+    type: load-balance
+    strategy: least-load
+    fallback: "controlled fallback"
+    least-load: {observatory: named, selector: ["original/"], expected: 1}
+rules: ['MATCH,direct-reject-group']
+`, socks, controller, controllerSecret, f.backup, f.http)
+	parse := s.config("semantic-direct-reject-parse", text)
+	_, code := s.run("semantic-direct-reject-parse", "-t", "-d", filepath.Join(s.root, "semantic-direct-reject-parse-home"), "-f", parse)
+	s.require(code == 0, "actual DIRECT/REJECT subject-map config rejected")
+	beforeRequests := f.requestCount()
+	c := s.start("semantic-direct-reject-runtime", text, nil)
+	defer func() {
+		if !c.stopped {
+			s.stop("semantic-direct-reject-runtime", c)
+			c.cancel()
+		}
+	}()
+	s.ready(controller)
+	s.auth(controller)
+	deadline := time.Now().Add(12 * time.Second)
+	for f.requestCount() < beforeRequests+2 && time.Now().Before(deadline) {
+		time.Sleep(30 * time.Millisecond)
+	}
+	s.require(f.requestCount() >= beforeRequests+2, "both distinct DIRECT subjects were not measured")
+	status, body, err := httpRequest(controller, "GET", "/proxies/direct-reject-group", "Bearer "+controllerSecret, nil)
+	must(err)
+	group, err := fullJSON(body)
+	must(err)
+	all, ok := group["all"].([]any)
+	s.require(status == 200 && ok, "DIRECT/REJECT runtime group response: %d %s", status, body)
+	members := map[string]bool{}
+	for _, item := range all {
+		if name, ok := item.(string); ok {
+			members[name] = true
+		}
+	}
+	s.require(len(members) == 3 && members["named direct A"] && members["named direct B"] && members["named reject"], "DIRECT/REJECT logical membership: %v", all)
+	f.mu.Lock()
+	tcpBefore, udpBefore := f.tcpEcho, f.udpEcho
+	f.mu.Unlock()
+	fallbackTCP, fallbackUDP := f.hits("fallback", "tcp", f.tcp), f.hits("fallback", "udp", f.udp)
+	for range 2 {
+		must(tcpCheck(socks, f.tcp, "127.0.0.1"))
+		must(udpCheck(socks, f.udp, "127.0.0.1"))
+	}
+	f.mu.Lock()
+	tcpDelta, udpDelta := f.tcpEcho-tcpBefore, f.udpEcho-udpBefore
+	f.mu.Unlock()
+	s.require(tcpDelta == 2 && udpDelta == 2, "DIRECT subject did not carry controlled TCP/UDP: %d/%d", tcpDelta, udpDelta)
+	s.require(f.hits("fallback", "tcp", f.tcp) == fallbackTCP && f.hits("fallback", "udp", f.udp) == fallbackUDP, "healthy DIRECT subject unexpectedly used controlled fallback")
+	s.stop("semantic-direct-reject-runtime", c)
+	requestsAtStop := f.requestCount()
+	time.Sleep(1200 * time.Millisecond)
+	s.require(f.requestCount() == requestsAtStop, "DIRECT/REJECT observer probed after owner teardown")
+	s.note("semantic-direct-reject-runtime", record{"runtimeMembers": all, "directHTTPMeasurements": f.requestCount() - beforeRequests, "controlledEchoTCPDelta": tcpDelta, "controlledEchoUDPDelta": udpDelta, "fallbackTCPDelta": 0, "fallbackUDPDelta": 0, "directSubjectsRemainDistinct": true, "rejectSubjectDoesNotReceiveApplicationTraffic": true})
+}
+
+func (s *suite) waitRelayIncrease(label string, port, previous int, timeout time.Duration, name string) int {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		current := s.fixturesHit(label, "tcp", port)
+		if current > previous {
+			return current
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	panic(fmt.Sprintf("%s: relay %s did not receive new TCP request on %d", name, label, port))
+}
+
+func (s *suite) fixturesHit(label, kind string, port int) int {
+	return s.fixtures.hits(label, kind, port)
+}
+
+const semanticLoopbackTarget = "127.0.0.1"
+
+func (s *suite) semanticTraffic(name string, f *fixtures, socks int, expectedLabel string, otherLabels []string) record {
+	before := map[string][2]int{}
+	for _, label := range append([]string{"primary", "alternate", "observer-only", "fallback", "replacement"}, otherLabels...) {
+		before[label] = [2]int{f.hits(label, "tcp", f.tcp), f.hits(label, "udp", f.udp)}
+	}
+	f.mu.Lock()
+	tcpEchoBefore, udpEchoBefore := f.tcpEcho, f.udpEcho
+	f.mu.Unlock()
+	for range 2 {
+		must(tcpCheck(socks, f.tcp, semanticLoopbackTarget))
+		must(udpCheck(socks, f.udp, semanticLoopbackTarget))
+	}
+	after := map[string][2]int{}
+	for _, label := range append([]string{"primary", "alternate", "observer-only", "fallback", "replacement"}, otherLabels...) {
+		current := [2]int{f.hits(label, "tcp", f.tcp), f.hits(label, "udp", f.udp)}
+		delta := [2]int{current[0] - before[label][0], current[1] - before[label][1]}
+		after[label] = delta
+		if label == expectedLabel {
+			s.require(delta[0] > 0 && delta[1] > 0, "%s actual selected adapter %s TCP/UDP delta=%v", name, label, delta)
+		} else {
+			s.require(delta[0] == 0 && delta[1] == 0, "%s unexpected adapter %s TCP/UDP delta=%v", name, label, delta)
+		}
+	}
+	f.mu.Lock()
+	tcpEcho, udpEcho := f.tcpEcho-tcpEchoBefore, f.udpEcho-udpEchoBefore
+	f.mu.Unlock()
+	s.require(tcpEcho == 2 && udpEcho == 2, "%s echo endpoint counts %d/%d", name, tcpEcho, udpEcho)
+	row := record{"expectedAdapter": expectedLabel, "perAdapterTCPUDPDelta": after, "tcpEchoDelta": tcpEcho, "udpEchoDelta": udpEcho, "actualReturnedAdapterProvedByDistinctOwnedRelay": true}
+	s.note(name+"-tcp-udp", row)
+	return row
+}
+
+func semanticMembershipMatches(route string, members map[string]bool) bool {
+	switch route {
+	case "semantic-scope-a":
+		return len(members) == 3 && members["display primary Ω (2)"] && members["display equal Ω"] && members["display cost x9"] && !members["observer only 東京"]
+	case "semantic-scope-b":
+		return len(members) == 1 && members["scope β runtime"]
+	default:
+		return false
+	}
+}
+
+func (s *suite) semanticRuntime() {
+	f := newFixtures(s.root)
+	s.fixtures = f
+	defer func() {
+		f.close()
+		f.writeEvidence(s.root, "loopback-semantic-evidence.json")
+		s.fixtures = nil
+	}()
+	probeURL := fmt.Sprintf("http://127.0.0.1:%d/body", f.http)
+	for _, item := range []struct {
+		name, route, expected string
+	}{
+		{"semantic-scope-a", "semantic-scope-a", "primary"},
+		{"semantic-scope-b", "semantic-scope-b", "alternate"},
+	} {
+		socks, controller := freePort(), freePort()
+		text := s.semanticConfig(f, socks, controller, item.route, probeURL)
+		parsedPath := s.config(item.name+"-parse", text)
+		_, code := s.run(item.name+"-parse", "-t", "-d", filepath.Join(s.root, item.name+"-parse-home"), "-f", parsedPath)
+		s.require(code == 0, "%s actual scoped parser rejected", item.name)
+		measurementBefore := [3]int{f.hits("primary", "tcp", f.http), f.hits("alternate", "tcp", f.http), f.hits("observer-only", "tcp", f.http)}
+		c := s.start(item.name, text, nil)
+		func() {
+			defer func() {
+				if !c.stopped {
+					s.stop(item.name, c)
+					c.cancel()
+				}
+			}()
+			s.ready(controller)
+			s.auth(controller)
+			for _, measurement := range []struct {
+				label          string
+				port, previous int
+			}{
+				{"primary", f.http, measurementBefore[0]},
+				{"alternate", f.http, measurementBefore[1]},
+				{"observer-only", f.http, measurementBefore[2]},
+			} {
+				s.waitRelayIncrease(measurement.label, measurement.port, measurement.previous, 12*time.Second, item.name+"-measurement")
+			}
+			groupPath := "/proxies/" + item.route
+			status, body, err := httpRequest(controller, "GET", groupPath, "Bearer "+controllerSecret, nil)
+			must(err)
+			group, err := fullJSON(body)
+			must(err)
+			all, ok := group["all"].([]any)
+			s.require(status == 200 && ok, "%s group JSON: %d %s", item.name, status, body)
+			memberSet := map[string]bool{}
+			for _, member := range all {
+				if name, ok := member.(string); ok {
+					memberSet[name] = true
+				}
+			}
+			s.require(semanticMembershipMatches(item.route, memberSet), "%s scoped runtime membership mismatch: %v", item.name, all)
+			primaryBefore := f.hits("primary", "tcp", f.tcp)
+			alternateBefore := f.hits("alternate", "tcp", f.tcp)
+			observerBefore := f.hits("observer-only", "tcp", f.tcp)
+			fallbackBefore := f.hits("fallback", "tcp", f.tcp)
+			s.semanticTraffic(item.name, f, socks, item.expected, nil)
+			s.require(f.hits("primary", "tcp", f.tcp)-primaryBefore == 2 || item.expected != "primary", "scope A actual primary TCP count not per call")
+			s.require(f.hits("alternate", "tcp", f.tcp)-alternateBefore == 2 || item.expected != "alternate", "scope B actual alternate TCP count not per call")
+			s.require(f.hits("observer-only", "tcp", f.tcp) == observerBefore, "observer-only runtime adapter carried application TCP")
+			s.require(f.hits("fallback", "tcp", f.tcp) == fallbackBefore, "explicit fallback carried successful semantic route")
+			status, body, err = httpRequest(controller, "GET", "/version", "Bearer "+controllerSecret, nil)
+			must(err)
+			version, err := fullJSON(body)
+			must(err)
+			s.require(status == 200 && reflect.DeepEqual(s.caps, version), "semantic route version changed: %s", body)
+			s.note(item.name+"-membership", record{"runtimeMembers": all, "observerOnlyMeasuredButExcludedFromSplitBalancer": item.route == "semantic-scope-a", "scope": map[string]string{"semantic-scope-a": "explicit/source α", "semantic-scope-b": "explicit/source β"}[item.route], "originalTagReusedAcrossScopes": "original/cheap x0,東京"})
+		}()
+	}
+	s.semanticReplacementRuntime(f)
+	s.semanticDirectRejectRuntime(f)
+	// Real failed observations use the configured explicit fallback for both
+	// protocols; there is no automatic first-candidate/DIRECT approximation.
+	socks, controller := freePort(), freePort()
+	deadURL := "http://127.0.0.1:1/unreachable"
+	text := s.semanticConfig(f, socks, controller, "semantic-scope-a", deadURL)
+	c := s.start("semantic-explicit-fallback", text, nil)
+	defer func() {
+		if !c.stopped {
+			s.stop("semantic-explicit-fallback", c)
+			c.cancel()
+		}
+	}()
+	s.ready(controller)
+	s.auth(controller)
+	time.Sleep(2 * time.Second)
+	primaryTCP := f.hits("primary", "tcp", f.tcp)
+	primaryUDP := f.hits("primary", "udp", f.udp)
+	alternateTCP := f.hits("alternate", "tcp", f.tcp)
+	alternateUDP := f.hits("alternate", "udp", f.udp)
+	observerTCP := f.hits("observer-only", "tcp", f.tcp)
+	observerUDP := f.hits("observer-only", "udp", f.udp)
+	fallbackTCP := f.hits("fallback", "tcp", f.tcp)
+	fallbackUDP := f.hits("fallback", "udp", f.udp)
+	f.mu.Lock()
+	tcpEcho, udpEcho := f.tcpEcho, f.udpEcho
+	f.mu.Unlock()
+	for range 2 {
+		must(tcpCheck(socks, f.tcp, semanticLoopbackTarget))
+		must(udpCheck(socks, f.udp, semanticLoopbackTarget))
+	}
+	s.require(f.hits("primary", "tcp", f.tcp) == primaryTCP && f.hits("primary", "udp", f.udp) == primaryUDP, "failed semantic subject bypassed explicit fallback via primary")
+	s.require(f.hits("alternate", "tcp", f.tcp) == alternateTCP && f.hits("alternate", "udp", f.udp) == alternateUDP, "failed semantic subject bypassed explicit fallback via alternate")
+	s.require(f.hits("observer-only", "tcp", f.tcp) == observerTCP && f.hits("observer-only", "udp", f.udp) == observerUDP, "observer-only subject carried fallback traffic")
+	s.require(f.hits("fallback", "tcp", f.tcp)-fallbackTCP == 2 && f.hits("fallback", "udp", f.udp)-fallbackUDP == 2, "explicit fallback TCP/UDP not used")
+	f.mu.Lock()
+	actualTCPEcho, actualUDPEcho := f.tcpEcho-tcpEcho, f.udpEcho-udpEcho
+	f.mu.Unlock()
+	s.require(actualTCPEcho == 2 && actualUDPEcho == 2, "fallback echo counts %d/%d", actualTCPEcho, actualUDPEcho)
+	s.note("semantic-explicit-fallback", record{"primaryTCPDelta": 0, "primaryUDPDelta": 0, "alternateTCPDelta": 0, "alternateUDPDelta": 0, "fallbackTCPDelta": 2, "fallbackUDPDelta": 2, "controlledEchoTCPDelta": actualTCPEcho, "controlledEchoUDPDelta": actualUDPEcho, "unavailableObserverHasNoFallbackApproximation": true})
+}
+
 type child struct {
 	cmd     *exec.Cmd
 	cancel  context.CancelFunc
@@ -238,9 +1090,19 @@ type child struct {
 }
 
 func (s *suite) start(name, text string, env []string) *child {
+	return s.startWithHome(name, text, env, false)
+}
+
+func (s *suite) startWithHome(name, text string, env []string, prepared bool) *child {
 	p := s.config(name, text)
 	home := filepath.Join(s.root, name+"-home")
-	must(os.Mkdir(home, 0700))
+	if !prepared {
+		must(os.Mkdir(home, 0700))
+	} else {
+		info, err := os.Stat(home)
+		must(err)
+		s.require(info.IsDir(), "prepared home is not a directory: %s", home)
+	}
 	log, e := os.Create(filepath.Join(s.root, name+".log"))
 	must(e)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -261,7 +1123,11 @@ func (s *suite) start(name, text string, env []string) *child {
 	must(err)
 	inputDigest := sha256.Sum256(inputImage)
 	s.require(actualImage == inputDigest, "mapped executable identity mismatch")
-	s.note(name+"-start", record{"pid": c.pid, "processStat": string(stat), "exe": s.core, "mappedExecutableSha256": hex.EncodeToString(actualImage[:]), "deadlineSeconds": 90})
+	mappedHash := hex.EncodeToString(actualImage[:])
+	if s.expectedCoreHash != "" {
+		s.require(mappedHash == s.expectedCoreHash, "mapped executable differs from selected image: %s", mappedHash)
+	}
+	s.note(name+"-start", record{"pid": c.pid, "processStat": string(stat), "exe": s.core, "mappedExecutableSha256": mappedHash, "expectedExecutableSha256": s.expectedCoreHash, "deadlineSeconds": 90})
 	return c
 }
 func (s *suite) stop(name string, c *child) {
@@ -311,7 +1177,7 @@ func freePort() int {
 func (s *suite) ready(port int) {
 	deadline := time.Now().Add(12 * time.Second)
 	for time.Now().Before(deadline) {
-		code, _, e := httpRequest(port, "GET", "/version", "Bearer stage6-local-secret", nil)
+		code, _, e := httpRequest(port, "GET", "/version", "Bearer "+controllerSecret, nil)
 		if e == nil && code == 200 {
 			return
 		}
@@ -320,12 +1186,12 @@ func (s *suite) ready(port int) {
 	panic("controller not ready")
 }
 func (s *suite) auth(port int) {
-	for _, auth := range []string{"", "Bearer wrong", "Basic stage6-local-secret"} {
+	for _, auth := range []string{"", "Bearer wrong", "Basic " + controllerSecret} {
 		code, _, e := httpRequest(port, "GET", "/version", auth, nil)
 		must(e)
 		s.require(code == 401, "auth accepted: %q", auth)
 	}
-	code, b, e := httpRequest(port, "GET", "/version", "Bearer stage6-local-secret", nil)
+	code, b, e := httpRequest(port, "GET", "/version", "Bearer "+controllerSecret, nil)
 	must(e)
 	actual, e := fullJSON(b)
 	must(e)
@@ -334,22 +1200,23 @@ func (s *suite) auth(port int) {
 }
 
 type fixtures struct {
-	mu                                sync.Mutex
-	ctx                               context.Context
-	cancel                            context.CancelFunc
-	wg                                sync.WaitGroup
-	closers                           []io.Closer
-	requests                          []record
-	primary, backup                   int
-	tcp, udp, http, https, stall, dns int
-	rootCert                          string
-	relayHits                         map[string]int
-	dnsQueries                        int
-	bodyCancelled                     int
-	tlsErrors                         []string
-	stallLifetimes                    []time.Duration
-	tcpEcho, udpEcho                  int
-	active                            map[net.Conn]bool
+	mu                                       sync.Mutex
+	ctx                                      context.Context
+	cancel                                   context.CancelFunc
+	wg                                       sync.WaitGroup
+	closers                                  []io.Closer
+	requests                                 []record
+	primary, alternate, observerOnly, backup int
+	replacement                              int
+	tcp, udp, http, https, stall, dns        int
+	rootCert                                 string
+	relayHits                                map[string]int
+	dnsQueries                               int
+	bodyCancelled                            int
+	tlsErrors                                []string
+	stallLifetimes                           []time.Duration
+	tcpEcho, udpEcho                         int
+	active                                   map[net.Conn]bool
 }
 
 func newFixtures(root string) *fixtures {
@@ -359,7 +1226,10 @@ func newFixtures(root string) *fixtures {
 	f.web(root)
 	f.dnsServer()
 	f.primary = f.socks("primary")
+	f.alternate = f.socks("alternate")
+	f.observerOnly = f.socks("observer-only")
 	f.backup = f.socks("fallback")
+	f.replacement = f.socks("replacement")
 	return f
 }
 func (f *fixtures) listen() net.Listener {
@@ -482,7 +1352,7 @@ func (f *fixtures) web(root string) {
 	go func() { defer f.wg.Done(); _ = s.Serve(l) }()
 	pub, key, e := ed25519.GenerateKey(rand.Reader)
 	must(e)
-	template := &x509.Certificate{SerialNumber: big.NewInt(6), Subject: pkix.Name{CommonName: "Mihomet stage6 fixture"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}}
+	template := &x509.Certificate{SerialNumber: big.NewInt(6), Subject: pkix.Name{CommonName: "Mihomet stage8 fixture"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}}
 	der, e := x509.CreateCertificate(rand.Reader, template, template, pub, key)
 	must(e)
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
@@ -740,7 +1610,7 @@ func tcpCheck(port, target int, host string) error {
 		return e
 	}
 	defer c.Close()
-	payload := []byte("stage6-actual-core-TCP")
+	payload := []byte("stage8-actual-core-TCP")
 	_, e = c.Write(payload)
 	if e != nil {
 		return e
@@ -767,7 +1637,7 @@ func udpCheck(port, target int, host string) error {
 	}
 	defer u.Close()
 	_ = u.SetDeadline(time.Now().Add(3 * time.Second))
-	payload := []byte("stage6-actual-core-UDP")
+	payload := []byte("stage8-actual-core-UDP")
 	b := append([]byte{0, 0, 0}, dest(host, target)...)
 	b = append(b, payload...)
 	_, e = u.Write(b)
@@ -823,7 +1693,7 @@ bind-address: 127.0.0.1
 log-level: debug
 socks-port: %d
 external-controller: 127.0.0.1:%d
-secret: stage6-local-secret
+secret: %s
 profile: {store-selected: false, store-fake-ip: false}
 dns:
   enable: true
@@ -854,7 +1724,7 @@ proxy-groups:
     fallback: 'explicit/备用'
     least-load: {observatory: shared, selector: [opaque/], expected: 3}
 rules: ['MATCH,arbitrary-balancer']
-`, socks, controller, f.dns, measurement, f.primary, second, f.backup)
+`, socks, controller, controllerSecret, f.dns, measurement, f.primary, second, f.backup)
 }
 func (s *suite) runtimeCase(f *fixtures, name, mode, method, url string, good, mixed bool, env []string) {
 	socks, controller := freePort(), freePort()
@@ -970,7 +1840,7 @@ func (s *suite) runtimeCase(f *fixtures, name, mode, method, url string, good, m
 	// actual child home so the negative case reaches capability admission.
 	bad := s.config(filepath.Join(name+"-home", "bad-update"), base+"required-capabilities: [{id: fixture.unavailable, revision: 1}]\n")
 	body, _ := json.Marshal(map[string]string{"path": bad})
-	status, rejectedBody, e := httpRequest(controller, "PUT", "/configs", "Bearer stage6-local-secret", body)
+	status, rejectedBody, e := httpRequest(controller, "PUT", "/configs", "Bearer stage8-local-secret", body)
 	must(e)
 	s.require(status == 400, "bad reload accepted: %d %s", status, rejectedBody)
 	rejection, e := fullJSON(rejectedBody)
@@ -982,10 +1852,10 @@ func (s *suite) runtimeCase(f *fixtures, name, mode, method, url string, good, m
 	must(udpCheck(socks, f.udp, "dns.example.invalid"))
 	s.note(name+"-rejected-update", record{"path": bad, "status": status, "response": rejection, "liveTCP": true, "liveUDP": true})
 	// Removing both groups/observer through the actual controller retires leases.
-	replacement := strings.Replace(base, "rules: [MATCH,DIRECT]", "rules: ['MATCH,DIRECT']", 1) + fmt.Sprintf("external-controller: 127.0.0.1:%d\nsecret: stage6-local-secret\nsocks-port: %d\n", controller, socks)
+	replacement := strings.Replace(base, "rules: [MATCH,DIRECT]", "rules: ['MATCH,DIRECT']", 1) + fmt.Sprintf("external-controller: 127.0.0.1:%d\nsecret: stage8-local-secret\nsocks-port: %d\n", controller, socks)
 	p = s.config(filepath.Join(name+"-home", "reload"), replacement)
 	body, _ = json.Marshal(map[string]string{"path": p})
-	status, b, e := httpRequest(controller, "PUT", "/configs", "Bearer stage6-local-secret", body)
+	status, b, e := httpRequest(controller, "PUT", "/configs", "Bearer stage8-local-secret", body)
 	must(e)
 	s.require(status == 204, "reload: %d %s", status, b)
 	s.auth(controller)
@@ -1013,10 +1883,10 @@ func (s *suite) tunPermission() {
 		extra := ""
 		if filters {
 			name = "tun-package-filter-required"
-			extra = "  include-package: [org.mihomet.stage6.nonexistent]\n"
+			extra = "  include-package: [org.mihomet.stage8.nonexistent]\n"
 		}
 		controller := freePort()
-		text := "mode: rule\nlog-level: debug\nrules: ['MATCH,DIRECT']\n" + fmt.Sprintf("external-controller: 127.0.0.1:%d\nsecret: stage6-local-secret\ntun:\n  enable: true\n  device: MihometStage6\n  stack: gvisor\n  auto-route: false\n  auto-detect-interface: false\n", controller) + extra
+		text := "mode: rule\nlog-level: debug\nrules: ['MATCH,DIRECT']\n" + fmt.Sprintf("external-controller: 127.0.0.1:%d\nsecret: %s\ntun:\n  enable: true\n  device: MihometStage8\n  stack: gvisor\n  auto-route: false\n  auto-detect-interface: false\n", controller, controllerSecret) + extra
 		c := s.start(name, text, nil)
 		s.ready(controller)
 		s.auth(controller)
@@ -1038,7 +1908,7 @@ func (s *suite) runtime() {
 	f := newFixtures(s.root)
 	defer func() {
 		f.close()
-		f.writeEvidence(s.root)
+		f.writeEvidence(s.root, "loopback-runtime-evidence.json")
 	}()
 	httpURL := fmt.Sprintf("http://127.0.0.1:%d/redirect", f.http)
 	s.runtimeCase(f, "basic-mixed-dns", "basic", "GET", httpURL, true, true, nil)
@@ -1060,18 +1930,23 @@ func (s *suite) runtime() {
 		s.require(headers.Get("User-Agent") != "" && headers.Get("Sec-Fetch-Mode") == "navigate", "missing navigation headers: %v", headers)
 	}
 }
-func (f *fixtures) writeEvidence(root string) {
+func (f *fixtures) writeEvidence(root, name string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	writeJSON(filepath.Join(root, "loopback-fixture-evidence.json"), record{"requests": f.requests, "relayHits": f.relayHits, "dnsQueries": f.dnsQueries, "defaultTLSVerificationNeverDisabled": true, "testRootIsExplicitProcessEnv": true, "serverTLSErrors": f.tlsErrors, "stallLifetimes": f.stallLifetimes, "bodyCancelled": f.bodyCancelled})
+	writeJSON(filepath.Join(root, name), record{"requests": f.requests, "relayHits": f.relayHits, "dnsQueries": f.dnsQueries, "defaultTLSVerificationNeverDisabled": true, "testRootIsExplicitProcessEnv": true, "serverTLSErrors": f.tlsErrors, "stallLifetimes": f.stallLifetimes, "bodyCancelled": f.bodyCancelled})
 }
 func main() {
-	core := flag.String("core", "", "actual core executable")
-	hash := flag.String("sha256", "", "expected actual ELF hash")
+	selected := flag.String("selected", "", "single selected path for old/new replacement tests and actual execution")
+	newImage := flag.String("new-image", "", "actual stage8 Android core executable")
+	newHash := flag.String("new-sha256", "", "expected stage8 core ELF hash")
+	legacyImage := flag.String("legacy-image", "", "same-version old-semantics Android control")
+	legacyHash := flag.String("legacy-sha256", "", "expected old-semantics control hash")
 	root := flag.String("work", "", "owned guest directory")
 	version := flag.String("version", "", "local candidate version")
 	flag.Parse()
-	s := &suite{root: *root, core: *core, version: *version}
+	s := &suite{root: *root, core: *selected, version: *version, newImage: *newImage,
+		legacyImage: *legacyImage, newHash: *newHash, legacyHash: *legacyHash,
+		expectedCoreHash: *newHash}
 	status := 1
 	defer func() {
 		if e := recover(); e != nil {
@@ -1092,16 +1967,16 @@ func main() {
 				s.note("emergency-child-reap", record{"pid": c.pid, "exitCode": c.cmd.ProcessState.ExitCode(), "reaped": errors.Is(syscall.Kill(c.pid, 0), syscall.ESRCH)})
 			}
 		}
-		writeJSON(filepath.Join(s.root, "result.json"), record{"exitCode": status, "records": s.records, "coreSha256": *hash, "uid": os.Getuid(), "goOS": runtime.GOOS, "goArch": runtime.GOARCH, "probeGoVersion": runtime.Version(), "version": *version})
+		writeJSON(filepath.Join(s.root, "result.json"), record{"exitCode": status, "records": s.records, "coreSha256": *newHash, "legacyControlSha256": *legacyHash, "capabilities": s.caps, "selectedPath": s.core, "uid": os.Getuid(), "goOS": runtime.GOOS, "goArch": runtime.GOARCH, "probeGoVersion": runtime.Version(), "version": *version})
 		os.Exit(status)
 	}()
-	b, e := os.ReadFile(s.core)
-	must(e)
-	sum := sha256.Sum256(b)
-	s.require(hex.EncodeToString(sum[:]) == *hash, "ELF identity mismatch")
+	s.require(*root != "" && *selected != "" && *newImage != "" && *legacyImage != "", "work/new/legacy/selected image paths are required")
+	s.require(*newHash != "" && *legacyHash != "" && *newHash != *legacyHash, "distinct new and legacy image identities are required")
 	s.require(os.Getuid() != 0, "must exercise unprivileged shell")
+	s.selectedGate()
 	s.cli()
 	s.runtime()
+	s.semanticRuntime()
 	s.tunPermission()
 	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
 	status = 0

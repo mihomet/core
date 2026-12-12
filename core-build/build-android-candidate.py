@@ -65,7 +65,7 @@ def build(work, abi, ndk):
     if arm:
         env.extend(['-e', f'GOARM={arm}'])
     version = inputs['localCandidateVersion']
-    assert re.fullmatch(r'v1\.19\.34-local-stage6-[0-9a-f]{7}', version)
+    assert re.fullmatch(r'v1\.19\.34-local-stage8-[0-9a-f]{7}', version)
     stamp = inputs['buildTime']
     script = f'''go version >&2
       go env -json > /work/{phase}/go-env.json
@@ -84,7 +84,7 @@ def build(work, abi, ndk):
     assert '#define __ANDROID_MIN_SDK_VERSION__ 26' in macros or '#define __ANDROID_API__ 26' in macros
     path = folder / f'libmihomo-{abi}.so'
     result = inspect_elf(path, abi, ndk, folder)
-    result.update({'abi': abi, 'sourceCommit': inputs['acceptedCommit'], 'patchSha256': inputs['patchSha256'],
+    result.update({'abi': abi, 'stage7Commit': inputs['stage7Commit'], 'patchSha256': inputs['patchSha256'],
                    'sourceFilesSha256': inputs['sourceFilesSha256'], 'version': version, 'buildTime': stamp,
                    'ndk': str(ndk), 'ndkSourceProperties': (ndk / 'source.properties').read_text(),
                    'compilerDriver': cc, 'compilerDriverSha256': checks.digest(toolchain / cc),
@@ -97,7 +97,7 @@ def build(work, abi, ndk):
                    'tags': ['with_gvisor'], 'CGO_ENABLED': 1,
                    'GOOS': 'android', 'GOARCH': arch, 'GOARM': arm or None, 'publishable': False})
     checks.check_inputs(work)
-    dist = checks.REPO / 'core-build/dist/stage6-local'
+    dist = checks.REPO / 'core-build/dist/stage8-local'
     dist.mkdir(parents=True, exist_ok=True)
     destination = dist / path.name
     assert not destination.exists(), 'Do not replace previous artifact identity'
@@ -107,10 +107,79 @@ def build(work, abi, ndk):
     print(json.dumps(result, indent=2), flush=True)
 
 
+def build_legacy_control(work, ndk):
+    """Build stage6 semantics from the exact accepted prefix with the stage8 version.
+
+    This x86_64 Android ELF is only a same-path/same-version admission control;
+    it is never included in the three new ABI candidate set or app packaging.
+    """
+    inputs = checks.check_inputs(work)
+    ndk = ndk.resolve()
+    toolchain = ndk / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
+    phase = 'legacy-control-x86_64'
+    cc = 'x86_64-linux-android26-clang'
+    env = ['-v', f'{ndk}:/ndk:ro', '-e', 'CGO_ENABLED=1', '-e', 'GOOS=android',
+           '-e', 'GOARCH=amd64', '-e', f'CC=/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/{cc}']
+    version, stamp = inputs['localCandidateVersion'], inputs['buildTime']
+    assert re.fullmatch(r'v1\.19\.34-local-stage8-[0-9a-f]{7}', version)
+    script = f'''go version >&2
+      go env -json > /work/{phase}/go-env.json
+      go list -m -json all > /work/{phase}/modules.json
+      "$CC" --version > /work/{phase}/clang-version.txt
+      "$CC" -dM -E -x c /dev/null > /work/{phase}/clang-macros.txt
+      go build -mod=readonly -p 2 -tags with_gvisor -trimpath -buildvcs=false \\
+        -ldflags '-X github.com/metacubex/mihomo/constant.Version={version} -X github.com/metacubex/mihomo/constant.BuildTime={stamp} -w -s -buildid=' \\
+        -o /work/{phase}/libmihomo-legacy-x86_64.so .
+      go version -m /work/{phase}/libmihomo-legacy-x86_64.so > /work/{phase}/go-build-info.txt'''
+    code = checks.container(work, phase, script, extra=env, source_dir='legacy/source')
+    if code:
+        raise SystemExit(code)
+    folder = work / phase
+    macros = (folder / 'clang-macros.txt').read_text()
+    assert '#define __ANDROID_MIN_SDK_VERSION__ 26' in macros or '#define __ANDROID_API__ 26' in macros
+    path = folder / 'libmihomo-legacy-x86_64.so'
+    result = inspect_elf(path, 'x86_64', ndk, folder)
+    result.update({
+        'purpose': 'stage8 Android same-path/same-version old-semantics control only',
+        'stage7Commit': inputs['stage7Commit'],
+        'sourcePatchBytes': inputs['acceptedPrefixBytes'],
+        'sourcePatchSha256': inputs['acceptedPrefixSha256'],
+        'legacySourceFilesSha256': inputs['legacyControlSourceFilesSha256'],
+        'version': version,
+        'buildTime': stamp,
+        'ndk': str(ndk),
+        'ndkSourceProperties': (ndk / 'source.properties').read_text(),
+        'compilerDriver': cc,
+        'compilerDriverSha256': checks.digest(toolchain / cc),
+        'compilerBinarySha256': checks.digest((toolchain / 'clang').resolve()),
+        'goImage': checks.GO_IMAGE,
+        'androidApiLinkInputs': {str(p.relative_to(ndk)): checks.digest(p)
+          for p in (ndk / 'toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/x86_64-linux-android/26').iterdir()
+          if p.name in {'crtbegin_dynamic.o', 'crtend_android.o', 'libc.so', 'libm.so', 'libdl.so', 'liblog.so'}},
+        'tags': ['with_gvisor'],
+        'CGO_ENABLED': 1,
+        'GOOS': 'android',
+        'GOARCH': 'amd64',
+        'publishable': False,
+    })
+    checks.check_inputs(work)
+    dist = checks.REPO / 'core-build/dist/stage8-controls'
+    dist.mkdir(parents=True, exist_ok=True)
+    destination = dist / path.name
+    assert not destination.exists(), 'Do not replace previous control identity'
+    shutil.copy2(path, destination)
+    assert checks.digest(destination) == result['sha256']
+    checks.save(folder / 'artifact.json', result)
+    print(json.dumps(result, indent=2), flush=True)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('abi', choices=checks.ABIS)
+    parser.add_argument('abi', choices=[*checks.ABIS, 'legacy-control-x86_64'])
     parser.add_argument('--work', required=True, type=Path)
     parser.add_argument('--ndk', type=Path, default=Path('/home/misha/Android/ndk/android-ndk-r29'))
     args = parser.parse_args()
-    build(args.work.resolve(), args.abi, args.ndk)
+    if args.abi == 'legacy-control-x86_64':
+        build_legacy_control(args.work.resolve(), args.ndk)
+    else:
+        build(args.work.resolve(), args.abi, args.ndk)

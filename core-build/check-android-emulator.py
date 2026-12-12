@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import socket
@@ -39,19 +40,29 @@ def owns_listening_ports(pid, ports):
     return set(ports) <= found
 
 
+def phone_service_present(service_list):
+    """Detect the exact Android telephony binder service, not similar names."""
+    for line in service_list.splitlines():
+        head = line.split(':', 1)[0].strip()
+        head = re.sub(r'^(?:\[\d+\]\s*|\d+\s+)', '', head)
+        if head == 'phone':
+            return True
+    return False
+
+
 class OwnedAVD:
     def __init__(self, work, api):
         self.work, self.api = work, api
         self.phase = work / f'android-api{api}'
         self.phase.mkdir()
         self.token = uuid.uuid4().hex
-        self.name = f'mihomet_core6_{api}_{self.token[:8]}'
+        self.name = f'mihomet_core8_{api}_{self.token[:8]}'
         self.port = 5590 if api == 26 else 5592
         self.serial = f'emulator-{self.port}'
         self.avds = self.phase / 'avds'
         self.avds.mkdir()
         self.avd = self.avds / (self.name + '.avd')
-        self.guest = '/data/local/tmp/mihomet-core6-' + self.token
+        self.guest = '/data/local/tmp/mihomet-core8-' + self.token
         self.env = dict(os.environ, ANDROID_AVD_HOME=str(self.avds),
                         ANDROID_USER_HOME=str(self.phase / 'android-user'),
                         ANDROID_EMULATOR_HOME=str(self.phase / 'emulator-home'),
@@ -126,7 +137,7 @@ class OwnedAVD:
         self.start_ticks = Path(f'/proc/{self.process.pid}/stat').read_text().rsplit(') ', 1)[1].split()[19]
         checks.save(self.phase / 'owner.json', {'token': self.token, 'pid': self.process.pid,
                     'startTicks': self.start_ticks, 'avdDirectory': str(self.avd),
-                    'serial': self.serial, 'argv': argv, 'cpus': cpus, 'ramMiB': 1536,
+                    'serial': self.serial, 'guestDirectory': self.guest, 'argv': argv, 'cpus': cpus, 'ramMiB': 1536,
                     'sdkEmulatorSha256': checks.digest(SDK / 'emulator/emulator'),
                     'adbSha256': checks.digest(SDK / 'platform-tools/adb')})
         ports_deadline = time.monotonic() + 20
@@ -153,7 +164,25 @@ class OwnedAVD:
         print('Booted verified owned', self.serial, self.name, flush=True)
 
     def run_probe(self):
-        self.adb('shell', 'svc wifi disable; svc data disable')
+        if self.api == 35:
+            wifi = self.adb('shell', 'svc wifi disable')
+            services = self.adb('shell', 'service list')['stdout']
+            has_phone = phone_service_present(services)
+            data_disable = self.adb('shell', 'svc data disable') if has_phone else None
+            wifi_state = self.adb('shell', 'settings get global wifi_on')['stdout'].strip()
+            assert wifi_state == '0', ('Wi-Fi remained enabled after disable', wifi_state)
+            checks.save(self.phase / 'network-isolation.json', {
+                'api': self.api,
+                'wifiDisabled': wifi['exitCode'] == 0 and wifi_state == '0',
+                'wifiStateReadback': wifi_state,
+                'phoneServicePresent': has_phone,
+                'cellularDataControl': 'disabled' if data_disable else 'unavailable-no-phone-service',
+                'cellularDisableOperation': data_disable,
+                'serviceListSha256': hashlib.sha256(services.encode()).hexdigest(),
+                'allConfiguredProbeAndProxyEndpointsUseOwnedLoopbackFixtures': True,
+            })
+        else:
+            self.adb('shell', 'svc wifi disable; svc data disable')
         self.adb('shell', 'dumpsys connectivity')
         self.adb('shell', 'pm list packages -3')
         self.adb('shell', 'dumpsys activity services')
@@ -161,20 +190,31 @@ class OwnedAVD:
         self.adb('shell', 'cat /proc/sys/kernel/random/boot_id; date -u; getprop ro.build.fingerprint')
         self.adb('shell', f'test ! -e {self.guest} && mkdir -m 700 {self.guest} && '
                  f'printf %s {self.token} > {self.guest}/owner')
-        artifact = self.work / 'build-x86_64/libmihomo-x86_64.so'
+        new_artifact = self.work / 'build-x86_64/libmihomo-x86_64.so'
+        new_meta = json.loads((self.work / 'build-x86_64/artifact.json').read_text())
+        legacy_artifact = self.work / 'legacy-control-x86_64/libmihomo-legacy-x86_64.so'
+        legacy_meta = json.loads((self.work / 'legacy-control-x86_64/artifact.json').read_text())
         probe = self.work / 'build-probe/android-core-probe'
-        self.adb('push', str(artifact), self.guest + '/core', timeout=40)
+        artifact = new_artifact
+        assert checks.digest(new_artifact) == new_meta['sha256']
+        assert checks.digest(legacy_artifact) == legacy_meta['sha256']
+        assert new_meta['version'] == legacy_meta['version']
+        assert new_meta['sha256'] != legacy_meta['sha256']
+        self.adb('push', str(new_artifact), self.guest + '/core', timeout=40)
+        self.adb('push', str(new_artifact), self.guest + '/new-core', timeout=40)
+        self.adb('push', str(legacy_artifact), self.guest + '/legacy-core', timeout=40)
         self.adb('push', str(probe), self.guest + '/probe', timeout=40)
         self.adb('shell', f'test "$(cat {self.guest}/owner)" = {self.token} && '
-                 f'chmod 700 {self.guest}/core {self.guest}/probe && mkdir {self.guest}/evidence')
+                 f'chmod 700 {self.guest}/core {self.guest}/new-core {self.guest}/legacy-core {self.guest}/probe && mkdir {self.guest}/evidence')
         version = json.loads((self.work / 'input.json').read_text())['localCandidateVersion']
         script = (f'set -eu; test "$(cat {self.guest}/owner)" = {self.token}; '
                   'unset SSL_CERT_FILE SSL_CERT_DIR; '
                   f'export HOME={self.guest}; '
-                  f'timeout 240s {self.guest}/probe -core {self.guest}/core '
-                  f'-sha256 {checks.digest(artifact)} -version {shlex.quote(version)} '
-                  f'-work {self.guest}/evidence')
-        result = self.adb('shell', script, timeout=255, allow_failure=True)
+                  f'timeout 600s {self.guest}/probe -selected {self.guest}/core '
+                  f'-new-image {self.guest}/new-core -new-sha256 {new_meta["sha256"]} '
+                  f'-legacy-image {self.guest}/legacy-core -legacy-sha256 {legacy_meta["sha256"]} '
+                  f'-version {shlex.quote(version)} -work {self.guest}/evidence')
+        result = self.adb('shell', script, timeout=615, allow_failure=True)
         # Discovery has already exited. Restore only the owned unreadable test
         # input so adb pull can export the complete raw evidence afterwards.
         unreadable = self.guest + '/evidence/unread-profile.yaml'
@@ -242,6 +282,31 @@ def build_probe(work, ndk):
                 'purpose': 'Loopback fixture/client, actual candidate remains separate executable'})
 
 
+def validate_probe_inputs(work):
+    """Fail before creating an AVD unless all exact executable inputs are present."""
+    data = json.loads((work / 'input.json').read_text())
+    candidate_dir = work / 'build-x86_64'
+    legacy_dir = work / 'legacy-control-x86_64'
+    probe_dir = work / 'build-probe'
+    candidate = json.loads((candidate_dir / 'artifact.json').read_text())
+    legacy = json.loads((legacy_dir / 'artifact.json').read_text())
+    probe = json.loads((probe_dir / 'provenance.json').read_text())
+    assert checks.digest(candidate_dir / 'libmihomo-x86_64.so') == candidate['sha256']
+    assert candidate['sha256'] != legacy['sha256']
+    assert candidate['version'] == legacy['version'] == data['localCandidateVersion']
+    assert candidate['patchSha256'] == data['patchSha256']
+    assert candidate['sourceFilesSha256'] == data['sourceFilesSha256']
+    assert legacy['sourcePatchSha256'] == data['acceptedPrefixSha256']
+    assert legacy['legacySourceFilesSha256'] == data['legacyControlSourceFilesSha256']
+    assert checks.digest(legacy_dir / 'libmihomo-legacy-x86_64.so') == legacy['sha256']
+    assert checks.digest(probe_dir / 'android-core-probe') == probe['sha256']
+    assert probe['sourceFiles'] == checks.source_files(probe_dir.parent / 'probe-source')
+    assert probe['sourceFiles'] == checks.source_files(checks.REPO / 'core-build/android-probe')
+    return {'candidateSha256': candidate['sha256'], 'legacyControlSha256': legacy['sha256'],
+            'probeSha256': probe['sha256'], 'sameVersion': candidate['version'],
+            'probeSourcesExact': True}
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('phase', choices=['build-probe', 'api26', 'api35'])
@@ -252,6 +317,8 @@ if __name__ == '__main__':
     if args.phase == 'build-probe':
         build_probe(args.work, args.ndk)
     else:
+        prerequisite = validate_probe_inputs(args.work)
+        checks.save(args.work / f'{args.phase}-input-validation.json', prerequisite)
         avd = OwnedAVD(args.work, int(args.phase[3:]))
         try:
             avd.launch()
