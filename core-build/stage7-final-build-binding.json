@@ -1,0 +1,146 @@
+{
+  "schema": 1,
+  "stage": "core-stage7-semantic-identity",
+  "scope": "host source, pinned Xray reference, loopback runtime, and selected-executable capability admission",
+  "canonical": {
+    "path": "core-patch/mihomo-android-nonroot.patch",
+    "bytes": 688137,
+    "sha256": "59f4a8485cf6fbef98c4acd13749395b8cde72a81a65833622f58636e1915553",
+    "acceptedPrefixBytes": 566235,
+    "acceptedPrefixSha256": "bf6401f6daa0f25f9d27df8b80ccb9069fa4345816df21ccbcd80b87a166b735"
+  },
+  "executedSource": {
+    "inputMap": "core-build/stage7-source-inputs.json",
+    "inputMapBytes": 122884,
+    "inputMapSha256": "5be17b913c8b75bfc2995c57a345680c4af1ff6f1966bb350e2d6a1aa245a871",
+    "sourceFiles": 1142,
+    "freshPinnedArchiveApplyMatchesAllSources": true,
+    "readbackArtifact": "source-readback.json",
+    "readbackSha256": "9798238d0648d57a642c07977be04e78e535aedc21889715fd25041a7dc58370",
+    "baseArchiveSha256": "3ce4f75e0b660d8d396a5707c2125cada12da558e249ba97c7ca2d5c62b0ef3a",
+    "baseArchiveFiles": 1050
+  },
+  "go": {
+    "containerImage": "golang@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f",
+    "version": "go1.26.12",
+    "limits": {
+      "outerLock": "/home/misha/Projects/mihomet-collaboration/build-resources.lock",
+      "cpus": 2,
+      "memory": "3GiB",
+      "GOMAXPROCS": 2,
+      "GOMEMLIMIT": "2GiB",
+      "parallelism": 2
+    },
+    "ordinary": {
+      "packagesPass": 8,
+      "testPassEvents": 496,
+      "skips": 0,
+      "failures": 0,
+      "rawLog": "go/ordinary.jsonl",
+      "sha256": "51c7a212d6c64f94cb9ac39c44fbce3ee6a2f19ae07cbd22e12831e92d46bfea"
+    },
+    "raceCount3": {
+      "packagesPass": 8,
+      "testPassEvents": 1488,
+      "skips": 0,
+      "failures": 0,
+      "rawLog": "go/race.jsonl",
+      "sha256": "fabf2cd684938e3c51f3236f63fea7bb4d6e14380ae23c3d63707478fc90c72d"
+    },
+    "vetExit": 0,
+    "buildExit": 0,
+    "goLogSha256": "2f4b5875dbda4ff12639f3d8e121212813c79f6ac0e5dc5f004b216b21160658",
+    "buildInfoSha256": "2078c44f6253c5161eb4aec84c241d6f01f52b46ae82517a720c2bfc3c2e45a3"
+  },
+  "xrayReference": {
+    "commit": "a4a3dff5b20c2faae567b742c172c7b95e75c083",
+    "unchangedPinnedFiles": 1187,
+    "testBridgeFiles": 2,
+    "actualCases": 9,
+    "result": "PASS",
+    "runLogSha256": "4ae491e9e3bfd9380879825d85de661945d0dae2c3d4a41c3d59e8a0ebfd53f2",
+    "sourceProvenanceSha256": "7d1741a5c01358c76a4a01fef135f3687d95da97c6e834ea40b23ca8b4af5b87",
+    "vectorsSha256": "f335cf0738d5f56f812bc418b667d9cb4a3caa4ebb1380f9169850761c3fc896"
+  },
+  "executables": {
+    "new": {
+      "sha256": "3bd275afcc25a6c29b37dd86164f40950c3a3b9bc6f5c2edd576594fa9359d6c",
+      "bytes": 71935271,
+      "platform": "linux/amd64"
+    },
+    "acceptedOld": {
+      "sha256": "9ec569ce35cf2826a43710115355cda3ba36867952d8a8f9a128cd592ab11570",
+      "bytes": 71911091
+    },
+    "stock": {
+      "sha256": "1d62f0df508e3837eab605fcb148d2e0dc284b175ef47044c0ad9995223bc8a4",
+      "bytes": 71037821
+    },
+    "admissions": 42,
+    "actualConfigRows": 14,
+    "samePathSameVersion": {
+      "oldNewOld": [
+        false,
+        true,
+        false
+      ],
+      "newOldNew": [
+        true,
+        false,
+        true
+      ]
+    },
+    "heldDescriptorSurvivesPathReplacement": true,
+    "authenticatedControllers": 2,
+    "controllerAuthStatuses": [
+      401,
+      401,
+      401,
+      200
+    ],
+    "controllerExitCodes": [
+      0,
+      0
+    ],
+    "allControllersReaped": true,
+    "correctedLocalResultSha256": "4772db41593ae6e8a3d08435f8d2f0992f4bd5759799fcdb1d25c780d2d32681",
+    "correctedLocalVerifierSha256": "8d7d68b7f4d2825e90713e1234e675b4cf1d9a8d593abc07ae10919dd46485d2",
+    "independentCoordinatorResultSha256": "bfa871efac8794a26acb19d773f37c7cdd32a06a51aab88190cbb2c6051c40a4"
+  },
+  "regressions": {
+    "acceptedPrefixRegressionsUnchanged": 5,
+    "stage7UnresolvedMappedRegressionSha256": "36ea18e8808a4f46c612bd11a17dee382bb428bdf50180c1e342596c3be4ea3c",
+    "allSixPassOrdinaryAndRaceCount3": true,
+    "testNames": [
+      "TestCoordinatorXrayConstructorDuringRefresh",
+      "TestCoordinatorXrayExcludedSourceRefreshKeepsSelectedObservation",
+      "TestCoordinatorXraySubjectDialerCannotReenterItsBalancer",
+      "TestCoordinatorXraySelectionAdmissionCannotUseUnappliedPublication",
+      "TestCoordinatorXraySelectionCannotAdmitMixedSourcePublication",
+      "TestCoordinatorScopedMissingRuntimeDespiteUnrelatedProvider"
+    ]
+  },
+  "failedHarnessAttempt": {
+    "classification": "verifier expectation defect; new correctly accepts standalone scoped capability when subject-map is absent",
+    "failedLogSha256": "40260d68107afe557f5f03d64886b153b1e0001f6acaaab8ddce19ff760608f2",
+    "preCorrectionVerifierSha256": "b2a9d749c265c0921b8026827082eb24eeb2306eca4e7bba85d815bbfe4efb25",
+    "correctedCaseExpectedBinaries": [
+      "new",
+      "stock"
+    ],
+    "mappingMissingScopedAndFiniteCasesRemainNegative": true
+  },
+  "previousImmutableBundles": {
+    "stage5ManifestSha256": "4dee5eaded17b1276a0d888a055cc91e8384cb6cfdda8aee855b8af21ecf3526",
+    "stage5FilesReadBack": 324,
+    "stage6ManifestSha256": "f2bf5d210cedd08379517499a6e7f0a7ee12dcbc27a8fe819bcc0850d843bbd4",
+    "stage6FilesReadBack": 2636
+  },
+  "openGates": [
+    "full upstream ordinary and with_gvisor qualification if required by the next assignment",
+    "three Android ABI/API26 builds for this new patch",
+    "new Android API26/API35 runtime qualification",
+    "application converter and executable-preflight integration",
+    "protect/TUN/TProxy, ARM execution, physical-root, release/sign/pin qualification"
+  ]
+}

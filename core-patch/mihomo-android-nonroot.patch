@@ -17580,16 +17580,21 @@ index 9f64cd0..fa4b7a1 100644
 +	return false
 +}
 diff --git a/config/config.go b/config/config.go
-index 461b777..456090b 100644
+index 461b777..a7b7016 100644
 --- a/config/config.go
 +++ b/config/config.go
-@@ -912,6 +912,11 @@ func parseProxies(cfg *RawConfig, budgets ...*outboundgroup.LeastLoadBudget) (pr
+@@ -912,6 +912,16 @@ func parseProxies(cfg *RawConfig, budgets ...*outboundgroup.LeastLoadBudget) (pr
  	if err != nil {
  		return nil, nil, err
  	}
 +	for _, policy := range xrayPolicies {
-+		if policy.SubjectMap != nil && !hasRequiredCapability(cfg.RequiredCapabilities, C.CapabilityXrayScopedSubjects) {
-+			return nil, nil, fmt.Errorf("xray subject-map: required-capabilities must explicitly require scoped-subjects revision 1")
++		if policy.SubjectMap != nil {
++			if !hasRequiredCapability(cfg.RequiredCapabilities, C.CapabilityXrayObservatoryFinite) {
++				return nil, nil, fmt.Errorf("xray subject-map: required-capabilities must explicitly require finite-observatory revision 1")
++			}
++			if !hasRequiredCapability(cfg.RequiredCapabilities, C.CapabilityXrayScopedSubjects) {
++				return nil, nil, fmt.Errorf("xray subject-map: required-capabilities must explicitly require scoped-subjects revision 1")
++			}
 +		}
 +	}
  	var xrayRegistry *provider.XrayObservatoryRegistry
@@ -17651,12 +17656,16 @@ index 0000000..7d8728b
 +}
 diff --git a/config/testdata/scoped-subjects/ambiguous-runtime-alias-rejected.output.yaml b/config/testdata/scoped-subjects/ambiguous-runtime-alias-rejected.output.yaml
 new file mode 100644
-index 0000000..183ae01
+index 0000000..042a635
 --- /dev/null
 +++ b/config/testdata/scoped-subjects/ambiguous-runtime-alias-rejected.output.yaml
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,67 @@
 +{
 +  "required-capabilities": [
++    {
++      "id": "mihomet.least-load.xray-observatory-finite",
++      "revision": 1
++    },
 +    {
 +      "id": "mihomet.least-load.scoped-subjects",
 +      "revision": 1
@@ -17774,12 +17783,16 @@ index 0000000..779a356
 +}
 diff --git a/config/testdata/scoped-subjects/arbitrary-original-and-remarks.output.yaml b/config/testdata/scoped-subjects/arbitrary-original-and-remarks.output.yaml
 new file mode 100644
-index 0000000..5f82c3c
+index 0000000..53102f1
 --- /dev/null
 +++ b/config/testdata/scoped-subjects/arbitrary-original-and-remarks.output.yaml
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,78 @@
 +{
 +  "required-capabilities": [
++    {
++      "id": "mihomet.least-load.xray-observatory-finite",
++      "revision": 1
++    },
 +    {
 +      "id": "mihomet.least-load.scoped-subjects",
 +      "revision": 1
@@ -17905,12 +17918,16 @@ index 0000000..3361f14
 +}
 diff --git a/config/testdata/scoped-subjects/distinct-direct-reject.output.yaml b/config/testdata/scoped-subjects/distinct-direct-reject.output.yaml
 new file mode 100644
-index 0000000..6148c14
+index 0000000..b325aa5
 --- /dev/null
 +++ b/config/testdata/scoped-subjects/distinct-direct-reject.output.yaml
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,79 @@
 +{
 +  "required-capabilities": [
++    {
++      "id": "mihomet.least-load.xray-observatory-finite",
++      "revision": 1
++    },
 +    {
 +      "id": "mihomet.least-load.scoped-subjects",
 +      "revision": 1
@@ -18043,12 +18060,16 @@ index 0000000..a83107b
 +}
 diff --git a/config/testdata/scoped-subjects/equal-endpoint-observer-only-aliases.output.yaml b/config/testdata/scoped-subjects/equal-endpoint-observer-only-aliases.output.yaml
 new file mode 100644
-index 0000000..76dc6bf
+index 0000000..b284ba5
 --- /dev/null
 +++ b/config/testdata/scoped-subjects/equal-endpoint-observer-only-aliases.output.yaml
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,92 @@
 +{
 +  "required-capabilities": [
++    {
++      "id": "mihomet.least-load.xray-observatory-finite",
++      "revision": 1
++    },
 +    {
 +      "id": "mihomet.least-load.scoped-subjects",
 +      "revision": 1
@@ -18171,12 +18192,16 @@ index 0000000..b064ca4
 +}
 diff --git a/config/testdata/scoped-subjects/expanded-logical-outbound-rejected.output.yaml b/config/testdata/scoped-subjects/expanded-logical-outbound-rejected.output.yaml
 new file mode 100644
-index 0000000..72fc47b
+index 0000000..e76f10d
 --- /dev/null
 +++ b/config/testdata/scoped-subjects/expanded-logical-outbound-rejected.output.yaml
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,75 @@
 +{
 +  "required-capabilities": [
++    {
++      "id": "mihomet.least-load.xray-observatory-finite",
++      "revision": 1
++    },
 +    {
 +      "id": "mihomet.least-load.scoped-subjects",
 +      "revision": 1
@@ -18348,12 +18373,16 @@ index 0000000..ec4ddb6
 +}
 diff --git a/config/testdata/scoped-subjects/same-tag-distinct-scopes.output.yaml b/config/testdata/scoped-subjects/same-tag-distinct-scopes.output.yaml
 new file mode 100644
-index 0000000..51261ff
+index 0000000..39d2532
 --- /dev/null
 +++ b/config/testdata/scoped-subjects/same-tag-distinct-scopes.output.yaml
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,98 @@
 +{
 +  "required-capabilities": [
++    {
++      "id": "mihomet.least-load.xray-observatory-finite",
++      "revision": 1
++    },
 +    {
 +      "id": "mihomet.least-load.scoped-subjects",
 +      "revision": 1
@@ -18525,10 +18554,10 @@ index 5236edf..16e123e 100644
  			if cfg.Ping != nil {
 diff --git a/config/xray_subjects_test.go b/config/xray_subjects_test.go
 new file mode 100644
-index 0000000..b077076
+index 0000000..46a630c
 --- /dev/null
 +++ b/config/xray_subjects_test.go
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,325 @@
 +package config
 +
 +import (
@@ -18545,7 +18574,7 @@ index 0000000..b077076
 +	C "github.com/metacubex/mihomo/constant"
 +)
 +
-+const scopedRequirement = "[{id: mihomet.least-load.scoped-subjects, revision: 1}]"
++const scopedRequirement = "[{id: mihomet.least-load.xray-observatory-finite, revision: 1}, {id: mihomet.least-load.scoped-subjects, revision: 1}]"
 +
 +func scopedRaw(t *testing.T, mapping string) *RawConfig {
 +	t.Helper()
@@ -18590,11 +18619,24 @@ index 0000000..b077076
 +		}
 +	}
 +	raw := scopedRaw(t, valid)
-+	raw.RequiredCapabilities = xrayNodeFor(t, "[]")
++	raw.RequiredCapabilities = xrayNodeFor(t, "[{id: mihomet.least-load.xray-observatory-finite, revision: 1}]")
 +	if ps, pds, err := parseProxies(raw, budget); err == nil {
 +		closeProxyResources(ps, pds)
-+		t.Fatal("mapping without explicit capability admitted")
++		t.Fatal("mapping without scoped capability admitted")
 +	}
++	raw.RequiredCapabilities = xrayNodeFor(t, "[{id: mihomet.least-load.scoped-subjects, revision: 1}]")
++	if ps, pds, err := parseProxies(raw, budget); err == nil {
++		closeProxyResources(ps, pds)
++		t.Fatal("mapping without finite-observatory capability admitted")
++	}
++	legacy := scopedRaw(t, "{scope: legacy, entries: [{tag: original/A, proxy: 'display/Ω (2)'}]}")
++	legacy.XrayObservatories = xrayNodeFor(t, "named: {mode: basic, subject-selector: ['original/']}")
++	legacy.RequiredCapabilities = xrayNodeFor(t, "[{id: mihomet.least-load.xray-observatory-finite, revision: 1}]")
++	legacyProxy, legacyProviders, legacyErr := parseProxies(legacy, budget)
++	if legacyErr != nil {
++		t.Fatal("finite revision1 without new field changed", legacyErr)
++	}
++	closeProxyResources(legacyProxy, legacyProviders)
 +	raw.RequiredCapabilities = xrayNodeFor(t, scopedRequirement)
 +	ps, pds, err := parseProxies(raw, budget)
 +	if err != nil {

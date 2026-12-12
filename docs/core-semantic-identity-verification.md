@@ -1,155 +1,139 @@
 # Stage7 semantic identity verification
 
-Assigned parent `115edf6a291c29ff193c7523e726725ff597cff8`;
-production baseline `4c0cb30a180a1c72339d0684acee0153c90ca3bb`.
-The original 566235-byte canonical prefix is preserved byte-for-byte with SHA256
+Assigned parent `115edf6a291c29ff193c7523e726725ff597cff8`; the accepted stage6
+production baseline is `4c0cb30a180a1c72339d0684acee0153c90ca3bb` and its verified
+native result was recorded before this stage began. The stage7 source implementation
+is committed locally after that baseline. The exact final production patch is
+**688,137 bytes**, SHA-256
+`59f4a8485cf6fbef98c4acd13749395b8cde72a81a65833622f58636e1915553`.
+Its accepted 566,235-byte prefix remains byte-for-byte exact, SHA-256
 `bf6401f6daa0f25f9d27df8b80ccb9069fa4345816df21ccbcd80b87a166b735`.
-Stage5 and stage6 immutable bundles remain unchanged.
 
-The selected schema and bilingual downstream contract are in
-[core-scoped-subjects.md](core-scoped-subjects.md). The implementation copies and
-validates explicit scoped identities, uses original tag strings in snapshots and
-math, and retains actual adapter pointers/names for graph, publication and traffic.
-No Android/application source or integration pin is part of this stage.
+The final applied Mihomo input contains 1,142 source files. The frozen source input
+map and the final build/executable binding are committed as
+[`stage7-source-inputs.json`](../core-build/stage7-source-inputs.json) and
+[`stage7-final-build-binding.json`](../core-build/stage7-final-build-binding.json).
+The final canonical patch was applied to a clean archive and every resulting file
+matched the executed source map. Five earlier independent provider/graph regressions
+remain exact in the accepted prefix. The additional original mapped-subject
+regression is preserved unchanged in the stage7 delta; its SHA-256 is
+`36ea18e8808a4f46c612bd11a17dee382bb428bdf50180c1e342596c3be4ea3c`.
 
-## Inputs and actual regressions
+The scoped schema and downstream contract are specified in
+[core-scoped-subjects.md](core-scoped-subjects.md). The explicit pair
+`(scope, original tag)` drives subject selection, prefixes, cost rules, ordering
+and ties. Actual runtime adapter identity remains responsible for lookup, graph,
+fallback, publication and TCP/UDP traffic. A scoped `subject-map` requires both
+exact finite-observatory revision 1 and scoped-subjects revision 1. Existing
+finite-observatory revision 1 without `subject-map` retains its accepted Name-based
+meaning. No Android or application source/pin was changed.
 
-Mihomo archive: `0455d0d28c4526937380505153e65a843d8612e8`.
-Xray archive: `a4a3dff5b20c2faae567b742c172c7b95e75c083`.
-A task-owned scratch source began as the exact 1114 accepted stage6 source files.
-The accepted model/observer/native code was extended there, then the new delta
-was appended after the accepted canonical prefix and applied to a fresh archive.
-The final checks execute that fresh applied tree, with every source hash recorded.
+## Source tests and reference
 
-The actual accepted parser fails the new original-tag regression with
-`json: unknown field "subject-map"` (exit 1); the new implementation passes.
-An independent candidate review then found a missing mapping admitted whenever an
-unrelated provider existed. The original regression
-`coordinator_scoped_unresolved_test.go`, SHA256
-`36ea18e8808a4f46c612bd11a17dee382bb428bdf50180c1e342596c3be4ea3c`,
-was copied unchanged. Its actual before run fails only the unrelated-provider case;
-the corrected constructor/graph admission passes ordinary and race count3.
-Positive actual inline-provider resolution, unselected mapping resolution,
-reservation reuse, later removal/restoration and generation controls also pass.
-The old dormant-on-any-provider draft is superseded by the strict initial gate.
+The accepted Mihomo base is `0455d0d28c4526937380505153e65a843d8612e8`; the pinned
+Xray reference is `a4a3dff5b20c2faae567b742c172c7b95e75c083`. The final source run
+used the pinned Go 1.26.12 container
+`golang@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f`.
+Ordinary tests passed in all 8 affected packages with 496 test/subtest pass events,
+zero skips and zero failures. Race tests passed at count 3 in the same 8 packages
+with 1,488 pass events, zero skips and zero failures. `go vet` and the source-matched
+Linux/amd64 build both exited 0. Raw JSON event logs, build information, exact
+commands, container limits and source input hashes are in the delivery bundle.
 
-All five prior original independent regressions remain exact bytes in the accepted
-prefix and final source. The affected provider/config checks rerun their actual
-constructor, excluded refresh, graph and pre-callback/two-source publication tests.
-New scoped adaptations retain actual source publication and pause only callbacks
-or returned snapshots, with runtime labels differing from semantic prefix tags.
+The real pinned Xray reference exercised actual config construction,
+`WeightManager`, least-load selection and `Manager.Select` for 9 shared cases.
+The reference corpus includes 1,187 pinned Xray files unchanged and only its two
+existing test bridge files. It passed without changing pinned algorithm sources.
+Core tests cover original-tag costs and tie behavior, runtime-name disagreement,
+scopes and aliases, provider refresh/removal/replacement, epochs and coherent
+publication, graph cycles, bounded reservations and teardown. Basic and burst
+loopback HTTP cases return the actual intended adapter; controlled TCP and UDP
+payloads and per-call counters verify which adapter carried traffic. The synthetic
+client fixtures preserve exact expected configs and admission/membership behavior.
 
-## Reference and runtime coverage
+The additional actual unresolved-mapped-subject regression was first reproduced
+against the prior implementation: a missing mapped runtime target was accepted
+when an unrelated provider existed. The unchanged original test now passes with
+legitimate provider-resolution and reservation-reuse controls. Its ordinary and
+race-count-3 results are retained with the final run evidence. The stock control
+accepted a standalone unknown `required-capabilities` marker, while it rejected
+some mapped-observatory configs; therefore a marker cannot guarantee fail-closed
+behavior and the application must preflight the exact selected executable.
 
-The new shared corpus exercises 3 weight cases, 4 pool cases and 2 independent
-scope/prefix cases. The real pinned Xray reference executes actual config Build,
-WeightManager, private least-load `pickOutbounds`, and outbound Manager.Select.
-Only the existing bridge exposes private selection and supplies immutable statuses;
-no pinned algorithm files are changed. Go1.27.5-X:nodwarf5 runs in the same bounded
-container with its separate existing module/build caches. It passes the 9 cases.
-Core tests compare original-tag weights/nodes and returned adapter pointers with
-oppositely ordered runtime names. Original lexical tie and overflow behavior are
-checked against the same corpus.
+## Executable capability and parser gate
 
-Basic and burst real HTTP tests observe distinct actual adapters with identical
-endpoint semantics. Original-tag auto-zero selects the intended renamed adapter;
-its TCP and UDP connections exchange exact loopback payloads. Runtime chains retain
-the actual runtime name. Per-call counter deltas prove the chosen adapter handled
-each protocol; observer-only aliases remain independently observed. An unobserved
-pool uses only its explicit fallback. Two borrowing groups share one stream and
-retirement of one preserves the other until final teardown.
+The final new Linux/amd64 executable is **71,935,271 bytes**, SHA-256
+`3bd275afcc25a6c29b37dd86164f40950c3a3b9bc6f5c2edd576594fa9359d6c`. The same
+actual bytes were used by the corrected local verifier and the independent
+coordinator readback. The unchanged accepted-stage5 executable was
+`9ec569ce35cf2826a43710115355cda3ba36867952d8a8f9a128cd592ab11570`; the stock
+control was `1d62f0df508e3837eab605fcb148d2e0dc284b175ef47044c0ad9995223bc8a4`.
+These host binaries are test controls, not Android artifacts.
 
-Deterministic clock tests cover original basic order, preserved controls/commas and
-long UTF-8, scope isolation, deep copied metadata, replacement at the same runtime
-name, no stale liveness, removal/restoration, no-op/excluded refresh, shared leases,
-request/timer cancellation and actual concurrent sampling/snapshot/refresh/close.
-Mapped subject→dialer→native cycles are rejected; valid unrelated transport-group
-controls remain admitted. Parsed mapping sizes 1/67/256 pass and 257 refuses.
-Malformed programmatic raw nodes, ambiguous aliases, expanded groups and builtins
-are rejected before activation. Synthetic client fixture outputs are parsed by
-actual config code and their runtime memberships are asserted.
+The corrected verifier completed **42 parser admissions**: 14 actual config
+rows against stock, accepted-old and new executables. Standalone
+`scoped-only-requirement` is accepted by new and stock; it contains no `subject-map`
+and therefore does not activate mapping constraints. Mapping cases missing either
+required capability remain negative for all three binaries. Legacy finite-only
+configuration preserves old Name semantics. Same-path, same-version held-image
+sequences were old→new→old `[false, true, false]` and new→old→new
+`[true, false, true]`; after atomic path replacement, the held new FD continued to
+report the new capability while the path reported accepted-old. Authenticated
+loopback `/version` matched CLI output for both Mihomet controls: missing, wrong
+and wrong-scheme credentials returned 401; the correct Bearer token returned 200.
+Both owned controller processes exited 0 and were reaped. The raw local run is in
+`executable/corrected-local/`; the independent coordinator result is in
+`executable/independent-readback/` in the immutable bundle.
 
-## Final gates
+An earlier verifier attempt failed on an incorrect test expectation for the
+standalone scoped capability. The actual new executable accepted it correctly.
+The corrected expectation admits `{new, stock}` for that row, leaves the two
+mapping-with-missing-capability cases unchanged, and the rerun passed. The failed
+log and pre-correction verifier are retained as harness-defect evidence; production
+semantics were not changed to satisfy the bad expectation.
 
-Canonical final is **686398 bytes**, SHA256
-`578b9d6aa6896ca5f53cb9416aec95319de3702294381bce6b6b31e593356f1e`.
-All 1142 source files match the fresh applied tree. The accepted 566235-byte
-prefix, all five earlier independent regression files and the new unchanged
-unresolved-mapping regression are exact.
-
-The runner used one outer
-`flock -x /home/misha/Projects/mihomet-collaboration/build-resources.lock` for
-each heavy phase. Docker was limited to 2 CPU/3GiB, GOMAXPROCS=2,
-GOMEMLIMIT=2GiB and Go `-p 2`. Go source image was pinned
-`golang@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f`
-(Go1.26.12); Xray used installed Go1.27.5-X:nodwarf5 with separate existing
-module/build caches. Each phase released the shared lock on exit.
-
-Actual fresh-source commands in final-attempt-3, all exit0:
+The actual verification commands, all run under one outer shared lock with Docker
+limited to 2 CPU and 3 GiB, `GOMAXPROCS=2`, `GOMEMLIMIT=2GiB` and Go `-p 2`, were:
 
 ```sh
-go test -mod=readonly -p 2 -count=1 -timeout=180s -json ./constant ./adapter/provider ./adapter/outboundgroup ./component/proxydialer ./config ./tunnel ./hub/route ./hub/executor
-go test -mod=readonly -p 2 -race -count=3 -timeout=180s -json ./constant ./adapter/provider ./adapter/outboundgroup ./component/proxydialer ./config ./tunnel ./hub/route ./hub/executor
-go vet -mod=readonly -p 2 . ./constant ./adapter/provider ./adapter/outboundgroup ./component/proxydialer ./config ./tunnel ./hub/route ./hub/executor
-go build -mod=readonly -p 2 -trimpath -buildvcs=false -ldflags "-X github.com/metacubex/mihomo/constant.Version=v1.19.34-local-capability-probe" -o /work/bin/core .
+flock -x /home/misha/Projects/mihomet-collaboration/build-resources.lock \
+  sh /home/misha/Documents/Codex/2026-12-11/mihomet-core-2/work/semantic-identity-stage7/final-attempt-4/run-go.sh
+
+flock -x /home/misha/Projects/mihomet-collaboration/build-resources.lock \
+  sh /home/misha/Documents/Codex/2026-12-11/mihomet-core-2/work/semantic-identity-stage7/reference-final/run.sh
+
+flock -x /home/misha/Projects/mihomet-collaboration/build-resources.lock \
+  docker run --rm --init --network=none --cpus=2 --memory=3g \
+  -v /home/misha/Documents/Codex/2026-12-11/mihomet-core-2/work/semantic-identity-stage7/final-attempt-4:/work \
+  -e GOMAXPROCS=2 -e GOMEMLIMIT=2GiB -e GOFLAGS=-p=2 -w /work \
+  golang@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f \
+  python3 /work/scripts/verify-scoped-subject-capabilities.py \
+  --new /work/bin/core --accepted /work/bin/accepted --stock /work/bin/stock \
+  --fixtures /work/mihomo/config/testdata/scoped-subjects \
+  --output /work/executable-evidence-corrected-1
 ```
 
-Ordinary: 8 package PASS, **496** test/subtest PASS; race count3: 8 package PASS,
-**1488** test/subtest PASS; both have zero skips/failures. `go vet` and build pass.
-The standalone exact-source executable is 71935487 bytes, SHA256
-`35093447b0b179439d85ae626818444767c2ee60ec33ca0467f0658b254f5ae5`.
+The local corrected verifier script SHA-256 is
+`8d7d68b7f4d2825e90713e1234e675b4cf1d9a8d593abc07ae10919dd46485d2`; the
+base capability helper SHA-256 is
+`8c2f8d6b2b18f68168bf44ec8232586198a6fda319890f03cb0cf9422174b776`. The
+independent result records its own corrected verifier digest and the same three
+binary identities. The stage5 and stage6 immutable bundles remain unchanged.
 
-The same final-attempt-3 binary was executed in the full 33-case admission matrix
-and authenticated controller gate. The earlier pre-shadow-guard executable result
-is retained as intermediate evidence only.
+## Scope limits and next gates
 
-The pinned Xray corpus passes against actual Xray `Manager.Select`, WeightManager,
-config Build and least-load `pickOutbounds`; all 1187 pinned Xray files match the
-archive, with only two reference bridges added. The corpus has three weight,
-four pool and two scope/prefix cases. Provider tests compare ordered original
-selection, actual adapter identity, graph/lifecycle behavior, and immutable
-snapshots. Localhost runtime exercises real GET/HEAD measurement, named scopes
-with the same original tag, different actual adapters, and TCP/UDP payloads;
-per-call deltas prove the correct adapter carried traffic. Original-cost/auto-zero,
-ordered substring, RE2, nonnumeric/overflow stop, baseline and tie cases are
-compared to the pinned reference.
+This completes host-side source, reference, controlled-traffic and executable
+capability evidence for this stage. It does not qualify Android builds or runtime
+for the new patch. Full upstream ordinary/`with_gvisor`, three ABI/API26 NDK/CGO
+builds, new API26/35 Android runtime, app converter/preflight and immutable launch
+binding, protect/TUN/TProxy, ARM execution, physical-root and release/sign/pin
+qualification remain separate gates. The accepted stage6 Android ELFs qualify
+only their earlier source and are not stage7 artifacts. No application source,
+pin, release, phone or external user VPN was changed or used.
 
-The final exact source executable ran 33 parser admissions. The same-path,
-same-version selected-image sequences were old→new→old
-`[false,true,false]` and new→old→new `[true,false,true]`; discovery and actual
-parser admission executed through held FDs. Open-FD execution stayed new after
-atomic path replacement while path execution became accepted-old. Actual launched
-controller `/proc/<pid>/exe` hashes bound accepted-old and new; missing/wrong/
-wrong-scheme auth returned 401 without capabilities, valid Bearer returned 200
-with a report equal to that executable's CLI. Both owned controllers exited
-normally with status0 and were reaped. Stock core accepted unknown required YAML,
-so real executable client preflight is mandatory.
-
-Six actual source regressions remain exact and pass ordinary/race: the five
-accepted original constructor/excluded-refresh/graph/pre-callback/coherent-source
-regressions and the newly preserved unresolved-mapping test. The independent
-before run failed specifically when an unrelated provider caused a missing
-mapped target to be admitted; the unchanged test now passes. Positive initial
-provider resolution, failed-reservation reuse, removal/recovery and refresh
-controls pass. A later narrow graph check prevents a provider from shadowing a
-different adapter already found under the same runtime lookup name.
-
-One failed fixture attempt is retained: an immutable bundle copy had mode444 and
-could not execute. It failed before starting the copied binary; making only the
-task-owned copy executable let the exact matrix pass. No source, pinned artifact,
-accepted bundle or product binary was edited by that correction.
-
-The committed [bounded phase runner](../core-build/test-scoped-subjects.sh), raw
-unfiltered Go JSON logs, actual command arguments, executable outputs, pinned
-reference, fixture corpus, initial/failed attempts, source hashes and accepted
-bundle readbacks are all included in the immutable delivery bundle. Canonical
-apply/source hashes are documented in `final-build-binding.json`.
-
-## Subsequent qualification
-
-Full upstream ordinary/with_gvisor, API26 NDK/CGO three ABI builds, new Android
-API26/35 runtime, client converter/preflight and immutable launch binding,
-protect/TUN/TProxy, ARM execution, physical root and release/sign/pin qualification
-remain separate gates for this new production patch. The accepted stage6 Android
-ELFs qualify only its previous source and are never presented as stage7 binaries.
-There are no physical-phone, external-user-VPN or application-source checks here.
+The immutable stage7 delivery bundle contains the exact committed repository,
+canonical patch and prefix, the source-input hash map, Xray provenance and vectors,
+raw ordinary/race/reference/executable results, the independent corrected
+verifier result, and the classified failed harness attempt. Its checksum manifest
+and read-only readback receipt are delivered beside this repository in the
+Codex outputs directory.

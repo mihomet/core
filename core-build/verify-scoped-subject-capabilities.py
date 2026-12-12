@@ -54,8 +54,9 @@ def main():
     minimal = {'profile': {'store-selected': False, 'store-fake-ip': False}, 'dns': {'enable': False}, 'rules': ['MATCH,DIRECT']}
     requirement = {'required-capabilities': [{'id': SCOPED, 'revision': 1}]}
     cases = [('legacy', minimal, {'new', 'accepted', 'stock'}),
-             ('requirement-only', dict(minimal, **requirement), {'new', 'stock'}),
-             ('future-revision', dict(minimal, **{'required-capabilities': [{'id': SCOPED, 'revision': 2}]}), {'stock'})]
+             ('scoped-only-requirement', dict(minimal, **requirement), {'new', 'stock'}),
+             ('finite-only-requirement', dict(minimal, **{'required-capabilities': [{'id': FINITE, 'revision': 1}]}), {'new', 'accepted', 'stock'}),
+             ('future-scoped-revision', dict(minimal, **{'required-capabilities': [{'id': SCOPED, 'revision': 2}]}), {'stock'})]
     fixtures = json.loads((args.fixtures/'manifest.json').read_text())
     for row in fixtures['cases']:
         source = json.loads((args.fixtures/row['output']).read_text())
@@ -65,6 +66,12 @@ def main():
     no_marker = dict(scoped)
     no_marker.pop('required-capabilities')
     cases.append(('mapping-requires-explicit-optin', no_marker, set()))
+    missing_scoped = json.loads(json.dumps(scoped))
+    missing_scoped['required-capabilities'] = [{'id': FINITE, 'revision': 1}]
+    cases.append(('mapping-missing-scoped-capability', missing_scoped, set()))
+    missing_finite = json.loads(json.dumps(scoped))
+    missing_finite['required-capabilities'] = [{'id': SCOPED, 'revision': 1}]
+    cases.append(('mapping-missing-finite-capability', missing_finite, set()))
     old_semantics = json.loads(json.dumps(scoped))
     old_semantics['required-capabilities'] = [{'id': FINITE, 'revision': 1}]
     del old_semantics['xray-observatories']['named']['subject-map']
@@ -80,7 +87,7 @@ def main():
             log = checked.stdout+checked.stderr
             (out/(key+'-'+name+'.log')).write_bytes(log)
             assert (checked.returncode == 0) == (key in expected), (key, name, checked.returncode, log)
-            if key == 'accepted' and name in ('requirement-only', 'future-revision'):
+            if key == 'accepted' and name in ('scoped-only-requirement', 'future-scoped-revision'):
                 assert b'required-capabilities' in log
             result['admissions'].append({'binary': key, 'case': name, 'command': command, 'exitCode': checked.returncode, 'admitted': checked.returncode == 0})
     selected = out/'selected-core'

@@ -1,7 +1,9 @@
 # Scoped original Xray subjects / Исходные Xray subjects
 
 Stage7 adds `mihomet.least-load.scoped-subjects` **revision 1** as a separate,
-explicit finite contract. Existing `mihomet.least-load.xray-observatory-finite`
+explicit finite contract. A scoped `subject-map` requires both finite-observatory
+revision 1 and scoped-subjects revision 1; the new identity meaning does not modify
+the former capability. Existing `mihomet.least-load.xray-observatory-finite`
 revision 1 and bounded-burst revision 1 keep their accepted Name-based meaning
 when `subject-map` is absent. Platform/client qualification of this new patch
 remains a subsequent gate.
@@ -48,7 +50,9 @@ names/JSON, fallback references, dialer-proxy edges, graph vertices, membership
 revisions and TCP/UDP use that adapter and its existing `Name()`. The model's
 result maps back to that actual pointer. Changing remarks does not rewrite an
 original regex. An unknown mapping, duplicate original tag, ambiguous runtime
-identity or contradictory scoped declaration fails admission before activation.
+identity or contradictory scoped declaration fails admission before activation. A
+scoped map without either exact capability is refused. Existing finite-observatory
+revision1 declarations without a map remain accepted unchanged.
 Across observatories, the same `(scope, tag)` must map to the same runtime name;
 one runtime name cannot alias different scoped subjects. Unmapped adapters are
 outside this observer's selection. Identical endpoint credentials under different
@@ -139,7 +143,9 @@ Scope допускает 1..256 UTF-8 bytes, tag 1..2048, runtime name 1..256; �
 1..256. Escaped controls, запятые, длинные Unicode tags сохраняются точно.
 Некорректные UTF-8, YAML aliases/anchors/null/duplicate/unknown fields отвергаются.
 Остальные finite budgets/HTTP/cadence и ограничения stage5 сохраняются.
-Отсутствие `subject-map` сохраняет принятую семантику revision1 по `Name()`.
+Для `subject-map` обязателен exact finite-observatory revision1 И новый exact
+scoped-subjects revision1. Отсутствие `subject-map` сохраняет принятую finite
+revision1 семантику по `Name()`.
 
 Клиент до генерации обязан проверить exact finite+scoped capabilities настоящего
 выбранного executable и связать CLI, admission и запуск с одним immutable image.

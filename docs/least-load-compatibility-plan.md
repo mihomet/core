@@ -345,8 +345,9 @@ The new opt-in [scoped subject contract](core-scoped-subjects.md) separates
 `(explicit scope, original tag)` from unique actual runtime adapter identity.
 Original strings drive observer/balancer prefixes, cost rules, serial order and
 ties; graph/fallback/publication and TCP/UDP keep actual runtime pointers/names.
-The separate `mihomet.least-load.scoped-subjects` revision1 capability gates the
-new strict mapping. Fields absent retains accepted finite/bounded revision1.
+The separate `mihomet.least-load.scoped-subjects` revision1 capability, together
+with finite-observatory revision1, gates the new strict mapping. Fields absent
+retains accepted finite/bounded revision1.
 All initial entries resolve against coherent actual static+provider snapshots;
 provider removal after admission retires histories and later restoration starts
 fresh. Initial mapping entries must resolve against coherent static+provider membership;
