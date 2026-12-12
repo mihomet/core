@@ -1,0 +1,6 @@
+{
+  "clientAdmission": "reject",
+  "coreAdmission": false,
+  "members": {},
+  "reason": "Runtime adapter cannot alias distinct scoped original subjects."
+}

@@ -1,0 +1,74 @@
+{
+  "required-capabilities": [
+    {
+      "id": "mihomet.least-load.scoped-subjects",
+      "revision": 1
+    }
+  ],
+  "profile": {
+    "store-selected": false,
+    "store-fake-ip": false
+  },
+  "dns": {
+    "enable": false
+  },
+  "proxies": [
+    {
+      "type": "direct",
+      "name": "Pretty x7 (2)"
+    },
+    {
+      "type": "direct",
+      "name": "Pretty x7"
+    }
+  ],
+  "xray-observatories": {
+    "named": {
+      "mode": "basic",
+      "probe-url": "http://127.0.0.1:1/check",
+      "probe-interval": "1h",
+      "subject-selector": [
+        "original/"
+      ],
+      "max-nodes": 2,
+      "subject-map": {
+        "scope": "explicit/opaque\u0001scope東京",
+        "entries": [
+          {
+            "tag": "original/z x0,\u0001東京λλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλ",
+            "proxy": "Pretty x7 (2)"
+          },
+          {
+            "tag": "original/a x9",
+            "proxy": "Pretty x7"
+          }
+        ]
+      }
+    }
+  },
+  "proxy-groups": [
+    {
+      "name": "native",
+      "type": "load-balance",
+      "strategy": "least-load",
+      "fallback": "DIRECT",
+      "least-load": {
+        "observatory": "named",
+        "selector": [
+          "original/"
+        ],
+        "expected": 1,
+        "costs": [
+          {
+            "match": "x[0-9]+",
+            "regexp": true,
+            "value": 0
+          }
+        ]
+      }
+    }
+  ],
+  "rules": [
+    "MATCH,DIRECT"
+  ]
+}

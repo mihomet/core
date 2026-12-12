@@ -15475,3 +15475,3415 @@ index 0000000..13e15df
 +		_ = g.registry.Close()
 +	}
 +}
+diff --git a/adapter/outboundgroup/leastload_snapshot.go b/adapter/outboundgroup/leastload_snapshot.go
+index 431c35a..5cd10e1 100644
+--- a/adapter/outboundgroup/leastload_snapshot.go
++++ b/adapter/outboundgroup/leastload_snapshot.go
+@@ -8,11 +8,11 @@ func leastLoadObservations(snapshots []provider.LeastLoadSnapshot) []leastLoadOb
+ 	for _, snapshot := range snapshots {
+ 		stats := snapshot.Statistics
+ 		if snapshot.Basic {
+-			observations = append(observations, leastLoadObservation{tag: snapshot.Proxy.Name(), alive: snapshot.Alive, delayMillis: snapshot.DelayMillis})
++			observations = append(observations, leastLoadObservation{tag: snapshot.SemanticTag(), alive: snapshot.Alive, delayMillis: snapshot.DelayMillis})
+ 			continue
+ 		}
+ 		observations = append(observations, leastLoadObservation{
+-			tag: snapshot.Proxy.Name(), alive: snapshot.Alive, delayMillis: snapshot.DelayMillis,
++			tag: snapshot.SemanticTag(), alive: snapshot.Alive, delayMillis: snapshot.DelayMillis,
+ 			stats: &leastLoadStats{int64(stats.All), int64(stats.Fail), stats.Average, stats.Deviation},
+ 		})
+ 	}
+diff --git a/adapter/outboundgroup/leastload_subjects_runtime_test.go b/adapter/outboundgroup/leastload_subjects_runtime_test.go
+new file mode 100644
+index 0000000..607dc36
+--- /dev/null
++++ b/adapter/outboundgroup/leastload_subjects_runtime_test.go
+@@ -0,0 +1,259 @@
++package outboundgroup
++
++import (
++	"context"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/netip"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/adapter/provider"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++type scopedTrafficProxy struct {
++	C.Proxy
++	probes, tcp, udp atomic.Int32
++}
++
++func (p *scopedTrafficProxy) DialContext(ctx context.Context, m *C.Metadata) (C.Conn, error) {
++	if m.Type == C.INNER {
++		p.probes.Add(1)
++		timer := time.NewTimer(10 * time.Millisecond)
++		defer timer.Stop()
++		select {
++		case <-timer.C:
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	} else {
++		p.tcp.Add(1)
++	}
++	return p.Proxy.DialContext(ctx, m)
++}
++func (p *scopedTrafficProxy) ListenPacketContext(ctx context.Context, m *C.Metadata) (C.PacketConn, error) {
++	p.udp.Add(1)
++	return p.Proxy.ListenPacketContext(ctx, m)
++}
++func scopedTrafficLeaf(name string) *scopedTrafficProxy {
++	return &scopedTrafficProxy{Proxy: adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: name}))}
++}
++func scopedEchoEndpoints(t *testing.T) (net.Listener, net.PacketConn) {
++	t.Helper()
++	tcp, e := net.Listen("tcp", "127.0.0.1:0")
++	if e != nil {
++		t.Fatal(e)
++	}
++	var wg sync.WaitGroup
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		for {
++			c, e := tcp.Accept()
++			if e != nil {
++				return
++			}
++			wg.Add(1)
++			go func() { defer wg.Done(); defer c.Close(); _, _ = io.Copy(c, c) }()
++		}
++	}()
++	t.Cleanup(func() { _ = tcp.Close(); wg.Wait() })
++	udp, e := net.ListenPacket("udp", "127.0.0.1:0")
++	if e != nil {
++		t.Fatal(e)
++	}
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		b := make([]byte, 256)
++		for {
++			n, a, e := udp.ReadFrom(b)
++			if e != nil {
++				return
++			}
++			_, _ = udp.WriteTo(b[:n], a)
++		}
++	}()
++	t.Cleanup(func() { _ = udp.Close(); <-done })
++	return tcp, udp
++}
++func scopedTraffic(t *testing.T, group C.ProxyAdapter, want *scopedTrafficProxy, tcp net.Listener, udp net.PacketConn) {
++	t.Helper()
++	beforeTCP, beforeUDP := want.tcp.Load(), want.udp.Load()
++	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++	defer cancel()
++	a := tcp.Addr().(*net.TCPAddr).AddrPort()
++	m := &C.Metadata{NetWork: C.TCP, DstIP: a.Addr(), DstPort: a.Port()}
++	c, e := group.DialContext(ctx, m)
++	if e != nil {
++		t.Fatal(e)
++	}
++	defer c.Close()
++	_ = c.SetDeadline(time.Now().Add(time.Second))
++	_, e = c.Write([]byte("semantic-tcp"))
++	if e != nil {
++		t.Fatal(e)
++	}
++	b := make([]byte, 12)
++	if _, e = io.ReadFull(c, b); e != nil || string(b) != "semantic-tcp" {
++		t.Fatal("TCP echo", string(b), e)
++	}
++	a = udp.LocalAddr().(*net.UDPAddr).AddrPort()
++	m = &C.Metadata{NetWork: C.UDP, DstIP: netip.MustParseAddr("127.0.0.1"), DstPort: a.Port()}
++	p, e := group.ListenPacketContext(ctx, m)
++	if e != nil {
++		t.Fatal(e)
++	}
++	defer p.Close()
++	_ = p.SetDeadline(time.Now().Add(time.Second))
++	if _, e = p.WriteTo([]byte("semantic-udp"), udp.LocalAddr()); e != nil {
++		t.Fatal(e)
++	}
++	n, _, e := p.ReadFrom(b)
++	if e != nil || string(b[:n]) != "semantic-udp" {
++		t.Fatal("UDP echo", string(b[:n]), e)
++	}
++	if want.tcp.Load()-beforeTCP != 1 || want.udp.Load()-beforeUDP != 1 {
++		t.Fatal("traffic bypassed returned semantic target")
++	}
++	if c.Chains()[0] != want.Name() || p.Chains()[0] != want.Name() {
++		t.Fatal("runtime chain replaced with original tag", c.Chains(), p.Chains())
++	}
++}
++func TestXrayScopedRealHTTPReturnedAdapterAndTCPUDP(t *testing.T) {
++	for _, mode := range []string{provider.XrayBasic, provider.XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
++			defer httpServer.Close()
++			tcp, udp := scopedEchoEndpoints(t)
++			cheap, expensive, only, backup := scopedTrafficLeaf("remark z,\x01"+strings.Repeat("Ω", 80)), scopedTrafficLeaf("remark a x0"), scopedTrafficLeaf("observer-only alias"), scopedTrafficLeaf("backup")
++			p := provider.XrayObserverPolicy{Measurement: provider.XrayMeasurement{Mode: mode, URL: httpServer.URL}, SubjectSelector: []string{"original/", "observer/"}, Interval: time.Hour, MaxNodes: 4, EnableConcurrency: mode == provider.XrayBasic, SubjectMap: &provider.XraySubjectMap{Scope: "arbitrary/東京", Entries: []provider.XraySubject{{Tag: "original/cheap x0,\x01", Proxy: cheap.Name()}, {Tag: "original/expensive", Proxy: expensive.Name()}, {Tag: "observer/only", Proxy: only.Name()}}}}
++			if mode == provider.XrayBurst {
++				p.Sampling = 2
++			}
++			r, e := provider.NewXrayObservatoryRegistry(map[string]provider.XrayObserverPolicy{"shared": p}, []C.Proxy{cheap, expensive, only, backup}, nil, nil)
++			if e != nil {
++				t.Fatal(e)
++			}
++			defer r.Close()
++			budget := NewLeastLoadBudget()
++			if e = budget.BindXrayObservatories(r); e != nil {
++				t.Fatal(e)
++			}
++			roots := map[string]C.Proxy{backup.Name(): backup}
++			mapping := xrayRuntimeMapping("semantic", "shared", []string{"original/"}, map[string]any{"costs": []any{map[string]any{"match": "x[0-9]+", "regexp": true, "value": 0}}})
++			mapping["fallback"] = backup.Name()
++			parsed, e := ParseProxyGroup(mapping, roots, map[string]P.ProxyProvider{}, nil, nil, budget)
++			if e != nil {
++				t.Fatal(e)
++			}
++			group := parsed.(*LoadBalance)
++			defer group.Close()
++			second, e := ParseProxyGroup(xrayRuntimeMapping("observer-only-consumer", "shared", []string{"observer/"}, nil), roots, map[string]P.ProxyProvider{}, nil, nil, budget)
++			if e != nil {
++				t.Fatal(e)
++			}
++			defer second.Close()
++			// Explicit fallback is real traffic before any observation; no implicit first node.
++			selected, enabled, e := group.SelectLeastLoad()
++			if e != nil || !enabled || selected != backup {
++				t.Fatal("unobserved fallback", selected, e)
++			}
++			scopedTraffic(t, group, backup, tcp, udp)
++			for _, owner := range r.Providers() {
++				if e = owner.Initial(); e != nil {
++					t.Fatal(e)
++				}
++			}
++			waitRuntime(t, func() bool {
++				s, en, e := group.SelectLeastLoad()
++				return en && e == nil && s == cheap && expensive.probes.Load() > 0 && only.probes.Load() > 0
++			})
++			pool, e := runtimePool(group)
++			if e != nil || len(pool) != 1 || pool[0] != cheap {
++				t.Fatal("original cost did not return actual adapter", pool, e)
++			}
++			scopedTraffic(t, group, cheap, tcp, udp)
++			if expensive.tcp.Load() != 0 || expensive.udp.Load() != 0 {
++				t.Fatal("runtime display x0 captured semantic cost")
++			}
++			waitRuntime(t, func() bool { s, en, e := second.(*LoadBalance).SelectLeastLoad(); return en && e == nil && s == only })
++			scopedTraffic(t, second, only, tcp, udp)
++			// The leaf was observed despite being outside the first balancer selector.
++			if len(second.(*LoadBalance).Proxies()) != 1 || second.(*LoadBalance).Proxies()[0] != only {
++				t.Fatal("observer-only alias deduplicated")
++			}
++			_ = group.Close()
++			scopedTraffic(t, second, only, tcp, udp)
++			_ = second.Close()
++			for _, owner := range r.Providers() {
++				if owner.Initial() == nil || len(owner.Proxies()) != 0 {
++					t.Fatal("retired owner can restart")
++				}
++			}
++			if _, _, e = group.SelectLeastLoad(); e == nil {
++				t.Fatal("closed group admitted traffic")
++			}
++			t.Logf("mode=%s original selected=%q runtime=%q TCP=%d UDP=%d observer-onlyTCP=%d UDP=%d", mode, p.SubjectMap.Entries[0].Tag, cheap.Name(), cheap.tcp.Load(), cheap.udp.Load(), only.tcp.Load(), only.udp.Load())
++		})
++	}
++}
++
++func TestXrayScopedRealSameTagDifferentScopesTCPUDP(t *testing.T) {
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
++	defer server.Close()
++	tcp, udp := scopedEchoEndpoints(t)
++	one, two := scopedTrafficLeaf("identical remarks (1)"), scopedTrafficLeaf("identical remarks (2)")
++	policies := map[string]provider.XrayObserverPolicy{}
++	for observer, pair := range map[string]struct {
++		scope string
++		proxy *scopedTrafficProxy
++	}{"a": {"source/α", one}, "b": {"source/β", two}} {
++		policies[observer] = provider.XrayObserverPolicy{Measurement: provider.XrayMeasurement{Mode: provider.XrayBasic, URL: server.URL}, SubjectSelector: []string{"original/"}, Interval: time.Hour, MaxNodes: 1, SubjectMap: &provider.XraySubjectMap{Scope: pair.scope, Entries: []provider.XraySubject{{Tag: "original/same", Proxy: pair.proxy.Name()}}}}
++	}
++	registry, e := provider.NewXrayObservatoryRegistry(policies, []C.Proxy{one, two}, nil, nil)
++	if e != nil {
++		t.Fatal(e)
++	}
++	defer registry.Close()
++	budget := NewLeastLoadBudget()
++	if e = budget.BindXrayObservatories(registry); e != nil {
++		t.Fatal(e)
++	}
++	groups := map[string]*LoadBalance{}
++	for observer := range policies {
++		g, e := ParseProxyGroup(xrayRuntimeMapping("scope-"+observer, observer, []string{"original/"}, nil), nil, map[string]P.ProxyProvider{}, nil, nil, budget)
++		if e != nil {
++			t.Fatal(e)
++		}
++		defer g.Close()
++		groups[observer] = g.(*LoadBalance)
++	}
++	for _, owner := range registry.Providers() {
++		if e = owner.Initial(); e != nil {
++			t.Fatal(e)
++		}
++	}
++	for observer, want := range map[string]*scopedTrafficProxy{"a": one, "b": two} {
++		group := groups[observer]
++		waitRuntime(t, func() bool { p, on, e := group.SelectLeastLoad(); return on && e == nil && p == want })
++		other := one
++		if want == one {
++			other = two
++		}
++		beforeTCP, beforeUDP := other.tcp.Load(), other.udp.Load()
++		scopedTraffic(t, group, want, tcp, udp)
++		if other.tcp.Load() != beforeTCP || other.udp.Load() != beforeUDP {
++			t.Fatal("same original tag crossed scope into other runtime adapter")
++		}
++	}
++}
+diff --git a/adapter/outboundgroup/leastload_subjects_test.go b/adapter/outboundgroup/leastload_subjects_test.go
+new file mode 100644
+index 0000000..309869e
+--- /dev/null
++++ b/adapter/outboundgroup/leastload_subjects_test.go
+@@ -0,0 +1,119 @@
++package outboundgroup
++
++import (
++	"encoding/json"
++	"fmt"
++	"os"
++	"reflect"
++	"sort"
++	"strings"
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/adapter/provider"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type scopedSelectionVector struct {
++	Scope                string `json:"scope"`
++	Tags, Prefixes, Want []string
++}
++type scopedVectors struct {
++	leastLoadVectors
++	SelectionCases []scopedSelectionVector `json:"selectionCases"`
++}
++
++func readScopedVectors(t *testing.T) scopedVectors {
++	t.Helper()
++	data, e := os.ReadFile("testdata/leastload_scoped_xray_v26.10.31.json")
++	if e != nil {
++		t.Fatal(e)
++	}
++	var v scopedVectors
++	if e = json.Unmarshal(data, &v); e != nil {
++		t.Fatal(e)
++	}
++	if v.XrayCommit != "a4a3dff5b20c2faae567b742c172c7b95e75c083" {
++		t.Fatal("unpinned scoped corpus")
++	}
++	return v
++}
++func TestXrayScopedOriginalCostPoolReturnsActualAdapters(t *testing.T) {
++	vectors := readScopedVectors(t)
++	for _, v := range vectors.WeightCases {
++		t.Run("cost/"+v.Name, func(t *testing.T) {
++			model, e := newLeastLoadModel(leastLoadVectorSettings(leastLoadConfigVector{Costs: v.Rules}))
++			if e != nil {
++				t.Fatal(e)
++			}
++			for i, tag := range v.Tags {
++				proxy := adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: fmt.Sprintf("remarks-%d", i)}))
++				s := provider.LeastLoadSnapshot{Proxy: proxy, SubjectScope: "scope", SubjectTag: tag}
++				if got := model.cost(s.SemanticTag()); got != v.Want[i] {
++					t.Fatalf("original tag cost %g want %g", got, v.Want[i])
++				}
++			}
++		})
++	}
++	for _, v := range vectors.PoolCases {
++		t.Run("pool/"+v.Name, func(t *testing.T) {
++			model, e := newLeastLoadModel(leastLoadVectorSettings(v.Config))
++			if e != nil {
++				t.Fatal(e)
++			}
++			var snapshots []provider.LeastLoadSnapshot
++			byTag := map[string]C.Proxy{}
++			for i, o := range v.Observations {
++				p := adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: fmt.Sprintf("display alias %03d", len(v.Observations)-i)}))
++				byTag[o.Tag] = p
++				s := provider.LeastLoadSnapshot{Proxy: p, SubjectScope: "scope/東京", SubjectTag: o.Tag, Alive: o.Alive, DelayMillis: o.DelayMillis, Basic: o.Stats == nil}
++				if o.Stats != nil {
++					s.Statistics = provider.LeastLoadStatistics{All: int(o.Stats.All), Fail: int(o.Stats.Fail), Average: o.Stats.AverageNS, Deviation: o.Stats.DeviationNS}
++				}
++				snapshots = append(snapshots, s)
++			}
++			got, e := leastLoadSnapshotPool(model, snapshots)
++			if e != nil {
++				t.Fatal(e)
++			}
++			if len(got) != len(v.Want) {
++				t.Fatal("wrong pool length", got, v.Want)
++			}
++			for i, w := range v.Want {
++				if got[i] != byTag[w.Tag] || got[i].Name() == w.Tag {
++					t.Fatal("returned runtime identity differs from semantic pool", got[i].Name(), w.Tag)
++				}
++			}
++			nodes, e := model.pool(v.Candidates, leastLoadObservations(snapshots))
++			if e != nil {
++				t.Fatal(e)
++			}
++			for i, w := range v.Want {
++				n := nodes[i]
++				if n.tag != w.Tag || n.all != w.All || n.fail != w.Fail || n.average != w.AverageNS || n.deviationCost != w.DeviationCostNS {
++					t.Fatalf("model %+v != pinned %+v", n, w)
++				}
++			}
++		})
++	}
++	for _, v := range vectors.SelectionCases {
++		t.Run("scope/"+v.Scope, func(t *testing.T) {
++			var actual []string
++			for _, tag := range v.Tags {
++				if leastLoadPrefixMatch(tag, v.Prefixes) {
++					actual = append(actual, tag)
++				}
++			}
++			sort.Strings(actual)
++			if !reflect.DeepEqual(actual, v.Want) {
++				t.Fatal(actual, v.Want)
++			}
++			for _, tag := range actual {
++				if strings.Contains(tag, "renamed") {
++					t.Fatal("display label entered semantic selection")
++				}
++			}
++		})
++	}
++}
+diff --git a/adapter/outboundgroup/leastload_xray.go b/adapter/outboundgroup/leastload_xray.go
+index 8346861..64017f7 100644
+--- a/adapter/outboundgroup/leastload_xray.go
++++ b/adapter/outboundgroup/leastload_xray.go
+@@ -23,7 +23,7 @@ func (lb *LoadBalance) leastLoadXraySnapshots() ([]provider.LeastLoadSnapshot, e
+ 	}
+ 	accepted := make([]provider.LeastLoadSnapshot, 0, len(snapshots))
+ 	for _, snapshot := range snapshots {
+-		if leastLoadPrefixMatch(snapshot.Proxy.Name(), lb.least.selector) {
++		if leastLoadPrefixMatch(snapshot.SemanticTag(), lb.least.selector) {
+ 			if snapshot.Proxy == lb.least.fallback {
+ 				return nil, fmt.Errorf("least-load: fallback is also a selected subject")
+ 			}
+@@ -37,13 +37,17 @@ func (lb *LoadBalance) leastLoadXrayPool() ([]C.Proxy, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	return leastLoadSnapshotPool(lb.least.model, snapshots)
++}
++
++func leastLoadSnapshotPool(model leastLoadModel, snapshots []provider.LeastLoadSnapshot) ([]C.Proxy, error) {
+ 	tags := make([]string, 0, len(snapshots))
+ 	byName := map[string]C.Proxy{}
+ 	for _, snapshot := range snapshots {
+-		tags = append(tags, snapshot.Proxy.Name())
+-		byName[snapshot.Proxy.Name()] = snapshot.Proxy
++		tags = append(tags, snapshot.SemanticTag())
++		byName[snapshot.SemanticTag()] = snapshot.Proxy
+ 	}
+-	nodes, err := lb.least.model.pool(tags, leastLoadObservations(snapshots))
++	nodes, err := model.pool(tags, leastLoadObservations(snapshots))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/adapter/outboundgroup/testdata/leastload_scoped_xray_v26.10.31.json b/adapter/outboundgroup/testdata/leastload_scoped_xray_v26.10.31.json
+new file mode 100644
+index 0000000..3a6463f
+--- /dev/null
++++ b/adapter/outboundgroup/testdata/leastload_scoped_xray_v26.10.31.json
+@@ -0,0 +1,350 @@
++{
++  "xrayCommit": "a4a3dff5b20c2faae567b742c172c7b95e75c083",
++  "mihomoCommit": "0455d0d28c4526937380505153e65a843d8612e8",
++  "weightCases": [
++    {
++      "name": "ordered-substring-original-not-remark",
++      "rules": [
++        {
++          "match": "edge",
++          "regexp": false,
++          "value": 4
++        },
++        {
++          "match": "edge-x9",
++          "regexp": false,
++          "value": 9
++        }
++      ],
++      "tags": [
++        "original/edge-x9",
++        "original/EDGE-x9",
++        "original/東京,\u0001long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long "
++      ],
++      "want": [
++        4,
++        1,
++        1
++      ]
++    },
++    {
++      "name": "RE2-auto-zero-nonnumeric-overflow-stops",
++      "rules": [
++        {
++          "match": "price",
++          "regexp": false,
++          "value": 0
++        },
++        {
++          "match": "x[0-9]+(?:\\.[0-9]+)?",
++          "regexp": true,
++          "value": 0
++        },
++        {
++          "match": "backup",
++          "regexp": false,
++          "value": 7
++        }
++      ],
++      "tags": [
++        "original/x0",
++        "original/x2.5 then x99",
++        "original/price x9",
++        "original/x9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999 backup",
++        "original/東京 [x0.25]"
++      ],
++      "want": [
++        0,
++        2.5,
++        1,
++        1,
++        0.25
++      ]
++    },
++    {
++      "name": "control-comma-long-literal",
++      "rules": [
++        {
++          "match": "東京,\u0001",
++          "regexp": false,
++          "value": 0.25
++        }
++      ],
++      "tags": [
++        "original/λλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλ東京,\u0001tail",
++        "original/sanitizedalias"
++      ],
++      "want": [
++        0.25,
++        1
++      ]
++    }
++  ],
++  "poolCases": [
++    {
++      "name": "auto0-selects-real-aliased-target",
++      "config": {
++        "expected": 1,
++        "costs": [
++          {
++            "match": "x[0-9]+",
++            "regexp": true,
++            "value": 0
++          }
++        ]
++      },
++      "candidates": [
++        "original/a display",
++        "original/z display x0"
++      ],
++      "observations": [
++        {
++          "tag": "original/z display x0",
++          "alive": true,
++          "delayMillis": 20,
++          "stats": {
++            "all": 2,
++            "fail": 0,
++            "averageNs": 20000000,
++            "deviationNs": 10000000
++          }
++        },
++        {
++          "tag": "original/a display",
++          "alive": true,
++          "delayMillis": 1,
++          "stats": {
++            "all": 2,
++            "fail": 0,
++            "averageNs": 1000000,
++            "deviationNs": 1000000
++          }
++        }
++      ],
++      "want": [
++        {
++          "tag": "original/z display x0",
++          "all": 2,
++          "fail": 0,
++          "averageNs": 20000000,
++          "deviationCostNs": 0
++        }
++      ]
++    },
++    {
++      "name": "original-UTF8-lexical-tie",
++      "config": {
++        "expected": 1
++      },
++      "candidates": [
++        "original/東京",
++        "original/α",
++        "original/a"
++      ],
++      "observations": [
++        {
++          "tag": "original/東京",
++          "alive": true,
++          "delayMillis": 20,
++          "stats": {
++            "all": 2,
++            "fail": 0,
++            "averageNs": 20000000,
++            "deviationNs": 10000000
++          }
++        },
++        {
++          "tag": "original/α",
++          "alive": true,
++          "delayMillis": 20,
++          "stats": {
++            "all": 2,
++            "fail": 0,
++            "averageNs": 20000000,
++            "deviationNs": 10000000
++          }
++        },
++        {
++          "tag": "original/a",
++          "alive": true,
++          "delayMillis": 20,
++          "stats": {
++            "all": 2,
++            "fail": 0,
++            "averageNs": 20000000,
++            "deviationNs": 10000000
++          }
++        }
++      ],
++      "want": [
++        {
++          "tag": "original/a",
++          "all": 2,
++          "fail": 0,
++          "averageNs": 20000000,
++          "deviationCostNs": 10000000
++        }
++      ]
++    },
++    {
++      "name": "original-literal-control-cost-and-baseline",
++      "config": {
++        "expected": 0,
++        "baselinesNs": [
++          6000000
++        ],
++        "costs": [
++          {
++            "match": "東京,\u0001",
++            "regexp": false,
++            "value": 0.25
++          }
++        ]
++      },
++      "candidates": [
++        "original/a display",
++        "original/東京,\u0001λλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλ"
++      ],
++      "observations": [
++        {
++          "tag": "original/東京,\u0001λλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλ",
++          "alive": true,
++          "delayMillis": 20,
++          "stats": {
++            "all": 2,
++            "fail": 0,
++            "averageNs": 20000000,
++            "deviationNs": 10000000
++          }
++        },
++        {
++          "tag": "original/a display",
++          "alive": true,
++          "delayMillis": 20,
++          "stats": {
++            "all": 2,
++            "fail": 0,
++            "averageNs": 20000000,
++            "deviationNs": 10000000
++          }
++        }
++      ],
++      "want": [
++        {
++          "tag": "original/東京,\u0001λλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλ",
++          "all": 2,
++          "fail": 0,
++          "averageNs": 20000000,
++          "deviationCostNs": 5000000
++        }
++      ]
++    },
++    {
++      "name": "nonnumeric-overflow-firstmatch-does-not-use-runtime-alias",
++      "config": {
++        "expected": 99,
++        "costs": [
++          {
++            "match": "price",
++            "regexp": false,
++            "value": 0
++          },
++          {
++            "match": "x[0-9]+",
++            "regexp": true,
++            "value": 0
++          },
++          {
++            "match": "backup",
++            "regexp": false,
++            "value": 7
++          }
++        ]
++      },
++      "candidates": [
++        "original/price x9",
++        "original/x9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999 backup"
++      ],
++      "observations": [
++        {
++          "tag": "original/price x9",
++          "alive": true,
++          "delayMillis": 20,
++          "stats": {
++            "all": 2,
++            "fail": 0,
++            "averageNs": 20000000,
++            "deviationNs": 10000000
++          }
++        },
++        {
++          "tag": "original/x9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999 backup",
++          "alive": true,
++          "delayMillis": 20,
++          "stats": {
++            "all": 2,
++            "fail": 0,
++            "averageNs": 20000000,
++            "deviationNs": 10000000
++          }
++        }
++      ],
++      "want": [
++        {
++          "tag": "original/price x9",
++          "all": 2,
++          "fail": 0,
++          "averageNs": 20000000,
++          "deviationCostNs": 10000000
++        },
++        {
++          "tag": "original/x9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999 backup",
++          "all": 2,
++          "fail": 0,
++          "averageNs": 20000000,
++          "deviationCostNs": 10000000
++        }
++      ]
++    }
++  ],
++  "selectionCases": [
++    {
++      "scope": "scope/α",
++      "tags": [
++        "original/東京",
++        "original/Ω,\u0001",
++        "observer-only/x7",
++        "other/renamed"
++      ],
++      "prefixes": [
++        "original/",
++        "original/東",
++        "observer-only/"
++      ],
++      "want": [
++        "observer-only/x7",
++        "original/Ω,\u0001",
++        "original/東京"
++      ]
++    },
++    {
++      "scope": "scope/β",
++      "tags": [
++        "original/東京",
++        "original/Ω,\u0001",
++        "observer-only/x7",
++        "other/renamed"
++      ],
++      "prefixes": [
++        "original/",
++        "original/東",
++        "observer-only/"
++      ],
++      "want": [
++        "observer-only/x7",
++        "original/Ω,\u0001",
++        "original/東京"
++      ]
++    }
++  ]
++}
+diff --git a/adapter/provider/leastload_observer.go b/adapter/provider/leastload_observer.go
+index 65a63e9..d326f17 100644
+--- a/adapter/provider/leastload_observer.go
++++ b/adapter/provider/leastload_observer.go
+@@ -19,12 +19,22 @@ type rawHealthProbe interface {
+ // LeastLoadSnapshot owns its statistics. Proxy is an identity, not a history key;
+ // the generation changes on every provider refresh, including reused names.
+ type LeastLoadSnapshot struct {
+-	Proxy       C.Proxy
+-	Generation  uint64
+-	Alive       bool
+-	DelayMillis int64
+-	Statistics  LeastLoadStatistics
+-	Basic       bool
++	SubjectScope string
++	SubjectTag   string
++	Proxy        C.Proxy
++	Generation   uint64
++	Alive        bool
++	DelayMillis  int64
++	Statistics   LeastLoadStatistics
++	Basic        bool
++}
++
++// SemanticTag is copied at snapshot time; Proxy.Name remains the lookup identity.
++func (s LeastLoadSnapshot) SemanticTag() string {
++	if s.SubjectScope != "" {
++		return s.SubjectTag
++	}
++	return s.Proxy.Name()
+ }
+ 
+ type leastLoadNodeWindow struct {
+@@ -145,8 +155,8 @@ func (o *LeastLoadObserver) Snapshot() ([]LeastLoadSnapshot, error) {
+ 	now := o.hc.clock.Now()
+ 	for _, node := range stream.nodes {
+ 		stats := node.window.stats(now)
+-		result = append(result, LeastLoadSnapshot{node.proxy, stream.generation,
+-			stats.All > stats.Fail, stats.Average.Milliseconds(), stats, false})
++		result = append(result, LeastLoadSnapshot{Proxy: node.proxy, Generation: stream.generation,
++			Alive: stats.All > stats.Fail, DelayMillis: stats.Average.Milliseconds(), Statistics: stats})
+ 	}
+ 	return result, nil
+ }
+diff --git a/adapter/provider/xray_graph.go b/adapter/provider/xray_graph.go
+index ed41355..1237945 100644
+--- a/adapter/provider/xray_graph.go
++++ b/adapter/provider/xray_graph.go
+@@ -53,10 +53,23 @@ func (r *XrayObservatoryRegistry) ValidateGraph(roots map[string]C.Proxy, source
+ 	}
+ 	for name, owner := range r.observers {
+ 		owner.mu.Lock()
+-		guard.observers[name] = xrayGraphSubject{static: append([]C.Proxy(nil), owner.sources[-1].proxies...), policy: owner.hc.xray.policy}
++		static := append([]C.Proxy(nil), owner.static...)
++		p := owner.hc.xray.policy
++		owner.mu.Unlock()
++		if p.SubjectMap != nil {
++			for _, entry := range p.SubjectMap.Entries {
++				if target := roots[entry.Proxy]; target != nil {
++					if _, _, err := p.subjectTag(target); err != nil {
++						return err
++					}
++				}
++			}
++		}
++		owner.mu.Lock()
++		guard.observers[name] = xrayGraphSubject{static: static, policy: p}
+ 		owner.mu.Unlock()
+ 	}
+-	if err := guard.validate(); err != nil {
++	if err := guard.validateFor(nil, false, true); err != nil {
+ 		return err
+ 	}
+ 	for name, owner := range r.observers {
+@@ -91,11 +104,11 @@ func (g *xrayGraph) retireObserver(name string) {
+ 	g.mu.Unlock()
+ }
+ 
+-func (g *xrayGraph) validate() error { return g.validateFor(nil, false) }
++func (g *xrayGraph) validate() error { return g.validateFor(nil, false, false) }
+ func (g *xrayGraph) validatePublication(publications []uint64) error {
+-	return g.validateFor(publications, true)
++	return g.validateFor(publications, true, false)
+ }
+-func (g *xrayGraph) validateFor(publications []uint64, requirePublication bool) error {
++func (g *xrayGraph) validateFor(publications []uint64, requirePublication, requireMapped bool) error {
+ 	if g == nil {
+ 		return nil
+ 	}
+@@ -125,7 +138,7 @@ func (g *xrayGraph) validateFor(publications []uint64, requirePublication bool)
+ 		}
+ 		memberships[i], versions[i] = proxies, revision
+ 	}
+-	if g.checked && slices.Equal(g.versions, versions) {
++	if !requireMapped && g.checked && slices.Equal(g.versions, versions) {
+ 		return g.err
+ 	}
+ 	subjects := map[string][]C.Proxy{}
+@@ -134,36 +147,31 @@ func (g *xrayGraph) validateFor(publications []uint64, requirePublication bool)
+ 			subjects[name] = nil
+ 			continue
+ 		}
+-		byName := map[string]C.Proxy{}
+-		add := func(proxies []C.Proxy) error {
+-			for _, proxy := range proxies {
+-				if !xrayValidVertex(proxy) {
+-					return xrayGraphFailure("invalid dependency subject")
+-				}
+-				if !xrayPrefixMatch(proxy.Name(), observer.policy.SubjectSelector) {
+-					continue
+-				}
+-				if old := byName[proxy.Name()]; old != nil && old != proxy {
+-					return xrayGraphFailure("ambiguous dependency subject")
+-				}
+-				byName[proxy.Name()] = proxy
+-				if len(byName) > observer.policy.MaxNodes {
+-					return xrayGraphFailure("dependency subjects exceed max-nodes")
++		all := append([][]C.Proxy{observer.static}, memberships...)
++		if observer.policy.SubjectMap != nil {
++			for _, members := range all {
++				for _, member := range members {
++					if !xrayValidVertex(member) {
++						return xrayGraphFailure("invalid dependency vertex")
++					}
++					if _, mapped := observer.policy.subjectTags[member.Name()]; mapped {
++						if root := g.roots[member.Name()]; root != nil && root != member {
++							return xrayGraphFailure("mapped subject shadows a different runtime lookup adapter")
++						}
++					}
+ 				}
+ 			}
+-			return nil
+ 		}
+-		if err := add(observer.static); err != nil {
+-			return err
+-		}
+-		for _, membership := range memberships {
+-			if err := add(membership); err != nil {
++		if requireMapped {
++			if err := xrayRequireMappedSubjects(observer.policy, all...); err != nil {
+ 				return err
+ 			}
+ 		}
+-		for _, subject := range byName {
+-			subjects[name] = append(subjects[name], subject)
++		selected, err := xraySelectSubjects(observer.policy, all...)
++		if err != nil {
++			return err
+ 		}
++		subjects[name] = selected
+ 		if subjects[name] == nil {
+ 			subjects[name] = []C.Proxy{}
+ 		}
+@@ -256,7 +264,11 @@ func (g *xrayGraph) walk(subjects map[string][]C.Proxy) error {
+ 					return xrayGraphFailure("graph observer does not exist")
+ 				}
+ 				for _, subject := range selection {
+-					if xrayPrefixMatch(subject.Name(), prefixes) {
++					tag, _, err := g.observers[name].policy.subjectTag(subject)
++					if err != nil {
++						return err
++					}
++					if xrayPrefixMatch(tag, prefixes) {
+ 						next = append(next, subject)
+ 					}
+ 				}
+diff --git a/adapter/provider/xray_observer.go b/adapter/provider/xray_observer.go
+index f6d2d7d..bdc1dce 100644
+--- a/adapter/provider/xray_observer.go
++++ b/adapter/provider/xray_observer.go
+@@ -6,7 +6,6 @@ import (
+ 	"reflect"
+ 	"runtime"
+ 	"slices"
+-	"sort"
+ 	"sync"
+ 	"time"
+ 
+@@ -31,6 +30,7 @@ type XrayObservatory struct {
+ 	graph          *xrayGraph
+ 	graphErr       error
+ 	hc             *HealthCheck
++	static         []C.Proxy
+ 	sourceCount    int
+ 	sourceViews    []func() ([]C.Proxy, uint64, bool)
+ 	sources        map[int]xrayMembership
+@@ -62,7 +62,7 @@ func NewXrayObservatory(policy XrayObserverPolicy, static []C.Proxy, sources []P
+ 	}, connectivity: measureXrayConnectivity}
+ 	hc.xray = state
+ 	hc.resetXrayStream(state)
+-	owner := &XrayObservatory{hc: hc, sourceCount: len(sources), sources: map[int]xrayMembership{}, closeDone: make(chan struct{})}
++	owner := &XrayObservatory{hc: hc, static: append([]C.Proxy(nil), static...), sourceCount: len(sources), sources: map[int]xrayMembership{}, closeDone: make(chan struct{})}
+ 	owner.refreshSource(-1, static, 1)
+ 	seenSources := map[P.ProxyProvider]bool{}
+ 	for index, source := range sources {
+@@ -91,6 +91,10 @@ func NewXrayObservatory(policy XrayObserverPolicy, static []C.Proxy, sources []P
+ 		})
+ 		owner.refreshSource(index, initial, revision)
+ 	}
++	if err = owner.validateInitialSubjectMap(); err != nil {
++		_ = owner.Close()
++		return nil, err
++	}
+ 	owner.mu.Lock()
+ 	err = owner.err
+ 	owner.mu.Unlock()
+@@ -114,47 +118,21 @@ func (o *XrayObservatory) refreshSource(index int, proxies []C.Proxy, revision u
+ 		o.mu.Unlock()
+ 		return
+ 	}
+-	membership := xrayMembership{revision: revision}
+-	for _, proxy := range proxies {
+-		if proxy == nil || !reflect.ValueOf(proxy).Comparable() || (reflect.ValueOf(proxy).Kind() == reflect.Pointer && reflect.ValueOf(proxy).IsNil()) {
+-			membership.err = fmt.Errorf("xray observatory: nil source subject")
+-			break
+-		}
+-		if !xrayPrefixMatch(proxy.Name(), o.hc.xray.policy.SubjectSelector) {
+-			continue
+-		}
+-		membership.proxies = append(membership.proxies, proxy)
+-		if len(membership.proxies) > o.hc.xray.policy.MaxNodes {
+-			membership.err = fmt.Errorf("xray observatory: selected membership exceeds max-nodes")
+-			break
+-		}
+-	}
+-	o.sources[index] = membership
+-	byName := map[string]C.Proxy{}
++	members, membershipErr := xraySelectSubjects(o.hc.xray.policy, proxies)
++	o.sources[index] = xrayMembership{revision: revision, proxies: members, err: membershipErr}
+ 	previousError := o.err
+ 	o.err = nil
++	var memberships [][]C.Proxy
+ 	for _, source := range o.sources {
+ 		if source.err != nil {
+ 			o.err = source.err
+ 			break
+ 		}
+-		for _, proxy := range source.proxies {
+-			if old := byName[proxy.Name()]; old != nil && old != proxy {
+-				o.err = fmt.Errorf("xray observatory: ambiguous subject %q", proxy.Name())
+-				break
+-			}
+-			byName[proxy.Name()] = proxy
+-		}
++		memberships = append(memberships, source.proxies)
+ 	}
+ 	var selected []C.Proxy
+ 	if o.err == nil {
+-		for _, proxy := range byName {
+-			selected = append(selected, proxy)
+-		}
+-		sort.Slice(selected, func(i, j int) bool { return selected[i].Name() < selected[j].Name() })
+-		if len(selected) > o.hc.xray.policy.MaxNodes {
+-			o.err = fmt.Errorf("xray observatory: combined membership exceeds max-nodes")
+-		}
++		selected, o.err = xraySelectSubjects(o.hc.xray.policy, memberships...)
+ 	}
+ 	if o.err != nil {
+ 		selected = nil
+@@ -240,40 +218,18 @@ func (l *XrayObservationLease) ValidateSelection(prefixes []string, fallback C.P
+ 		if changed {
+ 			continue
+ 		}
+-		selected := map[string]C.Proxy{}
+-		add := func(proxies []C.Proxy) error {
+-			if len(proxies) > XrayMaxGraphVertices {
+-				return xrayGraphFailure("dependency provider vertex budget exceeded")
+-			}
+-			for _, proxy := range proxies {
+-				if !xrayValidVertex(proxy) {
+-					return fmt.Errorf("xray observatory: nil source subject")
+-				}
+-				if !xrayPrefixMatch(proxy.Name(), o.hc.xray.policy.SubjectSelector) {
+-					continue
+-				}
+-				if old := selected[proxy.Name()]; old != nil && old != proxy {
+-					return fmt.Errorf("xray observatory: ambiguous subject %q", proxy.Name())
+-				}
+-				selected[proxy.Name()] = proxy
+-				if len(selected) > o.hc.xray.policy.MaxNodes {
+-					return fmt.Errorf("xray observatory: combined membership exceeds max-nodes")
+-				}
+-				if proxy == fallback && xrayPrefixMatch(proxy.Name(), prefixes) {
+-					return fmt.Errorf("least-load: fallback is also a selected subject")
+-				}
+-			}
+-			return nil
+-		}
+ 		if o.sources[-1].err != nil {
+ 			return o.sources[-1].err
+ 		}
+-		if err := add(o.sources[-1].proxies); err != nil {
++		memberships = append(memberships, o.sources[-1].proxies)
++		selected, err := xraySelectSubjects(o.hc.xray.policy, memberships...)
++		if err != nil {
+ 			return err
+ 		}
+-		for _, membership := range memberships {
+-			if err := add(membership); err != nil {
+-				return err
++		for _, proxy := range selected {
++			tag, _, _ := o.hc.xray.policy.subjectTag(proxy)
++			if proxy == fallback && xrayPrefixMatch(tag, prefixes) {
++				return fmt.Errorf("least-load: fallback is also a selected subject")
+ 			}
+ 		}
+ 		return nil
+@@ -345,6 +301,10 @@ func (l *XrayObservationLease) Snapshot() ([]LeastLoadSnapshot, error) {
+ 	snapshots := make([]LeastLoadSnapshot, 0, len(stream.nodes))
+ 	for _, node := range stream.nodes {
+ 		snapshot := LeastLoadSnapshot{Proxy: node.proxy, Generation: stream.generation, Alive: node.alive, DelayMillis: node.delay, Basic: state.policy.Measurement.Mode == XrayBasic}
++		if state.policy.SubjectMap != nil {
++			snapshot.SubjectScope = state.policy.SubjectMap.Scope
++			snapshot.SubjectTag = state.policy.subjectTags[node.proxy.Name()]
++		}
+ 		if !snapshot.Basic {
+ 			snapshot.Statistics = node.window.stats(hc.clock.Now())
+ 			snapshot.Alive = snapshot.Statistics.All > snapshot.Statistics.Fail
+@@ -379,6 +339,7 @@ func (o *XrayObservatory) closeLocked() []func() {
+ 	unsubscribers := o.unsubscribers
+ 	o.unsubscribers = nil
+ 	o.sources = nil
++	o.static = nil
+ 	o.sourceViews = nil
+ 	o.effective = nil
+ 	return unsubscribers
+diff --git a/adapter/provider/xray_policy.go b/adapter/provider/xray_policy.go
+index 0cbef34..ddca39c 100644
+--- a/adapter/provider/xray_policy.go
++++ b/adapter/provider/xray_policy.go
+@@ -25,6 +25,8 @@ type XrayConnectivityRoute interface {
+ }
+ 
+ type XrayObserverPolicy struct {
++	SubjectMap        *XraySubjectMap
++	subjectTags       map[string]string
+ 	Measurement       XrayMeasurement
+ 	SubjectSelector   []string
+ 	Interval          time.Duration
+@@ -36,6 +38,9 @@ type XrayObserverPolicy struct {
+ 
+ func normalizeXrayObserverPolicy(p XrayObserverPolicy, route XrayConnectivityRoute) (XrayObserverPolicy, error) {
+ 	var err error
++	if err = normalizeXraySubjects(&p); err != nil {
++		return p, err
++	}
+ 	p.Measurement, err = normalizeXrayMeasurement(p.Measurement)
+ 	if err != nil {
+ 		return p, err
+diff --git a/adapter/provider/xray_registry.go b/adapter/provider/xray_registry.go
+index b2afbbe..6ba9cb4 100644
+--- a/adapter/provider/xray_registry.go
++++ b/adapter/provider/xray_registry.go
+@@ -29,6 +29,8 @@ func NewXrayObservatoryRegistry(policies map[string]XrayObserverPolicy, static [
+ 	// Reserve the declared maximum membership before subscribing or starting work.
+ 	requests, slots := 0, 0
+ 	normalized := make(map[string]XrayObserverPolicy, len(policies))
++	identities := map[[2]string]string{}
++	runtimeIDs := map[string][2]string{}
+ 	for name, policy := range policies {
+ 		if len(name) == 0 || len(name) > 128 || strings.TrimSpace(name) != name {
+ 			return nil, fmt.Errorf("xray observatory: invalid declaration name")
+@@ -37,6 +39,18 @@ func NewXrayObservatoryRegistry(policies map[string]XrayObserverPolicy, static [
+ 		if err != nil {
+ 			return nil, err
+ 		}
++		if p.SubjectMap != nil {
++			for _, entry := range p.SubjectMap.Entries {
++				id := [2]string{p.SubjectMap.Scope, entry.Tag}
++				if old, exists := identities[id]; exists && old != entry.Proxy {
++					return nil, fmt.Errorf("xray subject-map: scoped tag maps to conflicting runtime adapters")
++				}
++				if old, exists := runtimeIDs[entry.Proxy]; exists && old != id {
++					return nil, fmt.Errorf("xray subject-map: runtime adapter aliases distinct scoped subjects")
++				}
++				identities[id], runtimeIDs[entry.Proxy] = entry.Proxy, id
++			}
++		}
+ 		requests += xrayRequestReservation(p)
+ 		slots += p.MaxNodes * max(p.Sampling, 1)
+ 		normalized[name] = p
+diff --git a/adapter/provider/xray_schedule.go b/adapter/provider/xray_schedule.go
+index 0310a0d..1bae307 100644
+--- a/adapter/provider/xray_schedule.go
++++ b/adapter/provider/xray_schedule.go
+@@ -62,7 +62,11 @@ func (hc *HealthCheck) resetXrayStream(state *xrayObserverState) {
+ 		return
+ 	}
+ 	proxies := append([]C.Proxy(nil), hc.proxies...)
+-	sort.Slice(proxies, func(i, j int) bool { return proxies[i].Name() < proxies[j].Name() })
++	sort.Slice(proxies, func(i, j int) bool {
++		a, _, _ := state.policy.subjectTag(proxies[i])
++		b, _, _ := state.policy.subjectTag(proxies[j])
++		return a < b
++	})
+ 	names := map[string]bool{}
+ 	for _, proxy := range proxies {
+ 		if proxy == nil || names[proxy.Name()] {
+diff --git a/adapter/provider/xray_subjects.go b/adapter/provider/xray_subjects.go
+new file mode 100644
+index 0000000..b36eb59
+--- /dev/null
++++ b/adapter/provider/xray_subjects.go
+@@ -0,0 +1,166 @@
++package provider
++
++import (
++	"fmt"
++	"sort"
++	"unicode/utf8"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++// XraySubjectMap is an explicit namespace, never inferred from a runtime label.
++// Each outbound is one leaf: expanding users/endpoints into a pool is unsupported.
++type XraySubjectMap struct {
++	Scope   string        `json:"scope"`
++	Entries []XraySubject `json:"entries"`
++}
++type XraySubject struct {
++	Tag   string `json:"tag"`
++	Proxy string `json:"proxy"`
++}
++
++func normalizeXraySubjects(p *XrayObserverPolicy) error {
++	if p.SubjectMap == nil {
++		return nil
++	}
++	m := *p.SubjectMap
++	if !utf8.ValidString(m.Scope) || len(m.Scope) == 0 || len(m.Scope) > 256 || len(m.Entries) == 0 || len(m.Entries) > XrayMaxNodes {
++		return fmt.Errorf("xray subject-map: nonempty UTF-8 scope (<=256 bytes) and 1..256 entries required")
++	}
++	m.Entries = append([]XraySubject(nil), m.Entries...)
++	tags, names := map[string]bool{}, map[string]string{}
++	for _, entry := range m.Entries {
++		if !utf8.ValidString(entry.Tag) || !utf8.ValidString(entry.Proxy) || len(entry.Tag) == 0 || len(entry.Tag) > 2048 || len(entry.Proxy) == 0 || len(entry.Proxy) > 256 || tags[entry.Tag] {
++			return fmt.Errorf("xray subject-map: invalid or duplicate original tag/runtime name")
++		}
++		if _, exists := names[entry.Proxy]; exists {
++			return fmt.Errorf("xray subject-map: each runtime adapter must represent exactly one original tag")
++		}
++		tags[entry.Tag], names[entry.Proxy] = true, entry.Tag
++	}
++	p.SubjectMap, p.subjectTags = &m, names
++	return nil
++}
++
++func (p XrayObserverPolicy) subjectTag(proxy C.Proxy) (string, bool, error) {
++	tag := proxy.Name()
++	if p.SubjectMap != nil {
++		var found bool
++		tag, found = p.subjectTags[proxy.Name()]
++		if !found {
++			return "", false, nil
++		}
++		// A group can hide a different expanded-outbound selection policy. The
++		// leaf's real dialer-proxy edges remain supported and graph-validated.
++		if proxy.Type() != C.Direct && proxy.Type() != C.Reject && proxy.Type() != C.RejectDrop && proxy.Type() < C.Shadowsocks {
++			return "", false, fmt.Errorf("xray subject-map: mapped target must be a single leaf adapter; expanded/group targets are unsupported")
++		}
++	}
++	return tag, xrayPrefixMatch(tag, p.SubjectSelector), nil
++}
++
++func xraySelectSubjects(p XrayObserverPolicy, memberships ...[]C.Proxy) ([]C.Proxy, error) {
++	byName := map[string]C.Proxy{}
++	mapped := map[string]C.Proxy{}
++	for _, proxies := range memberships {
++		if len(proxies) > XrayMaxGraphVertices {
++			return nil, xrayGraphFailure("dependency provider vertex budget exceeded")
++		}
++		for _, proxy := range proxies {
++			if !xrayValidVertex(proxy) {
++				return nil, fmt.Errorf("xray observatory: nil source subject")
++			}
++			_, selected, err := p.subjectTag(proxy)
++			if err != nil {
++				return nil, err
++			}
++			if p.SubjectMap != nil {
++				if _, declared := p.subjectTags[proxy.Name()]; declared {
++					if old := mapped[proxy.Name()]; old != nil && old != proxy {
++						return nil, fmt.Errorf("xray subject-map: ambiguous runtime adapter in membership")
++					}
++					mapped[proxy.Name()] = proxy
++				}
++			}
++			if !selected {
++				continue
++			}
++			if old := byName[proxy.Name()]; old != nil && old != proxy {
++				return nil, fmt.Errorf("xray observatory: ambiguous subject runtime identity")
++			}
++			byName[proxy.Name()] = proxy
++			if len(byName) > p.MaxNodes {
++				return nil, fmt.Errorf("xray observatory: combined membership exceeds max-nodes")
++			}
++		}
++	}
++	selected := make([]C.Proxy, 0, len(byName))
++	for _, proxy := range byName {
++		selected = append(selected, proxy)
++	}
++	sort.Slice(selected, func(i, j int) bool {
++		a, _, _ := p.subjectTag(selected[i])
++		b, _, _ := p.subjectTag(selected[j])
++		return a < b
++	})
++	return selected, nil
++}
++
++// All declarations must resolve at admission. Later removals intentionally leave
++// no observations until a fresh actual adapter publication restores the subject.
++func xrayRequireMappedSubjects(p XrayObserverPolicy, memberships ...[]C.Proxy) error {
++	if p.SubjectMap == nil {
++		return nil
++	}
++	present := map[string]bool{}
++	for _, proxies := range memberships {
++		if len(proxies) > XrayMaxGraphVertices {
++			return xrayGraphFailure("dependency provider vertex budget exceeded")
++		}
++		for _, proxy := range proxies {
++			if !xrayValidVertex(proxy) {
++				return xrayGraphFailure("invalid dependency vertex")
++			}
++			if _, declared := p.subjectTags[proxy.Name()]; declared {
++				present[proxy.Name()] = true
++			}
++		}
++	}
++	for _, entry := range p.SubjectMap.Entries {
++		if !present[entry.Proxy] {
++			return fmt.Errorf("xray subject-map: unresolved runtime adapter in initial membership")
++		}
++	}
++	_, err := xraySelectSubjects(p, memberships...)
++	return err
++}
++
++func (o *XrayObservatory) validateInitialSubjectMap() error {
++	p := o.hc.xray.policy
++	if p.SubjectMap == nil {
++		return nil
++	}
++	for range 4 {
++		memberships := make([][]C.Proxy, len(o.sourceViews))
++		versions := make([]uint64, len(o.sourceViews))
++		for i, snapshot := range o.sourceViews {
++			proxies, revision, closed := snapshot()
++			if closed {
++				return xrayGraphFailure("dependency provider is retired")
++			}
++			memberships[i], versions[i] = proxies, revision
++		}
++		changed := false
++		for i, snapshot := range o.sourceViews {
++			_, revision, closed := snapshot()
++			if closed {
++				return xrayGraphFailure("dependency provider is retired")
++			}
++			changed = changed || revision != versions[i]
++		}
++		if !changed {
++			return xrayRequireMappedSubjects(p, append(memberships, o.static)...)
++		}
++	}
++	return &XrayPublicationError{}
++}
+diff --git a/adapter/provider/xray_subjects_coherent_sources_test.go b/adapter/provider/xray_subjects_coherent_sources_test.go
+new file mode 100644
+index 0000000..4ec72ca
+--- /dev/null
++++ b/adapter/provider/xray_subjects_coherent_sources_test.go
+@@ -0,0 +1,140 @@
++package provider
++
++import (
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++// Stage7 semantic adaptation of the preserved original regression.
++// All storage/publication/subscription work is the actual provider. Only pause
++// the returned immutable A snapshot so two real provider publishers can run.
++type scopedPausedSource struct {
++	*CompatibleProvider
++	armed   atomic.Bool
++	paused  atomic.Bool
++	read    chan struct{}
++	release chan struct{}
++}
++
++func (p *scopedPausedSource) xrayGraphSnapshot() ([]C.Proxy, uint64, bool) {
++	proxies, revision, closed := p.CompatibleProvider.xrayGraphSnapshot()
++	if p.armed.Load() && p.paused.CompareAndSwap(false, true) {
++		close(p.read)
++		<-p.release
++	}
++	return proxies, revision, closed
++}
++
++func TestXrayScopedSelectionCannotAdmitMixedSourcePublication(t *testing.T) {
++	for _, mode := range []string{XrayBasic, XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			excluded := scopedLeaf("excluded/static")
++			fallback := scopedLeaf("runtime display")
++			actualA, err := NewCompatibleProvider("A", []C.Proxy{excluded}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer actualA.Close()
++			actualB, err := NewCompatibleProvider("B", []C.Proxy{fallback}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer actualB.Close()
++			sourceA := &scopedPausedSource{CompatibleProvider: actualA, read: make(chan struct{}), release: make(chan struct{})}
++			owner, err := NewXrayObservatory(XrayObserverPolicy{
++				Measurement:     XrayMeasurement{Mode: mode, URL: "http://127.0.0.1:1"},
++				SubjectSelector: []string{"arbitrary/"}, MaxNodes: 2,
++				SubjectMap: &XraySubjectMap{Scope: "semantic/publication", Entries: []XraySubject{{Tag: "arbitrary/original", Proxy: "runtime display"}}},
++			}, nil, []P.ProxyProvider{sourceA, actualB}, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer owner.Close()
++			lease, err := owner.Acquire()
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer lease.Close()
++			var releaseOnce sync.Once
++			release := func() { releaseOnce.Do(func() { close(sourceA.release) }) }
++			defer release()
++			sourceA.armed.Store(true)
++			result := make(chan error, 1)
++			go func() { result <- lease.ValidateSelection([]string{"arbitrary/"}, fallback) }()
++			select {
++			case <-sourceA.read:
++			case err := <-result:
++				if err == nil {
++					t.Fatal("selected fallback admitted without coherent source read")
++				}
++				return // Refusing the already-selected initial fallback is safe.
++			case <-time.After(5 * time.Second):
++				t.Fatal("validator neither read the source nor refused")
++			}
++			doneA, doneB := make(chan struct{}), make(chan struct{})
++			defer func() {
++				release()
++				for _, done := range []chan struct{}{doneA, doneB} {
++					select {
++					case <-done:
++					case <-time.After(5 * time.Second):
++						t.Error("actual provider publication did not retire")
++					}
++				}
++			}()
++			go func() { defer close(doneA); actualA.setProxies([]C.Proxy{fallback}) }()
++			deadline := time.Now().Add(5 * time.Second)
++			for {
++				current, _, _ := actualA.xrayGraphSnapshot()
++				if len(current) == 1 && current[0] == fallback {
++					break
++				}
++				if time.Now().After(deadline) {
++					t.Fatal("A did not actually publish fallback")
++				}
++				time.Sleep(time.Millisecond)
++			}
++			// Move F only after A published it: F is selected throughout this
++			// validation, first in B, then in both, finally in A alone.
++			go func() { defer close(doneB); actualB.setProxies(nil) }()
++			deadline = time.Now().Add(5 * time.Second)
++			for {
++				current, _, _ := actualB.xrayGraphSnapshot()
++				if len(current) == 0 {
++					break
++				}
++				if time.Now().After(deadline) {
++					t.Fatal("B did not actually remove fallback")
++				}
++				time.Sleep(time.Millisecond)
++			}
++			release()
++			select {
++			case err := <-result:
++				if err == nil {
++					t.Fatal("mixed A-old/B-new snapshots admitted fallback selected throughout validation")
++				}
++			case <-time.After(5 * time.Second):
++				t.Fatal("validator did not finish or explicitly refuse changing publication")
++			}
++			for _, done := range []chan struct{}{doneA, doneB} {
++				select {
++				case <-done:
++				case <-time.After(5 * time.Second):
++					t.Fatal("actual publication callback did not finish")
++				}
++			}
++			if err = lease.ValidateSelection([]string{"arbitrary/"}, fallback); err == nil {
++				t.Fatal("stable selected fallback accepted")
++			}
++			if err = lease.ValidateSelection([]string{"unselected/"}, fallback); err != nil {
++				t.Fatal("stable nonselected fallback rejected", err)
++			}
++		})
++	}
++}
+diff --git a/adapter/provider/xray_subjects_publication_test.go b/adapter/provider/xray_subjects_publication_test.go
+new file mode 100644
+index 0000000..b10629e
+--- /dev/null
++++ b/adapter/provider/xray_subjects_publication_test.go
+@@ -0,0 +1,104 @@
++package provider
++
++import (
++	"sync"
++	"testing"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++// Stage7 semantic adaptation of the preserved original regression.
++// Pause the actual subscription callback AFTER the actual provider has published.
++// This is a valid scheduler interleaving, not a replacement membership algorithm.
++func TestXrayScopedSelectionAdmissionCannotUseUnappliedPublication(t *testing.T) {
++	for _, mode := range []string{XrayBasic, XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			old := scopedLeaf("runtime display")
++			next := scopedLeaf("runtime display")
++			source, err := NewCompatibleProvider("actual-source", []C.Proxy{old}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer source.Close()
++			owner, err := NewXrayObservatory(XrayObserverPolicy{
++				Measurement:     XrayMeasurement{Mode: mode, URL: "http://127.0.0.1:1"},
++				SubjectSelector: []string{"arbitrary/"}, MaxNodes: 2,
++				SubjectMap: &XraySubjectMap{Scope: "semantic/publication", Entries: []XraySubject{{Tag: "arbitrary/original", Proxy: "runtime display"}}},
++			}, nil, []P.ProxyProvider{source}, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer owner.Close()
++			lease, err := owner.Acquire()
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer lease.Close()
++			published, release, updated := make(chan struct{}), make(chan struct{}), make(chan struct{})
++			var releaseOnce sync.Once
++			finish := func() { releaseOnce.Do(func() { close(release) }) }
++			source.updateMutex.Lock()
++			if len(source.xraySubscribers) != 1 {
++				source.updateMutex.Unlock()
++				t.Fatal("expected actual single subscriber")
++			}
++			for id, notify := range source.xraySubscribers {
++				original := notify
++				source.xraySubscribers[id] = func(proxies []C.Proxy, revision uint64) {
++					close(published)
++					<-release
++					original(proxies, revision)
++				}
++			}
++			source.updateMutex.Unlock()
++			go func() { defer close(updated); source.setProxies([]C.Proxy{next}) }()
++			defer func() {
++				finish()
++				select {
++				case <-updated:
++				case <-time.After(5 * time.Second):
++					t.Error("actual publication did not finish")
++				}
++			}()
++			select {
++			case <-published:
++			case <-time.After(5 * time.Second):
++				t.Fatal("actual publication did not reach callback")
++			}
++			actual, _, closed := source.xrayGraphSnapshot()
++			if closed || len(actual) != 1 || actual[0] != next {
++				t.Fatal("new actual publication was not visible")
++			}
++			result := make(chan error, 1)
++			go func() { result <- lease.ValidateSelection([]string{"arbitrary/"}, next) }()
++			// A structural collision in the already-published membership must not
++			// be admitted from the older applied owner snapshot. Waiting or an
++			// explicit refusal is safe; immediate nil is the original defect.
++			select {
++			case err = <-result:
++				if err == nil {
++					t.Fatal("parser admitted fallback selected by an unapplied actual publication")
++				}
++			case <-time.After(time.Second):
++				// The validator may correctly join the pending publication.
++			}
++			finish()
++			select {
++			case <-updated:
++			case <-time.After(5 * time.Second):
++				t.Fatal("callback did not apply")
++			}
++			if err = lease.ValidateSelection([]string{"arbitrary/"}, next); err == nil {
++				t.Fatal("current selected fallback collision accepted")
++			}
++			if err = lease.ValidateSelection([]string{"unselected/"}, next); err != nil {
++				t.Fatal("valid nonselected fallback rejected", err)
++			}
++			if err = lease.ValidateSelection([]string{"arbitrary/"}, old); err != nil {
++				t.Fatal("removed fallback remained incorrectly selected", err)
++			}
++		})
++	}
++}
+diff --git a/adapter/provider/xray_subjects_test.go b/adapter/provider/xray_subjects_test.go
+new file mode 100644
+index 0000000..7a782a3
+--- /dev/null
++++ b/adapter/provider/xray_subjects_test.go
+@@ -0,0 +1,436 @@
++package provider
++
++import (
++	"context"
++	"fmt"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++func scopedLeaf(name string) C.Proxy {
++	return adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: name}))
++}
++func scopedPolicy(mode, scope string, entries ...XraySubject) XrayObserverPolicy {
++	p := XrayObserverPolicy{Measurement: XrayMeasurement{Mode: mode, URL: "http://127.0.0.1:1"}, Interval: 10 * time.Second, SubjectSelector: []string{"original/"}, MaxNodes: 4, SubjectMap: &XraySubjectMap{Scope: scope, Entries: entries}}
++	if mode == XrayBurst {
++		p.Sampling = 2
++		p.Measurement.Timeout = 45 * time.Second
++	}
++	return p
++}
++func scopedClock(owner *XrayObservatory) (*fakeHealthClock, chan xrayCall) {
++	clock := newFakeHealthClock()
++	owner.hc.clock = clock
++	owner.hc.jitter = func(period time.Duration) time.Duration { return period / 2 }
++	owner.hc.xray.stream.cancel()
++	owner.hc.resetXrayStream(owner.hc.xray)
++	calls := make(chan xrayCall, 512)
++	owner.hc.xray.measure = func(ctx context.Context, _ XrayMeasurement, proxy C.Proxy) (time.Duration, error) {
++		call := xrayCall{proxy: proxy, ctx: ctx, release: make(chan bool, 1)}
++		calls <- call
++		clock.signal()
++		select {
++		case good := <-call.release:
++			if good {
++				return 12 * time.Millisecond, nil
++			}
++			return 0, fmt.Errorf("failed")
++		case <-ctx.Done():
++			return 0, ctx.Err()
++		}
++	}
++	return clock, calls
++}
++func TestXrayScopedSamplingUsesOriginalOrderAndImmutableMetadata(t *testing.T) {
++	// Opposite runtime ordering, distinct adapters with equal endpoint semantics.
++	a, z := scopedLeaf("z display / alias"), scopedLeaf("a display / alias (2)")
++	original := "original/A,\x01" + strings.Repeat("東京", 200)
++	input := scopedPolicy(XrayBasic, "opaque/\x01scope東京", XraySubject{Tag: original, Proxy: a.Name()}, XraySubject{Tag: "original/ζ", Proxy: z.Name()})
++	owner, err := NewXrayObservatory(input, []C.Proxy{z, a}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer owner.Close()
++	// Mutating caller-owned config must not change a live stream's identity.
++	input.SubjectMap.Scope = "corrupt"
++	input.SubjectMap.Entries[0].Tag = "not-original"
++	clock, calls := scopedClock(owner)
++	lease, _ := owner.Acquire()
++	defer lease.Close()
++	if err = owner.Activate(); err != nil {
++		t.Fatal(err)
++	}
++	first := xrayNext(t, calls)
++	if first.proxy != a {
++		t.Fatal("basic serial order used runtime name")
++	}
++	first.release <- true
++	xrayIdle(t, owner, clock)
++	snapshots, err := lease.Snapshot()
++	if err != nil || len(snapshots) != 2 || snapshots[0].SemanticTag() != original || snapshots[0].SubjectScope != "opaque/\x01scope東京" || !snapshots[0].Alive {
++		t.Fatalf("metadata changed: %+v/%v", snapshots, err)
++	}
++	snapshots[0].SubjectTag = "caller mutated copy"
++	again, _ := lease.Snapshot()
++	if again[0].SubjectTag != original {
++		t.Fatal("snapshot aliases mutable metadata")
++	}
++	clock.Advance(10 * time.Second)
++	second := xrayNext(t, calls)
++	if second.proxy != z {
++		t.Fatal("equal endpoint subject was deduplicated")
++	}
++	second.release <- true
++	xrayIdle(t, owner, clock)
++	_ = lease.Close()
++	if clock.ActiveTimers() != 0 {
++		t.Fatal("timer survived retirement")
++	}
++}
++func TestXrayScopedSameTagDifferentScopesAndConflictingAliases(t *testing.T) {
++	a, b := scopedLeaf("remark / A"), scopedLeaf("remark / B")
++	policies := map[string]XrayObserverPolicy{"a": scopedPolicy(XrayBasic, "scope/α", XraySubject{Tag: "original/same", Proxy: a.Name()}), "b": scopedPolicy(XrayBurst, "scope/β", XraySubject{Tag: "original/same", Proxy: b.Name()})}
++	registry, err := NewXrayObservatoryRegistry(policies, []C.Proxy{a, b}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer registry.Close()
++	for name, want := range map[string]C.Proxy{"a": a, "b": b} {
++		owner := registry.observers[name]
++		clock, calls := scopedClock(owner)
++		lease, _ := owner.Acquire()
++		defer lease.Close()
++		if err = owner.Activate(); err != nil {
++			t.Fatal(err)
++		}
++		call := xrayNext(t, calls)
++		if call.proxy != want {
++			t.Fatal("scope leaked another adapter")
++		}
++		call.release <- true
++		xrayIdle(t, owner, clock)
++		s, e := lease.Snapshot()
++		if e != nil || len(s) != 1 || s[0].Proxy != want || s[0].SubjectScope != policies[name].SubjectMap.Scope || s[0].SemanticTag() != "original/same" {
++			t.Fatalf("scope %+v/%v", s, e)
++		}
++	}
++	_ = registry.Close()
++	source, _ := NewCompatibleProvider("source", []C.Proxy{a, b}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++	defer source.Close()
++	for _, conflict := range []XrayObserverPolicy{
++		scopedPolicy(XrayBasic, "scope/α", XraySubject{Tag: "original/same", Proxy: b.Name()}),
++		scopedPolicy(XrayBasic, "different", XraySubject{Tag: "original/other", Proxy: a.Name()}),
++	} {
++		if r, e := NewXrayObservatoryRegistry(map[string]XrayObserverPolicy{"a": policies["a"], "conflict": conflict}, nil, []P.ProxyProvider{source}, nil); e == nil {
++			_ = r.Close()
++			t.Fatal("ambiguous subject alias admitted")
++		}
++		source.updateMutex.Lock()
++		n := len(source.xraySubscribers)
++		source.updateMutex.Unlock()
++		if n != 0 {
++			t.Fatal("failed normalization leaked subscription")
++		}
++	}
++	// Two observers with the same scoped identity are legal, policies stay isolated.
++	r, err := NewXrayObservatoryRegistry(map[string]XrayObserverPolicy{"a": policies["a"], "same": policies["a"]}, []C.Proxy{a}, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = r.Close()
++}
++func TestXrayScopedIdentityAdmissionBounds(t *testing.T) {
++	base := scopedPolicy(XrayBasic, "scope", XraySubject{Tag: "original/a", Proxy: "runtime"})
++	for _, change := range []func(*XrayObserverPolicy){
++		func(p *XrayObserverPolicy) { p.SubjectMap.Scope = "" }, func(p *XrayObserverPolicy) { p.SubjectMap.Scope = string([]byte{0xff}) }, func(p *XrayObserverPolicy) { p.SubjectMap.Scope = strings.Repeat("x", 257) },
++		func(p *XrayObserverPolicy) { p.SubjectMap.Entries[0].Tag = string([]byte{0xff}) }, func(p *XrayObserverPolicy) { p.SubjectMap.Entries[0].Tag = strings.Repeat("x", 2049) }, func(p *XrayObserverPolicy) { p.SubjectMap.Entries[0].Proxy = strings.Repeat("x", 257) },
++		func(p *XrayObserverPolicy) {
++			p.SubjectMap.Entries = append(p.SubjectMap.Entries, p.SubjectMap.Entries[0])
++		},
++	} {
++		p := base
++		m := *base.SubjectMap
++		m.Entries = append([]XraySubject(nil), m.Entries...)
++		p.SubjectMap = &m
++		change(&p)
++		if _, err := normalizeXrayObserverPolicy(p, nil); err == nil {
++			t.Fatal("invalid identity admitted")
++		}
++	}
++}
++func TestXrayScopedRefreshEpochsSharedLeasesRemovalAndTeardown(t *testing.T) {
++	for _, mode := range []string{XrayBasic, XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			old := scopedLeaf("display-renamed")
++			excluded := scopedLeaf("excluded")
++			source, _ := NewCompatibleProvider("source", []C.Proxy{old}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++			defer source.Close()
++			policy := scopedPolicy(mode, "opaque", XraySubject{Tag: "original/東京", Proxy: old.Name()})
++			owner, err := NewXrayObservatory(policy, nil, []P.ProxyProvider{source}, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer owner.Close()
++			clock, calls := scopedClock(owner)
++			one, _ := owner.Acquire()
++			two, _ := owner.Acquire()
++			defer one.Close()
++			defer two.Close()
++			if err = owner.Activate(); err != nil {
++				t.Fatal(err)
++			}
++			call := xrayNext(t, calls)
++			call.release <- true
++			xrayIdle(t, owner, clock)
++			before, _ := one.Snapshot()
++			source.setProxies([]C.Proxy{old, excluded})
++			after, _ := two.Snapshot()
++			if len(after) != 1 || after[0] != before[0] || len(calls) != 0 {
++				t.Fatal("excluded update reset observations")
++			}
++			next := scopedLeaf(old.Name())
++			source.setProxies([]C.Proxy{next})
++			call = xrayNext(t, calls)
++			empty, _ := two.Snapshot()
++			if len(empty) != 1 || empty[0].Alive || empty[0].Generation == before[0].Generation || empty[0].SubjectTag != before[0].SubjectTag || call.proxy != next {
++				t.Fatal("replacement borrowed old subject stats", empty)
++			}
++			call.release <- true
++			xrayIdle(t, owner, clock)
++			saved, _ := two.Snapshot()
++			if !saved[0].Alive || saved[0].Proxy != next || !before[0].Alive || before[0].Proxy != old {
++				t.Fatal("replacement/snapshot mutated identity")
++			}
++			source.setProxies(nil)
++			s, e := two.Snapshot()
++			if e != nil || len(s) != 0 {
++				t.Fatal("removed subject retained", s, e)
++			}
++			source.setProxies([]C.Proxy{next})
++			inflight := xrayNext(t, calls)
++			_ = one.Close()
++			if inflight.ctx.Err() != nil {
++				t.Fatal("one lease retired shared stream")
++			}
++			_ = two.Close()
++			if inflight.ctx.Err() == nil || clock.ActiveTimers() != 0 {
++				t.Fatal("last lease did not join inflight and timers")
++			}
++			source.updateMutex.Lock()
++			n := len(source.xraySubscribers)
++			source.updateMutex.Unlock()
++			if n != 0 {
++				t.Fatal("retired subscription")
++			}
++			source.setProxies([]C.Proxy{old})
++			clock.Advance(time.Hour)
++			if len(calls) != 0 {
++				t.Fatal("work after retirement")
++			}
++		})
++	}
++}
++func TestXrayScopedConcurrentSamplingSnapshotRefreshClose(t *testing.T) {
++	for _, mode := range []string{XrayBasic, XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			source, _ := NewCompatibleProvider("source", []C.Proxy{scopedLeaf("renamed")}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++			defer source.Close()
++			owner, err := NewXrayObservatory(scopedPolicy(mode, "race/東京", XraySubject{Tag: "original/A", Proxy: "renamed"}), nil, []P.ProxyProvider{source}, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer owner.Close()
++			clock := newFakeHealthClock()
++			owner.hc.clock = clock
++			owner.hc.jitter = func(p time.Duration) time.Duration { return p / 2 }
++			owner.hc.xray.stream.cancel()
++			owner.hc.resetXrayStream(owner.hc.xray)
++			var calls, canceled atomic.Int32
++			started := make(chan struct{}, 512)
++			owner.hc.xray.measure = func(ctx context.Context, _ XrayMeasurement, _ C.Proxy) (time.Duration, error) {
++				calls.Add(1)
++				started <- struct{}{}
++				<-ctx.Done()
++				canceled.Add(1)
++				return 0, ctx.Err()
++			}
++			lease, _ := owner.Acquire()
++			if err = owner.Activate(); err != nil {
++				t.Fatal(err)
++			}
++			<-started
++			checkpoint := make(chan struct{})
++			var wg sync.WaitGroup
++			wg.Add(3)
++			go func() {
++				defer wg.Done()
++				for i := range 60 {
++					source.setProxies([]C.Proxy{scopedLeaf("renamed")})
++					if i == 20 {
++						close(checkpoint)
++					}
++				}
++			}()
++			go func() {
++				defer wg.Done()
++				for range 150 {
++					s, e := lease.Snapshot()
++					if e == nil {
++						for _, v := range s {
++							if v.SubjectTag != "original/A" || v.SubjectScope != "race/東京" {
++								t.Error("torn snapshot")
++							}
++						}
++					}
++					clock.Advance(time.Second)
++				}
++			}()
++			go func() { defer wg.Done(); <-checkpoint; _ = lease.Close(); _ = owner.Close() }()
++			wg.Wait()
++			if calls.Load() < 1 || calls.Load() != canceled.Load() || clock.ActiveTimers() != 0 {
++				t.Fatal("inflight cancellation/teardown incomplete", calls.Load(), canceled.Load())
++			}
++			before := calls.Load()
++			source.setProxies([]C.Proxy{scopedLeaf("renamed")})
++			clock.Advance(time.Hour)
++			if calls.Load() != before {
++				t.Fatal("post-close work")
++			}
++		})
++	}
++}
++func TestXrayScopedRefreshGraphUsesRuntimeEdgesWithSemanticSelection(t *testing.T) {
++	for _, mode := range []string{XrayBasic, XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			good := graphTestNode("different/display", "")
++			source, _ := NewCompatibleProvider("source", []C.Proxy{good}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++			defer source.Close()
++			policy := scopedPolicy(mode, "graph", XraySubject{Tag: "chosen/東京", Proxy: good.Name()})
++			policy.SubjectSelector = []string{"chosen/"}
++			r, e := NewXrayObservatoryRegistry(map[string]XrayObserverPolicy{"named": policy}, nil, []P.ProxyProvider{source}, nil)
++			if e != nil {
++				t.Fatal(e)
++			}
++			defer r.Close()
++			root := graphTestNode("native", "")
++			root.observer = "named"
++			if e = r.ValidateGraph(map[string]C.Proxy{"native": root}, []P.ProxyProvider{source}); e != nil {
++				t.Fatal(e)
++			}
++			owner := r.observers["named"]
++			clock, calls := scopedClock(owner)
++			lease, _ := owner.Acquire()
++			defer lease.Close()
++			if e = owner.Activate(); e != nil {
++				t.Fatal(e)
++			}
++			old := xrayNext(t, calls)
++			bad := graphTestNode(good.Name(), "native")
++			source.setProxies([]C.Proxy{bad})
++			if old.ctx.Err() == nil || !IsXrayGraphError(lease.ValidateRoute()) {
++				t.Fatal("semantic cycle escaped runtime graph")
++			}
++			clock.Advance(time.Hour)
++			if len(calls) != 0 {
++				t.Fatal("cyclic publication probed")
++			}
++			source.setProxies([]C.Proxy{good})
++			next := xrayNext(t, calls)
++			next.release <- true
++			xrayIdle(t, owner, clock)
++			if e = lease.ValidateRoute(); e != nil {
++				t.Fatal("stable graph recovery", e)
++			}
++		})
++	}
++}
++
++func TestXrayScopedReloadChangesSemanticEpoch(t *testing.T) {
++	leaf := scopedLeaf("same runtime")
++	var saved LeastLoadSnapshot
++	for i, scope := range []string{"source/old", "source/new"} {
++		tag := fmt.Sprintf("original/%d", i)
++		owner, e := NewXrayObservatory(scopedPolicy(XrayBasic, scope, XraySubject{Tag: tag, Proxy: leaf.Name()}), []C.Proxy{leaf}, nil, nil)
++		if e != nil {
++			t.Fatal(e)
++		}
++		clock, calls := scopedClock(owner)
++		lease, _ := owner.Acquire()
++		if e = owner.Activate(); e != nil {
++			t.Fatal(e)
++		}
++		call := xrayNext(t, calls)
++		before, e := lease.Snapshot()
++		if e != nil || len(before) != 1 || before[0].Alive || before[0].SubjectScope != scope || before[0].SubjectTag != tag {
++			t.Fatal("reload borrowed former scope", before, e)
++		}
++		call.release <- true
++		xrayIdle(t, owner, clock)
++		after, _ := lease.Snapshot()
++		if !after[0].Alive {
++			t.Fatal("new scope failed to collect")
++		}
++		if i == 0 {
++			saved = after[0]
++		} else if saved.SubjectTag == after[0].SubjectTag || saved.SubjectScope == after[0].SubjectScope {
++			t.Fatal("semantic epochs merged")
++		}
++		_ = lease.Close()
++		_ = owner.Close()
++		if clock.ActiveTimers() != 0 {
++			t.Fatal("reload left timer")
++		}
++	}
++}
++
++func TestXrayScopedRefreshCannotShadowRuntimeLookup(t *testing.T) {
++	for _, mode := range []string{XrayBasic, XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			original := scopedLeaf("unique runtime")
++			source, _ := NewCompatibleProvider("actual source", []C.Proxy{original}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++			defer source.Close()
++			p := scopedPolicy(mode, "explicit", XraySubject{Tag: "original/A", Proxy: original.Name()})
++			r, e := NewXrayObservatoryRegistry(map[string]XrayObserverPolicy{"named": p}, nil, []P.ProxyProvider{source}, nil)
++			if e != nil {
++				t.Fatal(e)
++			}
++			defer r.Close()
++			// Root and actual membership initially share the exact leaf pointer.
++			if e = r.ValidateGraph(map[string]C.Proxy{original.Name(): original}, []P.ProxyProvider{source}); e != nil {
++				t.Fatal(e)
++			}
++			owner := r.observers["named"]
++			clock, calls := scopedClock(owner)
++			lease, _ := owner.Acquire()
++			defer lease.Close()
++			if e = owner.Activate(); e != nil {
++				t.Fatal(e)
++			}
++			initial := xrayNext(t, calls)
++			replacement := scopedLeaf(original.Name())
++			source.setProxies([]C.Proxy{replacement})
++			if initial.ctx.Err() == nil || !IsXrayGraphError(lease.ValidateRoute()) {
++				t.Fatal("replacement shadowed actual lookup pointer")
++			}
++			clock.Advance(time.Hour)
++			if len(calls) != 0 {
++				t.Fatal("shadow publication started a probe")
++			}
++			source.setProxies([]C.Proxy{original})
++			next := xrayNext(t, calls)
++			next.release <- true
++			xrayIdle(t, owner, clock)
++			if e = lease.ValidateRoute(); e != nil {
++				t.Fatal("lookup identity restoration did not recover", e)
++			}
++		})
++	}
++}
+diff --git a/config/capabilities.go b/config/capabilities.go
+index 9f64cd0..fa4b7a1 100644
+--- a/config/capabilities.go
++++ b/config/capabilities.go
+@@ -69,3 +69,33 @@ func validateRequiredCapabilities(node *yaml.Node) error {
+ func capabilityScalar(node *yaml.Node, tag string) bool {
+ 	return node != nil && node.Kind == yaml.ScalarNode && node.Tag == tag && len(node.Content) == 0 && node.Alias == nil
+ }
++
++// ParseProxies also has internal callers; this check must tolerate malformed raw
++// nodes even when the full ParseRawConfig validation has not run yet.
++func hasRequiredCapability(node yaml.Node, id string) bool {
++	if validateRequiredCapabilities(&node) != nil || node.Kind != yaml.SequenceNode || node.Tag != "!!seq" {
++		return false
++	}
++	for _, entry := range node.Content {
++		if entry == nil || entry.Kind != yaml.MappingNode || len(entry.Content) != 4 {
++			continue
++		}
++		found, revision := false, false
++		for j := 0; j < len(entry.Content); j += 2 {
++			key, value := entry.Content[j], entry.Content[j+1]
++			if !capabilityScalar(key, "!!str") {
++				continue
++			}
++			if key.Value == "id" && capabilityScalar(value, "!!str") && value.Value == id {
++				found = true
++			}
++			if key.Value == "revision" && capabilityScalar(value, "!!int") && value.Value == "1" {
++				revision = true
++			}
++		}
++		if found && revision {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/config/config.go b/config/config.go
+index 461b777..456090b 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -912,6 +912,11 @@ func parseProxies(cfg *RawConfig, budgets ...*outboundgroup.LeastLoadBudget) (pr
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
++	for _, policy := range xrayPolicies {
++		if policy.SubjectMap != nil && !hasRequiredCapability(cfg.RequiredCapabilities, C.CapabilityXrayScopedSubjects) {
++			return nil, nil, fmt.Errorf("xray subject-map: required-capabilities must explicitly require scoped-subjects revision 1")
++		}
++	}
+ 	var xrayRegistry *provider.XrayObservatoryRegistry
+ 	defer func() {
+ 		if !succeeded && xrayRegistry != nil {
+diff --git a/config/coordinator_scoped_unresolved_test.go b/config/coordinator_scoped_unresolved_test.go
+new file mode 100644
+index 0000000..1633991
+--- /dev/null
++++ b/config/coordinator_scoped_unresolved_test.go
+@@ -0,0 +1,17 @@
++package config
++
++import "testing"
++
++// An unrelated populated inline provider cannot legitimize a missing mapped tag.
++// No Activate, connection or background observation is needed for admission.
++func TestCoordinatorScopedMissingRuntimeDespiteUnrelatedProvider(t *testing.T) {
++ for _, providerPresent := range []bool{false,true} {
++  raw := scopedRaw(t, "{scope: opaque, entries: [{tag: original/A, proxy: 'display/Ω (2)'}, {tag: original/missing, proxy: absent-runtime}]}")
++  if providerPresent {
++   raw.ProxyProvider = map[string]map[string]any{"unrelated": {"type":"inline", "payload": []map[string]any{{"name":"not-the-mapped-one", "type":"direct"}}}}
++  }
++  proxies, owners, err := parseProxies(raw)
++  if err == nil { closeProxyResources(proxies,owners) }
++  if err == nil { t.Errorf("missing subject-map runtime admitted, unrelatedProvider=%t",providerPresent) }
++ }
++}
+diff --git a/config/testdata/scoped-subjects/ambiguous-runtime-alias-rejected.expected.json b/config/testdata/scoped-subjects/ambiguous-runtime-alias-rejected.expected.json
+new file mode 100644
+index 0000000..6c28611
+--- /dev/null
++++ b/config/testdata/scoped-subjects/ambiguous-runtime-alias-rejected.expected.json
+@@ -0,0 +1,6 @@
++{
++  "clientAdmission": "reject",
++  "coreAdmission": false,
++  "members": {},
++  "reason": "Runtime adapter cannot alias distinct scoped original subjects."
++}
+diff --git a/config/testdata/scoped-subjects/ambiguous-runtime-alias-rejected.input.json b/config/testdata/scoped-subjects/ambiguous-runtime-alias-rejected.input.json
+new file mode 100644
+index 0000000..7d8728b
+--- /dev/null
++++ b/config/testdata/scoped-subjects/ambiguous-runtime-alias-rejected.input.json
+@@ -0,0 +1,13 @@
++{
++  "scope": "ambiguous",
++  "outbounds": [
++    {
++      "tag": "original/A",
++      "runtimeName": "one-endpoint"
++    },
++    {
++      "tag": "original/B",
++      "runtimeName": "one-endpoint"
++    }
++  ]
++}
+diff --git a/config/testdata/scoped-subjects/ambiguous-runtime-alias-rejected.output.yaml b/config/testdata/scoped-subjects/ambiguous-runtime-alias-rejected.output.yaml
+new file mode 100644
+index 0000000..183ae01
+--- /dev/null
++++ b/config/testdata/scoped-subjects/ambiguous-runtime-alias-rejected.output.yaml
+@@ -0,0 +1,63 @@
++{
++  "required-capabilities": [
++    {
++      "id": "mihomet.least-load.scoped-subjects",
++      "revision": 1
++    }
++  ],
++  "profile": {
++    "store-selected": false,
++    "store-fake-ip": false
++  },
++  "dns": {
++    "enable": false
++  },
++  "proxies": [
++    {
++      "type": "direct",
++      "name": "one-endpoint"
++    }
++  ],
++  "xray-observatories": {
++    "named": {
++      "mode": "basic",
++      "probe-url": "http://127.0.0.1:1/check",
++      "probe-interval": "1h",
++      "subject-selector": [
++        "original/"
++      ],
++      "max-nodes": 1,
++      "subject-map": {
++        "scope": "ambiguous",
++        "entries": [
++          {
++            "tag": "original/expanded",
++            "proxy": "one-endpoint"
++          },
++          {
++            "tag": "original/other",
++            "proxy": "one-endpoint"
++          }
++        ]
++      }
++    }
++  },
++  "proxy-groups": [
++    {
++      "name": "native",
++      "type": "load-balance",
++      "strategy": "least-load",
++      "fallback": "DIRECT",
++      "least-load": {
++        "observatory": "named",
++        "selector": [
++          "original/"
++        ],
++        "expected": 1
++      }
++    }
++  ],
++  "rules": [
++    "MATCH,DIRECT"
++  ]
++}
+diff --git a/config/testdata/scoped-subjects/arbitrary-original-and-remarks.expected.json b/config/testdata/scoped-subjects/arbitrary-original-and-remarks.expected.json
+new file mode 100644
+index 0000000..ade5c42
+--- /dev/null
++++ b/config/testdata/scoped-subjects/arbitrary-original-and-remarks.expected.json
+@@ -0,0 +1,11 @@
++{
++  "clientAdmission": "accept",
++  "coreAdmission": true,
++  "members": {
++    "native": [
++      "Pretty x7",
++      "Pretty x7 (2)"
++    ]
++  },
++  "reason": null
++}
+diff --git a/config/testdata/scoped-subjects/arbitrary-original-and-remarks.input.json b/config/testdata/scoped-subjects/arbitrary-original-and-remarks.input.json
+new file mode 100644
+index 0000000..779a356
+--- /dev/null
++++ b/config/testdata/scoped-subjects/arbitrary-original-and-remarks.input.json
+@@ -0,0 +1,31 @@
++{
++  "scope": "explicit/opaque\u0001scope東京",
++  "outbounds": [
++    {
++      "tag": "original/z x0,\u0001東京λλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλ",
++      "remarks": "Pretty, x7\u0001",
++      "runtimeName": "Pretty x7 (2)",
++      "proxy": {
++        "type": "direct"
++      }
++    },
++    {
++      "tag": "original/a x9",
++      "remarks": "Pretty x7",
++      "runtimeName": "Pretty x7",
++      "proxy": {
++        "type": "direct"
++      }
++    }
++  ],
++  "expectedOriginalPool": [
++    "original/z x0,\u0001東京λλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλ"
++  ],
++  "referenceCorpus": "leastload_scoped_xray_v26.10.31.json",
++  "statsPerSubject": {
++    "all": 2,
++    "fail": 0,
++    "averageNs": 20000000,
++    "deviationNs": 10000000
++  }
++}
+diff --git a/config/testdata/scoped-subjects/arbitrary-original-and-remarks.output.yaml b/config/testdata/scoped-subjects/arbitrary-original-and-remarks.output.yaml
+new file mode 100644
+index 0000000..5f82c3c
+--- /dev/null
++++ b/config/testdata/scoped-subjects/arbitrary-original-and-remarks.output.yaml
+@@ -0,0 +1,74 @@
++{
++  "required-capabilities": [
++    {
++      "id": "mihomet.least-load.scoped-subjects",
++      "revision": 1
++    }
++  ],
++  "profile": {
++    "store-selected": false,
++    "store-fake-ip": false
++  },
++  "dns": {
++    "enable": false
++  },
++  "proxies": [
++    {
++      "type": "direct",
++      "name": "Pretty x7 (2)"
++    },
++    {
++      "type": "direct",
++      "name": "Pretty x7"
++    }
++  ],
++  "xray-observatories": {
++    "named": {
++      "mode": "basic",
++      "probe-url": "http://127.0.0.1:1/check",
++      "probe-interval": "1h",
++      "subject-selector": [
++        "original/"
++      ],
++      "max-nodes": 2,
++      "subject-map": {
++        "scope": "explicit/opaque\u0001scope東京",
++        "entries": [
++          {
++            "tag": "original/z x0,\u0001東京λλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλλ",
++            "proxy": "Pretty x7 (2)"
++          },
++          {
++            "tag": "original/a x9",
++            "proxy": "Pretty x7"
++          }
++        ]
++      }
++    }
++  },
++  "proxy-groups": [
++    {
++      "name": "native",
++      "type": "load-balance",
++      "strategy": "least-load",
++      "fallback": "DIRECT",
++      "least-load": {
++        "observatory": "named",
++        "selector": [
++          "original/"
++        ],
++        "expected": 1,
++        "costs": [
++          {
++            "match": "x[0-9]+",
++            "regexp": true,
++            "value": 0
++          }
++        ]
++      }
++    }
++  ],
++  "rules": [
++    "MATCH,DIRECT"
++  ]
++}
+diff --git a/config/testdata/scoped-subjects/distinct-direct-reject.expected.json b/config/testdata/scoped-subjects/distinct-direct-reject.expected.json
+new file mode 100644
+index 0000000..c637775
+--- /dev/null
++++ b/config/testdata/scoped-subjects/distinct-direct-reject.expected.json
+@@ -0,0 +1,12 @@
++{
++  "clientAdmission": "accept",
++  "coreAdmission": true,
++  "members": {
++    "native": [
++      "named direct A",
++      "named direct B",
++      "named reject"
++    ]
++  },
++  "reason": null
++}
+diff --git a/config/testdata/scoped-subjects/distinct-direct-reject.input.json b/config/testdata/scoped-subjects/distinct-direct-reject.input.json
+new file mode 100644
+index 0000000..3361f14
+--- /dev/null
++++ b/config/testdata/scoped-subjects/distinct-direct-reject.input.json
+@@ -0,0 +1,27 @@
++{
++  "scope": "named/targets",
++  "outbounds": [
++    {
++      "tag": "original/direct-A",
++      "runtimeName": "named direct A",
++      "proxy": {
++        "type": "direct"
++      }
++    },
++    {
++      "tag": "original/direct-B",
++      "runtimeName": "named direct B",
++      "proxy": {
++        "type": "direct"
++      }
++    },
++    {
++      "tag": "original/reject",
++      "runtimeName": "named reject",
++      "proxy": {
++        "type": "reject"
++      }
++    }
++  ],
++  "generatedBuiltinAliasesPermitted": false
++}
+diff --git a/config/testdata/scoped-subjects/distinct-direct-reject.output.yaml b/config/testdata/scoped-subjects/distinct-direct-reject.output.yaml
+new file mode 100644
+index 0000000..6148c14
+--- /dev/null
++++ b/config/testdata/scoped-subjects/distinct-direct-reject.output.yaml
+@@ -0,0 +1,75 @@
++{
++  "required-capabilities": [
++    {
++      "id": "mihomet.least-load.scoped-subjects",
++      "revision": 1
++    }
++  ],
++  "profile": {
++    "store-selected": false,
++    "store-fake-ip": false
++  },
++  "dns": {
++    "enable": false
++  },
++  "proxies": [
++    {
++      "type": "direct",
++      "name": "named direct A"
++    },
++    {
++      "type": "direct",
++      "name": "named direct B"
++    },
++    {
++      "type": "reject",
++      "name": "named reject"
++    }
++  ],
++  "xray-observatories": {
++    "named": {
++      "mode": "basic",
++      "probe-url": "http://127.0.0.1:1/check",
++      "probe-interval": "1h",
++      "subject-selector": [
++        "original/"
++      ],
++      "max-nodes": 3,
++      "subject-map": {
++        "scope": "named/targets",
++        "entries": [
++          {
++            "tag": "original/direct-A",
++            "proxy": "named direct A"
++          },
++          {
++            "tag": "original/direct-B",
++            "proxy": "named direct B"
++          },
++          {
++            "tag": "original/reject",
++            "proxy": "named reject"
++          }
++        ]
++      }
++    }
++  },
++  "proxy-groups": [
++    {
++      "name": "native",
++      "type": "load-balance",
++      "strategy": "least-load",
++      "fallback": "DIRECT",
++      "least-load": {
++        "observatory": "named",
++        "selector": [
++          "original/"
++        ],
++        "expected": 1
++      }
++    }
++  ],
++  "rules": [
++    "MATCH,DIRECT"
++  ]
++}
+diff --git a/config/testdata/scoped-subjects/equal-endpoint-observer-only-aliases.expected.json b/config/testdata/scoped-subjects/equal-endpoint-observer-only-aliases.expected.json
+new file mode 100644
+index 0000000..1c4db2e
+--- /dev/null
++++ b/config/testdata/scoped-subjects/equal-endpoint-observer-only-aliases.expected.json
+@@ -0,0 +1,13 @@
++{
++  "clientAdmission": "accept",
++  "coreAdmission": true,
++  "members": {
++    "native": [
++      "endpoint alias A"
++    ],
++    "alias-consumer": [
++      "endpoint alias A"
++    ]
++  },
++  "reason": null
++}
+diff --git a/config/testdata/scoped-subjects/equal-endpoint-observer-only-aliases.input.json b/config/testdata/scoped-subjects/equal-endpoint-observer-only-aliases.input.json
+new file mode 100644
+index 0000000..a83107b
+--- /dev/null
++++ b/config/testdata/scoped-subjects/equal-endpoint-observer-only-aliases.input.json
+@@ -0,0 +1,32 @@
++{
++  "scope": "source/δ",
++  "outbounds": [
++    {
++      "tag": "original/A",
++      "runtimeName": "endpoint alias A",
++      "proxy": {
++        "type": "socks5",
++        "server": "127.0.0.1",
++        "port": 9,
++        "username": "same",
++        "password": "same"
++      }
++    },
++    {
++      "tag": "observer/only",
++      "runtimeName": "endpoint alias B",
++      "proxy": {
++        "type": "socks5",
++        "server": "127.0.0.1",
++        "port": 9,
++        "username": "same",
++        "password": "same"
++      }
++    }
++  ],
++  "aliasReferences": [
++    "original/A",
++    "original/A"
++  ],
++  "credentialDedupPermitted": false
++}
+diff --git a/config/testdata/scoped-subjects/equal-endpoint-observer-only-aliases.output.yaml b/config/testdata/scoped-subjects/equal-endpoint-observer-only-aliases.output.yaml
+new file mode 100644
+index 0000000..76dc6bf
+--- /dev/null
++++ b/config/testdata/scoped-subjects/equal-endpoint-observer-only-aliases.output.yaml
+@@ -0,0 +1,88 @@
++{
++  "required-capabilities": [
++    {
++      "id": "mihomet.least-load.scoped-subjects",
++      "revision": 1
++    }
++  ],
++  "profile": {
++    "store-selected": false,
++    "store-fake-ip": false
++  },
++  "dns": {
++    "enable": false
++  },
++  "proxies": [
++    {
++      "type": "socks5",
++      "server": "127.0.0.1",
++      "port": 9,
++      "username": "same",
++      "password": "same",
++      "name": "endpoint alias A"
++    },
++    {
++      "type": "socks5",
++      "server": "127.0.0.1",
++      "port": 9,
++      "username": "same",
++      "password": "same",
++      "name": "endpoint alias B"
++    }
++  ],
++  "xray-observatories": {
++    "named": {
++      "mode": "basic",
++      "probe-url": "http://127.0.0.1:1/check",
++      "probe-interval": "1h",
++      "subject-selector": [
++        "original/",
++        "observer/"
++      ],
++      "max-nodes": 2,
++      "subject-map": {
++        "scope": "source/δ",
++        "entries": [
++          {
++            "tag": "original/A",
++            "proxy": "endpoint alias A"
++          },
++          {
++            "tag": "observer/only",
++            "proxy": "endpoint alias B"
++          }
++        ]
++      }
++    }
++  },
++  "proxy-groups": [
++    {
++      "name": "native",
++      "type": "load-balance",
++      "strategy": "least-load",
++      "fallback": "DIRECT",
++      "least-load": {
++        "observatory": "named",
++        "selector": [
++          "original/"
++        ],
++        "expected": 1
++      }
++    },
++    {
++      "name": "alias-consumer",
++      "type": "load-balance",
++      "strategy": "least-load",
++      "fallback": "DIRECT",
++      "least-load": {
++        "observatory": "named",
++        "selector": [
++          "original/"
++        ]
++      }
++    }
++  ],
++  "rules": [
++    "MATCH,DIRECT"
++  ]
++}
+diff --git a/config/testdata/scoped-subjects/expanded-logical-outbound-rejected.expected.json b/config/testdata/scoped-subjects/expanded-logical-outbound-rejected.expected.json
+new file mode 100644
+index 0000000..b85e51d
+--- /dev/null
++++ b/config/testdata/scoped-subjects/expanded-logical-outbound-rejected.expected.json
+@@ -0,0 +1,6 @@
++{
++  "clientAdmission": "reject",
++  "coreAdmission": false,
++  "members": {},
++  "reason": "One original outbound expands to several targets; no supported logical selection policy. Client must reject before emission; group mapping also rejects in core."
++}
+diff --git a/config/testdata/scoped-subjects/expanded-logical-outbound-rejected.input.json b/config/testdata/scoped-subjects/expanded-logical-outbound-rejected.input.json
+new file mode 100644
+index 0000000..b064ca4
+--- /dev/null
++++ b/config/testdata/scoped-subjects/expanded-logical-outbound-rejected.input.json
+@@ -0,0 +1,16 @@
++{
++  "scope": "expanded",
++  "outbounds": [
++    {
++      "tag": "original/expanded",
++      "endpoints": [
++        "one-endpoint",
++        "second-endpoint"
++      ],
++      "users": [
++        "one",
++        "two"
++      ]
++    }
++  ]
++}
+diff --git a/config/testdata/scoped-subjects/expanded-logical-outbound-rejected.output.yaml b/config/testdata/scoped-subjects/expanded-logical-outbound-rejected.output.yaml
+new file mode 100644
+index 0000000..72fc47b
+--- /dev/null
++++ b/config/testdata/scoped-subjects/expanded-logical-outbound-rejected.output.yaml
+@@ -0,0 +1,71 @@
++{
++  "required-capabilities": [
++    {
++      "id": "mihomet.least-load.scoped-subjects",
++      "revision": 1
++    }
++  ],
++  "profile": {
++    "store-selected": false,
++    "store-fake-ip": false
++  },
++  "dns": {
++    "enable": false
++  },
++  "proxies": [
++    {
++      "type": "direct",
++      "name": "one-endpoint"
++    },
++    {
++      "name": "second-endpoint",
++      "type": "direct"
++    }
++  ],
++  "xray-observatories": {
++    "named": {
++      "mode": "basic",
++      "probe-url": "http://127.0.0.1:1/check",
++      "probe-interval": "1h",
++      "subject-selector": [
++        "original/"
++      ],
++      "max-nodes": 1,
++      "subject-map": {
++        "scope": "expanded",
++        "entries": [
++          {
++            "tag": "original/expanded",
++            "proxy": "expanded-pool"
++          }
++        ]
++      }
++    }
++  },
++  "proxy-groups": [
++    {
++      "name": "native",
++      "type": "load-balance",
++      "strategy": "least-load",
++      "fallback": "DIRECT",
++      "least-load": {
++        "observatory": "named",
++        "selector": [
++          "original/"
++        ],
++        "expected": 1
++      }
++    },
++    {
++      "name": "expanded-pool",
++      "type": "select",
++      "proxies": [
++        "one-endpoint",
++        "second-endpoint"
++      ]
++    }
++  ],
++  "rules": [
++    "MATCH,DIRECT"
++  ]
++}
+diff --git a/config/testdata/scoped-subjects/manifest.json b/config/testdata/scoped-subjects/manifest.json
+new file mode 100644
+index 0000000..4477fde
+--- /dev/null
++++ b/config/testdata/scoped-subjects/manifest.json
+@@ -0,0 +1,41 @@
++{
++  "schemaVersion": 1,
++  "cases": [
++    {
++      "case": "arbitrary-original-and-remarks",
++      "input": "arbitrary-original-and-remarks.input.json",
++      "output": "arbitrary-original-and-remarks.output.yaml",
++      "expected": "arbitrary-original-and-remarks.expected.json"
++    },
++    {
++      "case": "equal-endpoint-observer-only-aliases",
++      "input": "equal-endpoint-observer-only-aliases.input.json",
++      "output": "equal-endpoint-observer-only-aliases.output.yaml",
++      "expected": "equal-endpoint-observer-only-aliases.expected.json"
++    },
++    {
++      "case": "distinct-direct-reject",
++      "input": "distinct-direct-reject.input.json",
++      "output": "distinct-direct-reject.output.yaml",
++      "expected": "distinct-direct-reject.expected.json"
++    },
++    {
++      "case": "same-tag-distinct-scopes",
++      "input": "same-tag-distinct-scopes.input.json",
++      "output": "same-tag-distinct-scopes.output.yaml",
++      "expected": "same-tag-distinct-scopes.expected.json"
++    },
++    {
++      "case": "expanded-logical-outbound-rejected",
++      "input": "expanded-logical-outbound-rejected.input.json",
++      "output": "expanded-logical-outbound-rejected.output.yaml",
++      "expected": "expanded-logical-outbound-rejected.expected.json"
++    },
++    {
++      "case": "ambiguous-runtime-alias-rejected",
++      "input": "ambiguous-runtime-alias-rejected.input.json",
++      "output": "ambiguous-runtime-alias-rejected.output.yaml",
++      "expected": "ambiguous-runtime-alias-rejected.expected.json"
++    }
++  ]
++}
+diff --git a/config/testdata/scoped-subjects/same-tag-distinct-scopes.expected.json b/config/testdata/scoped-subjects/same-tag-distinct-scopes.expected.json
+new file mode 100644
+index 0000000..95c7014
+--- /dev/null
++++ b/config/testdata/scoped-subjects/same-tag-distinct-scopes.expected.json
+@@ -0,0 +1,13 @@
++{
++  "clientAdmission": "accept",
++  "coreAdmission": true,
++  "members": {
++    "native": [
++      "runtime scope α"
++    ],
++    "second-group": [
++      "runtime scope β"
++    ]
++  },
++  "reason": null
++}
+diff --git a/config/testdata/scoped-subjects/same-tag-distinct-scopes.input.json b/config/testdata/scoped-subjects/same-tag-distinct-scopes.input.json
+new file mode 100644
+index 0000000..ec4ddb6
+--- /dev/null
++++ b/config/testdata/scoped-subjects/same-tag-distinct-scopes.input.json
+@@ -0,0 +1,28 @@
++{
++  "sources": [
++    {
++      "scope": "scope/α",
++      "outbounds": [
++        {
++          "tag": "original/same",
++          "runtimeName": "runtime scope α",
++          "proxy": {
++            "type": "direct"
++          }
++        }
++      ]
++    },
++    {
++      "scope": "scope/β",
++      "outbounds": [
++        {
++          "tag": "original/same",
++          "runtimeName": "runtime scope β",
++          "proxy": {
++            "type": "direct"
++          }
++        }
++      ]
++    }
++  ]
++}
+diff --git a/config/testdata/scoped-subjects/same-tag-distinct-scopes.output.yaml b/config/testdata/scoped-subjects/same-tag-distinct-scopes.output.yaml
+new file mode 100644
+index 0000000..51261ff
+--- /dev/null
++++ b/config/testdata/scoped-subjects/same-tag-distinct-scopes.output.yaml
+@@ -0,0 +1,94 @@
++{
++  "required-capabilities": [
++    {
++      "id": "mihomet.least-load.scoped-subjects",
++      "revision": 1
++    }
++  ],
++  "profile": {
++    "store-selected": false,
++    "store-fake-ip": false
++  },
++  "dns": {
++    "enable": false
++  },
++  "proxies": [
++    {
++      "type": "direct",
++      "name": "runtime scope α"
++    },
++    {
++      "type": "direct",
++      "name": "runtime scope β"
++    }
++  ],
++  "xray-observatories": {
++    "named": {
++      "mode": "basic",
++      "probe-url": "http://127.0.0.1:1/check",
++      "probe-interval": "1h",
++      "subject-selector": [
++        "original/"
++      ],
++      "max-nodes": 1,
++      "subject-map": {
++        "scope": "scope/α",
++        "entries": [
++          {
++            "tag": "original/same",
++            "proxy": "runtime scope α"
++          }
++        ]
++      }
++    },
++    "second": {
++      "mode": "basic",
++      "probe-url": "http://127.0.0.1:1/check",
++      "probe-interval": "1h",
++      "subject-selector": [
++        "original/"
++      ],
++      "max-nodes": 1,
++      "subject-map": {
++        "scope": "scope/β",
++        "entries": [
++          {
++            "tag": "original/same",
++            "proxy": "runtime scope β"
++          }
++        ]
++      }
++    }
++  },
++  "proxy-groups": [
++    {
++      "name": "native",
++      "type": "load-balance",
++      "strategy": "least-load",
++      "fallback": "DIRECT",
++      "least-load": {
++        "observatory": "named",
++        "selector": [
++          "original/"
++        ],
++        "expected": 1
++      }
++    },
++    {
++      "name": "second-group",
++      "type": "load-balance",
++      "strategy": "least-load",
++      "fallback": "DIRECT",
++      "least-load": {
++        "observatory": "second",
++        "selector": [
++          "original/"
++        ],
++        "expected": 1
++      }
++    }
++  ],
++  "rules": [
++    "MATCH,DIRECT"
++  ]
++}
+diff --git a/config/xray_observatories.go b/config/xray_observatories.go
+index 5236edf..16e123e 100644
+--- a/config/xray_observatories.go
++++ b/config/xray_observatories.go
+@@ -6,6 +6,7 @@ import (
+ 	"fmt"
+ 	"strconv"
+ 	"time"
++	"unicode/utf8"
+ 
+ 	"github.com/metacubex/mihomo/adapter/provider"
+ 	yamlv3 "go.yaml.in/yaml/v3"
+@@ -27,12 +28,13 @@ func (d *xrayDuration) UnmarshalJSON(raw []byte) error {
+ }
+ 
+ type xrayObserverConfig struct {
+-	Mode              string       `json:"mode"`
+-	SubjectSelector   []string     `json:"subject-selector"`
+-	ProbeURL          string       `json:"probe-url"`
+-	ProbeInterval     xrayDuration `json:"probe-interval"`
+-	EnableConcurrency bool         `json:"enable-concurrency"`
+-	MaxNodes          int          `json:"max-nodes"`
++	SubjectMap        *provider.XraySubjectMap `json:"subject-map"`
++	Mode              string                   `json:"mode"`
++	SubjectSelector   []string                 `json:"subject-selector"`
++	ProbeURL          string                   `json:"probe-url"`
++	ProbeInterval     xrayDuration             `json:"probe-interval"`
++	EnableConcurrency bool                     `json:"enable-concurrency"`
++	MaxNodes          int                      `json:"max-nodes"`
+ 	Ping              *struct {
+ 		Destination  string       `json:"destination"`
+ 		Connectivity string       `json:"connectivity"`
+@@ -61,7 +63,7 @@ func xrayStrictNode(node *yamlv3.Node, depth int, remaining *int) (any, error) {
+ 		out := map[string]any{}
+ 		for i := 0; i < len(node.Content); i += 2 {
+ 			key := node.Content[i]
+-			if key == nil || len(key.Value) > 128 || key.Kind != yamlv3.ScalarNode || key.Tag != "!!str" || len(key.Content) != 0 || key.Alias != nil || key.Anchor != "" {
++			if key == nil || !utf8.ValidString(key.Value) || len(key.Value) > 128 || key.Kind != yamlv3.ScalarNode || key.Tag != "!!str" || len(key.Content) != 0 || key.Alias != nil || key.Anchor != "" {
+ 				return nil, fmt.Errorf("xray observatory: invalid mapping key")
+ 			}
+ 			if _, exists := out[key.Value]; exists {
+@@ -75,7 +77,7 @@ func xrayStrictNode(node *yamlv3.Node, depth int, remaining *int) (any, error) {
+ 		}
+ 		return out, nil
+ 	case yamlv3.SequenceNode:
+-		if len(node.Content) > 64 {
++		if len(node.Content) > provider.XrayMaxNodes {
+ 			return nil, fmt.Errorf("xray observatory: sequence limit exceeded")
+ 		}
+ 		out := make([]any, 0, len(node.Content))
+@@ -88,7 +90,7 @@ func xrayStrictNode(node *yamlv3.Node, depth int, remaining *int) (any, error) {
+ 		}
+ 		return out, nil
+ 	case yamlv3.ScalarNode:
+-		if len(node.Content) != 0 || len(node.Value) > 2048 {
++		if len(node.Content) != 0 || !utf8.ValidString(node.Value) || len(node.Value) > 2048 {
+ 			return nil, fmt.Errorf("xray observatory: invalid scalar")
+ 		}
+ 		switch node.Tag {
+@@ -116,7 +118,7 @@ func parseXrayObservatories(raw yamlv3.Node) (map[string]provider.XrayObserverPo
+ 	if raw.Kind == 0 {
+ 		return nil, fmt.Errorf("xray observatory: invalid zero-kind node")
+ 	}
+-	remaining := 1024
++	remaining := 8192
+ 	value, err := xrayStrictNode(&raw, 0, &remaining)
+ 	if err != nil {
+ 		return nil, err
+@@ -141,7 +143,7 @@ func parseXrayObservatories(raw yamlv3.Node) (map[string]provider.XrayObserverPo
+ 		if err = decoder.Decode(&cfg); err != nil {
+ 			return nil, fmt.Errorf("xray observatory: invalid declaration: %w", err)
+ 		}
+-		p := provider.XrayObserverPolicy{SubjectSelector: cfg.SubjectSelector, MaxNodes: cfg.MaxNodes}
++		p := provider.XrayObserverPolicy{SubjectMap: cfg.SubjectMap, SubjectSelector: cfg.SubjectSelector, MaxNodes: cfg.MaxNodes}
+ 		switch cfg.Mode {
+ 		case "basic":
+ 			if cfg.Ping != nil {
+diff --git a/config/xray_subjects_test.go b/config/xray_subjects_test.go
+new file mode 100644
+index 0000000..b077076
+--- /dev/null
++++ b/config/xray_subjects_test.go
+@@ -0,0 +1,312 @@
++package config
++
++import (
++	"encoding/json"
++	"fmt"
++	yamlv3 "go.yaml.in/yaml/v3"
++	"os"
++	"reflect"
++	"sort"
++	"strings"
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter/outboundgroup"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++const scopedRequirement = "[{id: mihomet.least-load.scoped-subjects, revision: 1}]"
++
++func scopedRaw(t *testing.T, mapping string) *RawConfig {
++	t.Helper()
++	raw := DefaultRawConfig()
++	raw.RequiredCapabilities = xrayNodeFor(t, scopedRequirement)
++	raw.XrayObservatories = xrayNodeFor(t, "named: {mode: basic, subject-selector: ['original/'], max-nodes: 4, subject-map: "+mapping+"}")
++	raw.Proxy = []map[string]any{{"name": "display/Ω (2)", "type": "direct"}, {"name": "display/other", "type": "direct"}, {"name": "backup", "type": "direct"}}
++	raw.ProxyGroup = []map[string]any{{"name": "choose", "type": "load-balance", "strategy": "least-load", "fallback": "backup", "least-load": map[string]any{"observatory": "named", "selector": []string{"original/"}}}}
++	return raw
++}
++func TestXrayScopedOriginalTagDiffersFromRuntimeName(t *testing.T) {
++	raw := scopedRaw(t, "{scope: 'source/東京', entries: [{tag: 'original/A,\\u0001long', proxy: 'display/Ω (2)'}]}")
++	ps, owners, err := parseProxies(raw)
++	if err != nil {
++		t.Fatalf("original-tag scoped config rejected instead of preserving selection: %v", err)
++	}
++	defer closeProxyResources(ps, owners)
++	members := ps["choose"].Adapter().(interface{ Proxies() []C.Proxy }).Proxies()
++	if len(members) != 1 || members[0] != ps["display/Ω (2)"] || members[0].Name() != "display/Ω (2)" {
++		t.Fatalf("semantic prefix returned wrong actual adapter: %v", members)
++	}
++	// No new schema means the accepted runtime-name selector contract is unchanged.
++	raw.XrayObservatories = xrayNodeFor(t, "named: {mode: basic, subject-selector: ['original/'], max-nodes: 4}")
++	ps2, owners2, err := parseProxies(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer closeProxyResources(ps2, owners2)
++	if n := len(ps2["choose"].Adapter().(interface{ Proxies() []C.Proxy }).Proxies()); n != 0 {
++		t.Fatal("legacy revision1 semantics changed", n)
++	}
++}
++func TestXrayScopedStrictAdmissionAndPartialBudget(t *testing.T) {
++	valid := "{scope: config/α, entries: [{tag: original/A, proxy: 'display/Ω (2)'}]}"
++	cases := []string{"null", "{}", "[]", "{scope: '', entries: []}", "{scope: A, entries: [{tag: original/A, proxy: [a,b]}]}", "{scope: A, entries: [{tag: original/A, proxy: missing}]}", "{scope: A, entries: [{tag: original/A, proxy: 'display/Ω (2)'}, {tag: original/A, proxy: display/other}]}", "{scope: A, entries: [{tag: original/A, proxy: 'display/Ω (2)'}, {tag: original/B, proxy: 'display/Ω (2)'}]}", "{scope: A, entries: [{tag: original/A, proxy: 'display/Ω (2)', users: 2}]}", "{scope: A, scope: B, entries: []}", "{scope: A, entries: [{tag: '', proxy: x}]}", "{scope: 1, entries: []}"}
++	budget := outboundgroup.NewLeastLoadBudget()
++	for i, mapping := range cases {
++		ps, pds, err := parseProxies(scopedRaw(t, mapping), budget)
++		if err == nil {
++			closeProxyResources(ps, pds)
++			t.Errorf("invalid mapping %d admitted", i)
++		}
++	}
++	raw := scopedRaw(t, valid)
++	raw.RequiredCapabilities = xrayNodeFor(t, "[]")
++	if ps, pds, err := parseProxies(raw, budget); err == nil {
++		closeProxyResources(ps, pds)
++		t.Fatal("mapping without explicit capability admitted")
++	}
++	raw.RequiredCapabilities = xrayNodeFor(t, scopedRequirement)
++	ps, pds, err := parseProxies(raw, budget)
++	if err != nil {
++		t.Fatal("failed parse leaked reservation", err)
++	}
++	closeProxyResources(ps, pds)
++	// Several endpoints/users cannot be silently flattened or hidden in select.
++	raw = scopedRaw(t, "{scope: A, entries: [{tag: original/A, proxy: expanded}]}")
++	raw.ProxyGroup = append(raw.ProxyGroup, map[string]any{"name": "expanded", "type": "select", "proxies": []string{"display/Ω (2)", "display/other"}})
++	if ps, pds, err := parseProxies(raw, budget); err == nil {
++		closeProxyResources(ps, pds)
++		t.Fatal("expanded outbound group accepted as one original subject")
++	}
++}
++func TestXrayScopedMappedDialerGraphAndFallback(t *testing.T) {
++	for _, mode := range []string{"basic", "burst"} {
++		for _, cycle := range []bool{false, true} {
++			raw := scopedRaw(t, "{scope: arbitrary, entries: [{tag: original/A, proxy: renamed}]}")
++			raw.XrayObservatories = xrayNodeFor(t, fmt.Sprintf("named: {mode: %s, subject-selector: [original/], subject-map: {scope: arbitrary, entries: [{tag: original/A, proxy: renamed}]}%s}", mode, func() string {
++				if mode == "burst" {
++					return ", ping-config: {}"
++				}
++				return ""
++			}()))
++			hop := "transport"
++			if cycle {
++				hop = "choose"
++			}
++			raw.Proxy = []map[string]any{{"name": "renamed", "type": "socks5", "server": "127.0.0.1", "port": 9, "dialer-proxy": hop}, {"name": "backup", "type": "direct"}}
++			raw.ProxyGroup = append(raw.ProxyGroup, map[string]any{"name": "transport", "type": "select", "proxies": []string{"DIRECT"}})
++			ps, pds, err := parseProxies(raw)
++			if err == nil {
++				closeProxyResources(ps, pds)
++			}
++			if (err != nil) != cycle {
++				t.Fatalf("mode=%s cycle=%t error=%v", mode, cycle, err)
++			}
++		}
++	}
++	raw := scopedRaw(t, "{scope: A, entries: [{tag: original/A, proxy: backup}]}")
++	if ps, pds, err := parseProxies(raw); err == nil {
++		closeProxyResources(ps, pds)
++		t.Fatal("semantic fallback also selected")
++	}
++}
++func TestXrayScopedTagsPreserveEscapesAndMappingBounds(t *testing.T) {
++	for _, n := range []int{1, 67, 256, 257} {
++		var entries []string
++		raw := scopedRaw(t, "{}")
++		raw.Proxy = nil
++		for i := 0; i < n; i++ {
++			name := fmt.Sprintf("runtime-%d", i)
++			entries = append(entries, fmt.Sprintf("{tag: 'original/%d', proxy: %s}", i, name))
++			raw.Proxy = append(raw.Proxy, map[string]any{"name": name, "type": "direct"})
++		}
++		raw.ProxyGroup[0]["fallback"] = "REJECT"
++		raw.XrayObservatories = xrayNodeFor(t, "named: {mode: basic, subject-selector: [original/], subject-map: {scope: A, entries: ["+strings.Join(entries, ",")+"]}}")
++		ps, pds, err := parseProxies(raw)
++		if err == nil {
++			closeProxyResources(ps, pds)
++		}
++		if (err == nil) != (n <= 256) {
++			t.Fatalf("n=%d err=%v", n, err)
++		}
++	}
++}
++
++func TestXrayScopedBuiltinVsConfiguredDirectReject(t *testing.T) {
++	for _, builtin := range []string{"DIRECT", "REJECT", "REJECT-DROP", "COMPATIBLE"} {
++		raw := scopedRaw(t, fmt.Sprintf("{scope: named, entries: [{tag: original/A, proxy: %s}]}", builtin))
++		if ps, pds, e := parseProxies(raw); e == nil {
++			closeProxyResources(ps, pds)
++			t.Fatalf("generated builtin %s admitted as original subject", builtin)
++		}
++	}
++	for _, kind := range []string{"direct", "reject"} {
++		raw := scopedRaw(t, "{scope: named, entries: [{tag: original/A, proxy: 'display/Ω (2)'}, {tag: original/B, proxy: display/other}]}")
++		raw.Proxy[0]["type"] = kind
++		raw.Proxy[1]["type"] = kind
++		ps, pds, e := parseProxies(raw)
++		if e != nil {
++			t.Fatal(e)
++		}
++		members := ps["choose"].Adapter().(interface{ Proxies() []C.Proxy }).Proxies()
++		if len(members) != 2 || members[0] == members[1] || members[0] != ps["display/Ω (2)"] || members[1] != ps["display/other"] {
++			t.Fatal("configured original targets collapsed")
++		}
++		closeProxyResources(ps, pds)
++	}
++}
++
++func TestXrayScopedProgrammaticRawShapeIsBounded(t *testing.T) {
++	valid := "{scope: scope, entries: [{tag: original/A, proxy: 'display/Ω (2)'}]}"
++	for _, mutate := range []func(*RawConfig){
++		func(r *RawConfig) { r.XrayObservatories.Content = append(r.XrayObservatories.Content, nil) },
++		func(r *RawConfig) { r.XrayObservatories.Content[1] = nil },
++		func(r *RawConfig) {
++			r.RequiredCapabilities.Content[0].Content = r.RequiredCapabilities.Content[0].Content[:1]
++		},
++		func(r *RawConfig) { r.RequiredCapabilities.Content[0].Content[3] = nil },
++		func(r *RawConfig) { r.RequiredCapabilities.Content[0].Content[2].Value = "id" },
++		func(r *RawConfig) { r.RequiredCapabilities.Content[0].Content[3].Value = "2" },
++	} {
++		raw := scopedRaw(t, valid)
++		mutate(raw)
++		if ps, pds, e := parseProxies(raw); e == nil {
++			closeProxyResources(ps, pds)
++			t.Fatal("malformed programmatic opt-in admitted")
++		}
++	}
++}
++
++func TestXrayScopedInitialProviderResolutionAndFailedReservationReuse(t *testing.T) {
++	budget := outboundgroup.NewLeastLoadBudget()
++	for _, mode := range []string{"basic", "burst"} {
++		raw := scopedRaw(t, "{scope: scoped, entries: [{tag: original/A, proxy: 'display/Ω (2)'}, {tag: observer/not-selected, proxy: 'provider/only'}]}")
++		raw.ProxyProvider = map[string]map[string]any{"legitimate": {"type": "inline", "payload": []map[string]any{{"name": "provider/only", "type": "direct"}}}, "unrelated": {"type": "inline", "payload": []map[string]any{{"name": "not-mapped", "type": "direct"}}}}
++		if mode == "burst" {
++			raw.XrayObservatories = xrayNodeFor(t, "named: {mode: burst, ping-config: {}, subject-selector: [original/], max-nodes: 4, subject-map: {scope: scoped, entries: [{tag: original/A, proxy: 'display/Ω (2)'}, {tag: observer/not-selected, proxy: 'provider/only'}]}}")
++		}
++		ps, pds, e := parseProxies(raw, budget)
++		if e != nil {
++			t.Fatal("legitimate provider identity rejected", mode, e)
++		}
++		closeProxyResources(ps, pds)
++		raw.ProxyProvider["legitimate"]["payload"] = []map[string]any{{"name": "not-mapped-either", "type": "direct"}}
++		if ps, pds, e = parseProxies(raw, budget); e == nil {
++			closeProxyResources(ps, pds)
++			t.Fatal("unselected mapped identity skipped initial resolution")
++		}
++		raw.ProxyProvider["legitimate"]["payload"] = []map[string]any{{"name": "provider/only", "type": "direct"}}
++		ps, pds, e = parseProxies(raw, budget)
++		if e != nil {
++			t.Fatal("initial resolution failure leaked budget", e)
++		}
++		closeProxyResources(ps, pds)
++	}
++}
++
++func TestXrayScopedSyntheticClientContractFixtures(t *testing.T) {
++	data, e := os.ReadFile("testdata/scoped-subjects/manifest.json")
++	if e != nil {
++		t.Fatal(e)
++	}
++	var manifest struct {
++		SchemaVersion int
++		Cases         []struct{ Case, Input, Output, Expected string }
++	}
++	if e = json.Unmarshal(data, &manifest); e != nil {
++		t.Fatal(e)
++	}
++	if manifest.SchemaVersion != 1 {
++		t.Fatal("unknown client fixture schema")
++	}
++	for _, row := range manifest.Cases {
++		t.Run(row.Case, func(t *testing.T) {
++			base := "testdata/scoped-subjects/"
++			expected, e := os.ReadFile(base + row.Expected)
++			if e != nil {
++				t.Fatal(e)
++			}
++			var want struct {
++				CoreAdmission bool
++				Members       map[string][]string
++			}
++			if e = json.Unmarshal(expected, &want); e != nil {
++				t.Fatal(e)
++			}
++			input, e := os.ReadFile(base + row.Input)
++			if e != nil || !json.Valid(input) {
++				t.Fatal("invalid client fixture input", e)
++			}
++			output, e := os.ReadFile(base + row.Output)
++			if e != nil {
++				t.Fatal(e)
++			}
++			raw := DefaultRawConfig()
++			if e = yamlv3.Unmarshal(output, raw); e != nil {
++				t.Fatal(e)
++			}
++			if e = validateRequiredCapabilities(&raw.RequiredCapabilities); e != nil {
++				t.Fatal(e)
++			}
++			ps, pds, e := parseProxies(raw)
++			if e == nil {
++				defer closeProxyResources(ps, pds)
++			}
++			if (e == nil) != want.CoreAdmission {
++				t.Fatal("client output admission mismatch", e)
++			}
++			if e != nil {
++				return
++			}
++			for name, wantNames := range want.Members {
++				var got []string
++				for _, p := range ps[name].Adapter().(interface{ Proxies() []C.Proxy }).Proxies() {
++					got = append(got, p.Name())
++				}
++				sort.Strings(got)
++				sort.Strings(wantNames)
++				if !reflect.DeepEqual(got, wantNames) {
++					t.Fatal("logical/runtime membership mismatch", got, wantNames)
++				}
++			}
++		})
++	}
++}
++
++func TestXrayScopedRuntimeNamesAreOpaqueLookupIdentities(t *testing.T) {
++	for _, name := range []string{"runtime, comma\x01control", strings.Repeat("λ", 128), "display alias (37) / 東京"} {
++		encoded, e := json.Marshal(name)
++		if e != nil {
++			t.Fatal(e)
++		}
++		raw := scopedRaw(t, "{scope: exact, entries: [{tag: original/A, proxy: "+string(encoded)+"}]}")
++		raw.Proxy[0]["name"] = name
++		ps, pds, e := parseProxies(raw)
++		if e != nil {
++			t.Fatal("opaque runtime lookup rejected", name, e)
++		}
++		members := ps["choose"].Adapter().(interface{ Proxies() []C.Proxy }).Proxies()
++		if len(members) != 1 || members[0] != ps[name] || members[0].Name() != name {
++			t.Fatal("runtime name was sanitized or reallocated")
++		}
++		closeProxyResources(ps, pds)
++	}
++}
++
++func TestXrayScopedProviderCannotShadowRuntimeLookup(t *testing.T) {
++	for _, name := range []string{"DIRECT", "REJECT", "display/Ω (2)"} {
++		raw := scopedRaw(t, "{scope: shadow, entries: [{tag: original/A, proxy: '"+name+"'}]}")
++		raw.ProxyProvider = map[string]map[string]any{"source": {"type": "inline", "payload": []map[string]any{{"name": name, "type": "direct"}}}}
++		ps, pds, e := parseProxies(raw)
++		if e == nil {
++			closeProxyResources(ps, pds)
++			t.Fatal("mapped provider shadows distinct runtime lookup adapter", name)
++		}
++	}
++	raw := scopedRaw(t, "{scope: provider, entries: [{tag: original/A, proxy: 'unique provider target'}]}")
++	raw.ProxyProvider = map[string]map[string]any{"source": {"type": "inline", "payload": []map[string]any{{"name": "unique provider target", "type": "direct"}}}}
++	ps, pds, e := parseProxies(raw)
++	if e != nil {
++		t.Fatal("unique provider target rejected", e)
++	}
++	closeProxyResources(ps, pds)
++}
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index 9c08c05..6a4a0cb 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -3,6 +3,7 @@ package constant
+ import "fmt"
+ 
+ const (
++	CapabilityXrayScopedSubjects    = "mihomet.least-load.scoped-subjects"
+ 	CapabilityXrayObservatoryFinite = "mihomet.least-load.xray-observatory-finite"
+ 	CapabilityNativeLeastLoad       = "mihomet.least-load.native-bounded-burst"
+ 	CapabilityRealityMLDSA65        = "mihomet.reality.mldsa65-verify"
+@@ -31,6 +32,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityNativeLeastLoad, 1},
+ 		{CapabilityRealityMLDSA65, 1},
+ 		{CapabilityXrayObservatoryFinite, 1},
++		{CapabilityXrayScopedSubjects, 1},
+ 	}}
+ }
+ 
+diff --git a/constant/capabilities_test.go b/constant/capabilities_test.go
+index c0a6ba3..0388b86 100644
+--- a/constant/capabilities_test.go
++++ b/constant/capabilities_test.go
+@@ -78,3 +78,21 @@ func TestXrayNativeCapabilitiesPreserveExistingContracts(t *testing.T) {
+ 		t.Fatal("bounded native advertised a lossless Xray contract")
+ 	}
+ }
++
++func TestXrayScopedCapabilityIsSeparateExactOptIn(t *testing.T) {
++	seen := map[string]uint32{}
++	for _, entry := range CoreCapabilities().Capabilities {
++		seen[entry.ID] = entry.Revision
++	}
++	for _, id := range []string{CapabilityNativeLeastLoad, CapabilityRealityMLDSA65, CapabilityXrayObservatoryFinite, CapabilityXrayScopedSubjects} {
++		if seen[id] != 1 {
++			t.Fatal("capability changed", seen)
++		}
++	}
++	if err := RequireCapabilities([]Capability{{CapabilityXrayScopedSubjects, 2}}); err == nil {
++		t.Fatal("future scoped semantics admitted")
++	}
++	if err := RequireCapabilities([]Capability{{"xray.leastload.exact", 1}}); err == nil {
++		t.Fatal("finite scope advertised exact import")
++	}
++}

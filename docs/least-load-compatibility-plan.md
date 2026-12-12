@@ -338,3 +338,20 @@ three-ABI builds and emulator executables, actual bundled/root-updated client
 preflight, TUN/TProxy/protect integration and release/signing remain mandatory
 separate stages. App/pin/release/phone were not changed. The final outer lock
 has returned; all owned heavy commands and test subprocesses finished.
+
+## Stage7 — scoped original subjects
+
+The new opt-in [scoped subject contract](core-scoped-subjects.md) separates
+`(explicit scope, original tag)` from unique actual runtime adapter identity.
+Original strings drive observer/balancer prefixes, cost rules, serial order and
+ties; graph/fallback/publication and TCP/UDP keep actual runtime pointers/names.
+The separate `mihomet.least-load.scoped-subjects` revision1 capability gates the
+new strict mapping. Fields absent retains accepted finite/bounded revision1.
+All initial entries resolve against coherent actual static+provider snapshots;
+provider removal after admission retires histories and later restoration starts
+fresh. Initial mapping entries must resolve against coherent static+provider membership;
+unrelated providers cannot excuse missing mapped names, and a provider cannot shadow
+a different runtime adapter under the same lookup name. Expanded logical pools require client rejection until a selection policy
+is specified. [Verification](core-semantic-identity-verification.md) records the
+actual reference/runtime/executable gates. New platform/client/release
+qualification follows separately from the accepted stage6 artifacts.

@@ -1,0 +1,28 @@
+{
+  "sources": [
+    {
+      "scope": "scope/α",
+      "outbounds": [
+        {
+          "tag": "original/same",
+          "runtimeName": "runtime scope α",
+          "proxy": {
+            "type": "direct"
+          }
+        }
+      ]
+    },
+    {
+      "scope": "scope/β",
+      "outbounds": [
+        {
+          "tag": "original/same",
+          "runtimeName": "runtime scope β",
+          "proxy": {
+            "type": "direct"
+          }
+        }
+      ]
+    }
+  ]
+}

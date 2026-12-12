@@ -387,3 +387,11 @@ client gates. Final graph-followup source/build/evidence binding passes: the
 freshly built binary executes all 30 matrix rows and controller/reload checks. Exact final
 patch/binary hashes, commands and limits are recorded in the measurement
 record; earlier stage-4/checkpoint matrices above remain historical evidence.
+
+Stage7 adds the separate `mihomet.least-load.scoped-subjects` exact revision1
+contract. Its [RU/EN schema and client requirements](core-scoped-subjects.md) keep
+original scoped tags for selection/cost/tie and real runtime adapters for traffic.
+Existing capabilities retain revision1 semantics. Mapping requires the explicit
+new requirement; clients also preflight finite revision1 on the actual opened
+selected image. New executable source qualification and later Android/client
+qualification are tracked in [stage7 verification](core-semantic-identity-verification.md).

@@ -1,0 +1,7 @@
+{
+  "origin": "/home/misha/Documents/Codex/2026-12-11/mihomet-core-2/work/semantic-identity-stage7/independent-origin/unresolved-mapped-subject/coordinator_scoped_unresolved_test.go",
+  "sha256": "36ea18e8808a4f46c612bd11a17dee382bb428bdf50180c1e342596c3be4ea3c",
+  "originalBytesUnchanged": true,
+  "before": "unresolved-before/run.log exit1 actual parsed unrelatedprovider negative",
+  "after": "unresolved-after/run.log ordinary+race-count3 exit0 actual original test"
+}

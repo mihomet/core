@@ -1,0 +1,12 @@
+{
+  "clientAdmission": "accept",
+  "coreAdmission": true,
+  "members": {
+    "native": [
+      "named direct A",
+      "named direct B",
+      "named reject"
+    ]
+  },
+  "reason": null
+}

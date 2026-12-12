@@ -1,0 +1,13 @@
+{
+  "clientAdmission": "accept",
+  "coreAdmission": true,
+  "members": {
+    "native": [
+      "endpoint alias A"
+    ],
+    "alias-consumer": [
+      "endpoint alias A"
+    ]
+  },
+  "reason": null
+}

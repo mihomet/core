@@ -1,0 +1,13 @@
+{
+  "clientAdmission": "accept",
+  "coreAdmission": true,
+  "members": {
+    "native": [
+      "runtime scope α"
+    ],
+    "second-group": [
+      "runtime scope β"
+    ]
+  },
+  "reason": null
+}
