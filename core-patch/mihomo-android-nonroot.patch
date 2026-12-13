@@ -18929,3 +18929,1193 @@ index c0a6ba3..0388b86 100644
 +		t.Fatal("finite scope advertised exact import")
 +	}
 +}
+diff --git a/component/process/owner_linux.go b/component/process/owner_linux.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..214e54a8317accb8c2612390e72856c6cdf2619b
+--- /dev/null
++++ b/component/process/owner_linux.go
+@@ -0,0 +1,111 @@
++package process
++
++import (
++	"encoding/binary"
++	"errors"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"strings"
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++// Android's LocalServerSocket(String) uses Linux abstract AF_UNIX addresses.
++// Only the launcher can select the endpoint. This is not a profile option.
++func SetAndroidUIDSocket(name string) error {
++	suffix, ok := strings.CutPrefix(name, "mihomet.uid.")
++	if !ok || len(suffix) != 32 || strings.Trim(suffix, "0123456789abcdef") != "" || androidUIDSocket != "" {
++		return errors.New("invalid or repeated Android UID socket")
++	}
++	androidUIDSocket = "@" + name
++	return nil
++}
++
++const ownerTimeout = 250 * time.Millisecond
++
++var ownerSlots = make(chan struct{}, 32)
++
++// A zero result always means unknown. Do not try a different socket table
++// after an authoritative miss or include the tuple, UID or socket in logs.
++func AndroidOwnerUID(network string, local, remote netip.AddrPort) uint32 {
++	if androidUIDSocket == "" {
++		return 0
++	}
++	frame, ok := ownerRequest(network, local, remote)
++	if !ok {
++		return 0
++	}
++	select {
++	case ownerSlots <- struct{}{}:
++		defer func() { <-ownerSlots }()
++	default:
++		return 0
++	}
++	return queryOwner(androidUIDSocket, frame, uint32(os.Geteuid()))
++}
++
++func ownerRequest(network string, local, remote netip.AddrPort) ([40]byte, bool) {
++	var b [40]byte
++	src, dst := local.Addr().Unmap(), remote.Addr().Unmap()
++	if !src.IsValid() || !dst.IsValid() || src.BitLen() != dst.BitLen() || src.IsUnspecified() || dst.IsUnspecified() || local.Port() == 0 || remote.Port() == 0 {
++		return b, false
++	}
++	b[0] = 1
++	switch network {
++	case TCP:
++		b[1] = unix.IPPROTO_TCP
++	case UDP:
++		b[1] = unix.IPPROTO_UDP
++	default:
++		return b, false
++	}
++	b[2] = 6
++	if src.Is4() {
++		b[2] = 4
++	}
++	binary.BigEndian.PutUint16(b[4:6], local.Port())
++	binary.BigEndian.PutUint16(b[6:8], remote.Port())
++	copy(b[8:24], src.AsSlice())
++	copy(b[24:], dst.AsSlice())
++	return b, true
++}
++
++func queryOwner(socket string, frame [40]byte, uid uint32) uint32 {
++	deadline := time.Now().Add(ownerTimeout)
++	dialer := net.Dialer{Deadline: deadline}
++	c, err := dialer.Dial("unix", socket)
++	if err != nil {
++		return 0
++	}
++	defer c.Close()
++	if c.SetDeadline(deadline) != nil {
++		return 0
++	}
++	raw, err := c.(*net.UnixConn).SyscallConn()
++	if err != nil {
++		return 0
++	}
++	verified := false
++	if raw.Control(func(fd uintptr) {
++		peer, e := unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
++		verified = e == nil && peer.Uid == uid
++	}) != nil || !verified {
++		return 0
++	}
++	if n, err := c.Write(frame[:]); err != nil || n != len(frame) {
++		return 0
++	}
++	var reply [5]byte
++	// The peer must close its one-shot response. An extra byte is invalid.
++	if n, err := io.ReadFull(c, reply[:]); n != 4 || err != io.ErrUnexpectedEOF {
++		return 0
++	}
++	owner := binary.BigEndian.Uint32(reply[:4])
++	if owner > 0x7fffffff {
++		return 0
++	}
++	return owner
++}
+diff --git a/component/process/owner_linux_test.go b/component/process/owner_linux_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f54c692001bbe81a35c190cea054027a9828443
+--- /dev/null
++++ b/component/process/owner_linux_test.go
+@@ -0,0 +1,131 @@
++package process
++
++import (
++	"crypto/rand"
++	"encoding/hex"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestAndroidOwnerRequestPreservesTuple(t *testing.T) {
++	for _, tc := range []struct{ network, local, remote, want string }{
++		{TCP, "10.0.0.2:1234", "198.18.0.9:443", "0106040004d201bb0a000002000000000000000000000000c6120009000000000000000000000000"},
++		{UDP, "[::ffff:10.0.0.2]:1234", "198.18.0.9:443", "0111040004d201bb0a000002000000000000000000000000c6120009000000000000000000000000"},
++		{UDP, "[2001:db8::1]:65535", "[2001:db8:2::3]:53", "01110600ffff003520010db800000000000000000000000120010db8000200000000000000000003"},
++		{TCP, "0.0.0.0:1234", "192.0.2.8:80", ""},
++		{UDP, "10.0.0.2:1234", "[::1]:80", ""},
++		{TCP, "10.0.0.2:0", "192.0.2.8:80", ""},
++		{UDP, "10.0.0.2:1234", "192.0.2.8:0", ""},
++		{"icmp", "10.0.0.2:1234", "192.0.2.8:80", ""},
++	} {
++		b, ok := ownerRequest(tc.network, netip.MustParseAddrPort(tc.local), netip.MustParseAddrPort(tc.remote))
++		if ok != (tc.want != "") || ok && hex.EncodeToString(b[:]) != tc.want {
++			t.Fatalf("%+v: %x, %v", tc, b, ok)
++		}
++	}
++}
++
++func TestAndroidOwnerSocketPeerAndReply(t *testing.T) {
++	defer func() { androidUIDSocket = "" }()
++	for _, bad := range []string{"", "/tmp/owner", "@mihomet.uid.1234", "mihomet.uid." + strings.Repeat("F", 32), "mihomet.uid." + strings.Repeat("a", 31) + "\x00"} {
++		if SetAndroidUIDSocket(bad) == nil || AndroidUIDEnabled() {
++			t.Fatal("invalid address accepted")
++		}
++	}
++	var suffix [16]byte
++	if _, err := rand.Read(suffix[:]); err != nil {
++		t.Fatal(err)
++	}
++	name := "mihomet.uid." + hex.EncodeToString(suffix[:])
++	if SetAndroidUIDSocket(name) != nil || SetAndroidUIDSocket(name) == nil {
++		t.Fatal("launch option")
++	}
++	ln, err := net.Listen("unix", "@"+name)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	local, remote := netip.MustParseAddrPort("10.0.0.2:5432"), netip.MustParseAddrPort("198.18.0.1:443")
++	frame, _ := ownerRequest(TCP, local, remote)
++	for _, tc := range []struct {
++		name  string
++		reply []byte
++		want  uint32
++	}{
++		{"full-uid", []byte{0, 1, 0xad, 0xb0}, 110000}, {"unknown", []byte{255, 255, 255, 255}, 0},
++		{"zero", make([]byte, 4), 0}, {"negative", []byte{128, 0, 0, 1}, 0}, {"short", []byte{1, 2}, 0},
++		{"trailing", []byte{0, 0, 5, 6, 7}, 0}, {"timeout", nil, 0}, {"wrong-peer", nil, 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			done := make(chan error, 1)
++			go func() {
++				c, e := ln.Accept()
++				if e != nil {
++					done <- e
++					return
++				}
++				defer c.Close()
++				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
++				var got [40]byte
++				n, e := io.ReadFull(c, got[:])
++				if tc.name == "wrong-peer" {
++					if n != 0 || e != io.EOF {
++						t.Errorf("bytes disclosed to untrusted server: %d, %v", n, e)
++					}
++					done <- nil
++					return
++				}
++				if e != nil || got != frame {
++					t.Errorf("request mismatch: %v", e)
++				}
++				if tc.name == "timeout" {
++					_, e = c.Read(got[:])
++					if e != io.EOF {
++						t.Errorf("caller did not close: %v", e)
++					}
++					done <- nil
++					return
++				}
++				for _, b := range tc.reply {
++					if _, e = c.Write([]byte{b}); e != nil {
++						break
++					}
++				}
++				done <- e
++			}()
++			start := time.Now()
++			var uid uint32
++			if tc.name == "wrong-peer" {
++				uid = queryOwner(androidUIDSocket, frame, uint32(os.Geteuid())+1)
++			} else {
++				uid = AndroidOwnerUID(TCP, local, remote)
++			}
++			elapsed := time.Since(start)
++			if e := <-done; e != nil || uid != tc.want {
++				t.Fatalf("UID %d, expected %d, server %v", uid, tc.want, e)
++			}
++			if tc.name == "timeout" && (elapsed < ownerTimeout/2 || elapsed > time.Second) {
++				t.Fatalf("deadline: %s", elapsed)
++			}
++		})
++	}
++	for i := 0; i < cap(ownerSlots); i++ {
++		ownerSlots <- struct{}{}
++	}
++	if uid := AndroidOwnerUID(TCP, local, remote); uid != 0 {
++		t.Fatal("admitted over limit")
++	}
++	for i := 0; i < cap(ownerSlots); i++ {
++		<-ownerSlots
++	}
++	_ = ln.(*net.UnixListener).SetDeadline(time.Now().Add(20 * time.Millisecond))
++	if c, e := ln.Accept(); e == nil {
++		c.Close()
++		t.Fatal("saturation still connected")
++	}
++}
+diff --git a/component/process/owner_other.go b/component/process/owner_other.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2e3df6004aaca86bce59df265bd5fe7ddfce7ef
+--- /dev/null
++++ b/component/process/owner_other.go
+@@ -0,0 +1,10 @@
++//go:build !linux
++
++package process
++
++import "net/netip"
++
++func SetAndroidUIDSocket(string) error                              { return ErrPlatformNotSupport }
++func AndroidOwnerUID(string, netip.AddrPort, netip.AddrPort) uint32 { return 0 }
++
++func SocketUID(string, netip.AddrPort, netip.AddrPort) uint32 { return 0 }
+diff --git a/component/process/process.go b/component/process/process.go
+index 464f5a79bc445a904ee5711fc159f76622607e53..55d2cb723eb47465cdb6733d2e3cddf2f7e96f8a 100644
+--- a/component/process/process.go
++++ b/component/process/process.go
+@@ -22,6 +22,11 @@ func FindProcessName(network string, srcIP netip.Addr, srcPort int) (uint32, str
+ 	return findProcessName(network, srcIP, srcPort)
+ }
+ 
++// Set only during executable flag parsing, before the tunnel is started.
++var androidUIDSocket string
++
++func AndroidUIDEnabled() bool { return androidUIDSocket != "" }
++
+ // PackageNameResolver
+ // never change type traits because it's used in CMFA
+ type PackageNameResolver func(metadata *C.Metadata) (string, error)
+diff --git a/component/process/process_linux.go b/component/process/process_linux.go
+index 2e36f67416ed7ec777d9a8fac1200d11a27e1597..4186b5e8785d645c39c0f5c551b3fdd862918940 100644
+--- a/component/process/process_linux.go
++++ b/component/process/process_linux.go
+@@ -14,6 +14,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"syscall"
++	"time"
+ 	"unicode"
+ 	"unsafe"
+ 
+@@ -90,7 +91,7 @@ func findProcessName(network string, ip netip.Addr, srcPort int) (uint32, string
+ 	return uid, pp, err
+ }
+ 
+-func resolveSocketByNetlink(network string, ip netip.Addr, srcPort int) (uid uint32, inode uint32, err error) {
++func socketDiag(network string, ip netip.Addr, srcPort int, deadline time.Time) ([]netlink.Message, error) {
+ 	request := &inetDiagRequest{
+ 		States: 0xffffffff,
+ 		Cookie: [2]uint32{0xffffffff, 0xffffffff},
+@@ -107,7 +108,7 @@ func resolveSocketByNetlink(network string, ip netip.Addr, srcPort int) (uid uin
+ 	} else if strings.HasPrefix(network, "udp") {
+ 		request.Protocol = unix.IPPROTO_UDP
+ 	} else {
+-		return 0, 0, ErrInvalidNetwork
++		return nil, ErrInvalidNetwork
+ 	}
+ 
+ 	copy(request.Src[:], ip.AsSlice())
+@@ -116,9 +117,14 @@ func resolveSocketByNetlink(network string, ip netip.Addr, srcPort int) (uid uin
+ 
+ 	conn, err := netlink.Dial(unix.NETLINK_INET_DIAG, nil)
+ 	if err != nil {
+-		return 0, 0, err
++		return nil, err
+ 	}
+ 	defer conn.Close()
++	if !deadline.IsZero() {
++		if err := conn.SetDeadline(deadline); err != nil {
++			return nil, err
++		}
++	}
+ 
+ 	message := netlink.Message{
+ 		Header: netlink.Header{
+@@ -128,19 +134,28 @@ func resolveSocketByNetlink(network string, ip netip.Addr, srcPort int) (uid uin
+ 		Data: (*(*[inetDiagRequestSize]byte)(unsafe.Pointer(request)))[:],
+ 	}
+ 
+-	messages, err := conn.Execute(message)
++	return conn.Execute(message)
++}
++
++func diagResponse(msg netlink.Message) (*inetDiagResponse, bool) {
++	if len(msg.Data) < inetDiagResponseSize {
++		return nil, false
++	}
++	return (*inetDiagResponse)(unsafe.Pointer(&msg.Data[0])), true
++}
++
++func resolveSocketByNetlink(network string, ip netip.Addr, srcPort int) (uid uint32, inode uint32, err error) {
++	messages, err := socketDiag(network, ip, srcPort, time.Time{})
+ 	if err != nil {
+ 		return 0, 0, err
+ 	}
+-
+ 	err = ErrNotFound
+ 	for _, msg := range messages {
+-		if len(msg.Data) < inetDiagResponseSize {
++		response, ok := diagResponse(msg)
++		if !ok {
+ 			continue
+ 		}
+ 
+-		response := (*inetDiagResponse)(unsafe.Pointer(&msg.Data[0]))
+-
+ 		// always set to allow fallback when check fails
+ 		uid, inode, err = response.UID, response.INode, nil
+ 
+diff --git a/component/process/socket_uid_linux.go b/component/process/socket_uid_linux.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..98276dda280aa2a386ba38fc3a6c7d5b5ba3bcc3
+--- /dev/null
++++ b/component/process/socket_uid_linux.go
+@@ -0,0 +1,147 @@
++package process
++
++import (
++	"bufio"
++	"encoding/binary"
++	"net/netip"
++	"os"
++	"strconv"
++	"strings"
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++// UID rules need the kernel's socket owner, not permission to read another
++// app's /proc/<pid>/cmdline. Never infer an owner from a port alone.
++func SocketUID(network string, local, remote netip.AddrPort) uint32 {
++	if !local.IsValid() || !remote.IsValid() || local.Port() == 0 || remote.Port() == 0 {
++		return 0
++	}
++	local = netip.AddrPortFrom(local.Addr().Unmap(), local.Port())
++	remote = netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
++	if local.Addr().BitLen() != remote.Addr().BitLen() || local.Addr().IsUnspecified() || remote.Addr().IsUnspecified() {
++		return 0
++	}
++	if network != TCP && network != UDP {
++		return 0
++	}
++	deadline := time.Now().Add(ownerTimeout)
++	search := socketOwners{local: local, remote: remote, udp: network == UDP}
++	// Android may deny INET_DIAG. Older Android versions also expose /proc/net.
++	// A dual-stack Android socket may be listed under AF_INET6 for IPv4.
++	for _, ipv6 := range []bool{false, true} {
++		if !ipv6 && local.Addr().Is6() {
++			continue
++		}
++		ip := local.Addr()
++		if ipv6 {
++			ip = netip.AddrFrom16(ip.As16())
++		}
++		messages, err := socketDiag(network, ip, int(local.Port()), deadline)
++		if err == nil {
++			for _, msg := range messages {
++				if resp, ok := diagResponse(msg); ok {
++					search.considerDiag(resp)
++				}
++			}
++		}
++	}
++	if search.rank > 0 {
++		return search.uid
++	}
++	if time.Now().After(deadline) {
++		return 0
++	}
++	for _, suffix := range []string{"", "6"} {
++		if suffix == "" && local.Addr().Is6() {
++			continue
++		}
++		f, err := os.Open("/proc/net/" + network + suffix)
++		if err != nil {
++			continue
++		}
++		err = search.scan(bufio.NewScanner(f), suffix == "6", deadline)
++		f.Close()
++		if err != nil {
++			return 0
++		}
++	}
++	return search.uid
++}
++
++type socketOwners struct {
++	local, remote netip.AddrPort
++	udp           bool
++	rank          int
++	uid           uint32
++}
++
++func (s *socketOwners) consider(local, remote netip.AddrPort, uid uint32, inode uint64) {
++	if inode == 0 || uid > 0x7fffffff || local.Port() != s.local.Port() {
++		return
++	}
++	rank := 1
++	if local.Addr().Unmap() == s.local.Addr() {
++		rank++
++	} else if !s.udp || !local.Addr().IsUnspecified() {
++		return
++	}
++	if remote.Port() == s.remote.Port() && remote.Addr().Unmap() == s.remote.Addr() {
++		rank += 2
++	} else if !s.udp || remote.Port() != 0 || !remote.Addr().IsUnspecified() {
++		return
++	}
++	if rank > s.rank {
++		s.rank, s.uid = rank, uid
++	} else if rank == s.rank && s.uid != uid {
++		s.uid = 0
++	}
++}
++
++func (s *socketOwners) considerDiag(r *inetDiagResponse) {
++	var src, dst netip.Addr
++	switch r.Family {
++	case unix.AF_INET:
++		src = netip.AddrFrom4([4]byte(r.Src[:4]))
++		dst = netip.AddrFrom4([4]byte(r.Dst[:4]))
++	case unix.AF_INET6:
++		src = netip.AddrFrom16(r.Src)
++		dst = netip.AddrFrom16(r.Dst)
++	default:
++		return
++	}
++	s.consider(netip.AddrPortFrom(src, binary.BigEndian.Uint16(r.SrcPort[:])), netip.AddrPortFrom(dst, binary.BigEndian.Uint16(r.DstPort[:])), r.UID, uint64(r.INode))
++}
++
++func (s *socketOwners) scan(rows *bufio.Scanner, ipv6 bool, deadline time.Time) error {
++	n := 0
++	for rows.Scan() {
++		n++
++		if n%128 == 0 && time.Now().After(deadline) {
++			return os.ErrDeadlineExceeded
++		}
++		fields := strings.Fields(rows.Text())
++		if len(fields) < 10 {
++			continue
++		}
++		local, port, err := parseHexAddrPort(fields[1], ipv6)
++		if err != nil || port != s.local.Port() {
++			continue
++		}
++		remote, peerPort, err := parseHexAddrPort(fields[2], ipv6)
++		if err != nil {
++			continue
++		}
++		uid, err := strconv.ParseUint(fields[7], 10, 31)
++		if err != nil {
++			continue
++		}
++		inode, err := strconv.ParseUint(fields[9], 10, 64)
++		if err != nil || inode == 0 {
++			continue
++		}
++		s.consider(netip.AddrPortFrom(local, port), netip.AddrPortFrom(remote, peerPort), uint32(uid), inode)
++	}
++	return rows.Err()
++}
+diff --git a/component/process/socket_uid_linux_test.go b/component/process/socket_uid_linux_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..468969e540d7656ea509093bbdaf4cd2236872eb
+--- /dev/null
++++ b/component/process/socket_uid_linux_test.go
+@@ -0,0 +1,120 @@
++package process
++
++import (
++	"bufio"
++	"encoding/binary"
++	"net"
++	"net/netip"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++func TestSocketUIDProcTables(t *testing.T) {
++	if !littleEndian {
++		t.Skip("fixtures use Android word order")
++	}
++	for _, tc := range []struct {
++		name      string
++		udp, ipv6 bool
++		rows      string
++		want      uint32
++	}{
++		{"exact TCP", false, false, "0200000A:04D2 090012C6:01BB 10079 5000000000", 10079},
++		{"mapped IPv6", false, true, "0000000000000000FFFF00000200000A:04D2 0000000000000000FFFF0000090012C6:01BB 10080 1", 10080},
++		{"wrong local", false, false, "0100000A:04D2 090012C6:01BB 10079 1", 0},
++		{"wrong remote", false, false, "0200000A:04D2 080012C6:01BB 10079 1", 0},
++		{"wrong peer port", false, false, "0200000A:04D2 090012C6:01BA 10079 1", 0},
++		{"time wait", false, false, "0200000A:04D2 090012C6:01BB 10079 0", 0},
++		{"listening TCP", false, false, "00000000:04D2 00000000:0000 10079 1", 0},
++		{"unconnected UDP", true, false, "00000000:04D2 00000000:0000 10079 1", 10079},
++		{"UDP local bound", true, false, "00000000:04D2 00000000:0000 10079 1\n0200000A:04D2 00000000:0000 110080 2", 110080},
++		{"UDP connected", true, false, "0200000A:04D2 090012C6:01BB 110080 1\n0200000A:04D2 00000000:0000 10079 2", 110080},
++		{"UDP ambiguous", true, false, "00000000:04D2 00000000:0000 10079 1\n00000000:04D2 00000000:0000 10080 2", 0},
++		{"UDP foreign", true, false, "0100000A:04D2 00000000:0000 10079 1", 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var rows strings.Builder
++			for _, line := range strings.Split(tc.rows, "\n") {
++				f := strings.Fields(line)
++				rows.WriteString("0: " + f[0] + " " + f[1] + " 01 00000000:00000000 00:00000000 00000000 " + f[2] + " 0 " + f[3] + " 1\n")
++			}
++			owners := socketOwners{local: netip.MustParseAddrPort("10.0.0.2:1234"), remote: netip.MustParseAddrPort("198.18.0.9:443"), udp: tc.udp}
++			if err := owners.scan(bufio.NewScanner(strings.NewReader(rows.String())), tc.ipv6, time.Now().Add(time.Second)); err != nil || owners.uid != tc.want {
++				t.Fatalf("uid=%d err=%v", owners.uid, err)
++			}
++		})
++	}
++}
++
++func TestSocketUIDNetlinkDoesNotUseLastRow(t *testing.T) {
++	owners := socketOwners{local: netip.MustParseAddrPort("[2001:db8::1]:1000"), remote: netip.MustParseAddrPort("[2001:db8::2]:2000")}
++	row := inetDiagResponse{Family: unix.AF_INET6, Src: owners.local.Addr().As16(), Dst: owners.remote.Addr().As16(), UID: 10079, INode: 42}
++	binary.BigEndian.PutUint16(row.SrcPort[:], 1000)
++	binary.BigEndian.PutUint16(row.DstPort[:], 2001)
++	owners.considerDiag(&row)
++	if owners.uid != 0 {
++		t.Fatal("wrong destination accepted")
++	}
++	binary.BigEndian.PutUint16(row.DstPort[:], 2000)
++	owners.considerDiag(&row)
++	row.UID = 10080
++	row.Src[15] = 9
++	owners.considerDiag(&row)
++	if owners.uid != 10079 {
++		t.Fatal("unrelated row changed owner")
++	}
++	row.Src[15] = 1
++	owners.considerDiag(&row)
++	if owners.uid != 0 {
++		t.Fatal("ambiguous owner accepted")
++	}
++}
++
++// Works in an unprivileged test process. A root test container can give the
++// controlled sockets distinct file owners without touching other processes.
++func TestSocketUIDLive(t *testing.T) {
++	for _, network := range []string{TCP, UDP} {
++		t.Run(network, func(t *testing.T) {
++			var dst string
++			if network == TCP {
++				ln, err := net.Listen("tcp4", "127.0.0.1:0")
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer ln.Close()
++				dst = ln.Addr().String()
++			} else {
++				dst = "127.0.0.1:9"
++			}
++			c, err := net.Dial(network+"4", dst)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer c.Close()
++			want := os.Geteuid()
++			if want == 0 {
++				want = 110079
++				raw, err := c.(interface{ File() (*os.File, error) }).File()
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer raw.Close()
++				if err := raw.Chown(want, -1); err != nil {
++					t.Fatal(err)
++				}
++			}
++			local := netip.MustParseAddrPort(c.LocalAddr().String())
++			remote := netip.MustParseAddrPort(c.RemoteAddr().String())
++			if got := SocketUID(network, local, remote); got != uint32(want) {
++				t.Fatalf("actual socket uid = %d, want %d", got, want)
++			}
++			if got := SocketUID(network, local, netip.AddrPortFrom(remote.Addr(), remote.Port()+1)); got != 0 {
++				t.Fatal("foreign peer matched")
++			}
++		})
++	}
++}
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index 6a4a0cbd6f0a1418eb8958263407eb6f943d38ca..4da59f9e1f541e298a8baee93b83a1508eb681bb 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -1,8 +1,14 @@
+ package constant
+ 
+-import "fmt"
++import (
++	"fmt"
++	"runtime"
++)
+ 
+ const (
++	// Linux also implements the same local transport for standalone clients/tests.
++	SupportsAndroidUIDSocket        = runtime.GOOS == "android" || runtime.GOOS == "linux"
++	CapabilityAndroidUID            = "mihomet.android.connection-owner-uid"
+ 	CapabilityXrayScopedSubjects    = "mihomet.least-load.scoped-subjects"
+ 	CapabilityXrayObservatoryFinite = "mihomet.least-load.xray-observatory-finite"
+ 	CapabilityNativeLeastLoad       = "mihomet.least-load.native-bounded-burst"
+@@ -28,12 +34,16 @@ type CapabilityReport struct {
+ // CoreCapabilities is shared by the early executable CLI, authenticated
+ // /version and requirement validation. Every caller owns its result slice.
+ func CoreCapabilities() CapabilityReport {
+-	return CapabilityReport{Meta, Version, 1, "mihomet-core", []Capability{
++	report := CapabilityReport{Meta, Version, 1, "mihomet-core", []Capability{
+ 		{CapabilityNativeLeastLoad, 1},
+ 		{CapabilityRealityMLDSA65, 1},
+ 		{CapabilityXrayObservatoryFinite, 1},
+ 		{CapabilityXrayScopedSubjects, 1},
+ 	}}
++	if SupportsAndroidUIDSocket {
++		report.Capabilities = append(report.Capabilities, Capability{CapabilityAndroidUID, 1})
++	}
++	return report
+ }
+ 
+ // Requirement errors contain only an index and a fixed reason, never input
+diff --git a/constant/capabilities_test.go b/constant/capabilities_test.go
+index 0388b8625ab0d52d9969a199f062b313fe76d492..1db8978c3534c6a09b94a3823e82efbf0bb61074 100644
+--- a/constant/capabilities_test.go
++++ b/constant/capabilities_test.go
+@@ -96,3 +96,14 @@ func TestXrayScopedCapabilityIsSeparateExactOptIn(t *testing.T) {
+ 		t.Fatal("finite scope advertised exact import")
+ 	}
+ }
++
++func TestAndroidUIDCapability(t *testing.T) {
++	c := Capability{"mihomet.android.connection-owner-uid", 1}
++	if (RequireCapabilities([]Capability{c}) == nil) != SupportsAndroidUIDSocket {
++		t.Fatal("UID discovery does not match the enabled launcher")
++	}
++	c.Revision++
++	if RequireCapabilities([]Capability{c}) == nil {
++		t.Fatal("unknown UID protocol revision was accepted")
++	}
++}
+diff --git a/constant/rule.go b/constant/rule.go
+index 05ea8ebd32f444ca49f94f7e794aedc93e114bfd..ae1eaf52f6fd66ceab02e28f60b1d073be133044 100644
+--- a/constant/rule.go
++++ b/constant/rule.go
+@@ -155,6 +155,7 @@ type RuleWrapper interface {
+ type RuleMatchHelper struct {
+ 	ResolveIP     func()
+ 	FindProcess   func()
++	FindUID       func() uint32
+ 	CheckPassRule func(adapterName string) bool
+ }
+ 
+diff --git a/main.go b/main.go
+index f9a0bbc09c7849bed076a2de1535b9ccba5e70b9..5de627e5299615d095d34775ee16a5551533d47e 100644
+--- a/main.go
++++ b/main.go
+@@ -20,6 +20,7 @@ import (
+ 	"github.com/metacubex/mihomo/component/age"
+ 	"github.com/metacubex/mihomo/component/generator"
+ 	"github.com/metacubex/mihomo/component/geodata"
++	"github.com/metacubex/mihomo/component/process"
+ 	"github.com/metacubex/mihomo/component/updater"
+ 	"github.com/metacubex/mihomo/config"
+ 	C "github.com/metacubex/mihomo/constant"
+@@ -77,7 +78,21 @@ func init() {
+ 	flag.BoolVar(&version, "v", false, "show current version of mihomo")
+ 	flag.BoolVar(&capabilities, "capabilities", false, "show core capabilities as JSON and exit")
+ 	flag.BoolVar(&testConfig, "t", false, "test configuration and exit")
++	var uidOptionErr error
++	if C.SupportsAndroidUIDSocket {
++		// flag's default error handling echoes the rejected argument.
++		flag.Func("android-uid-socket", "private Android VPN owner socket (abstract name)", func(name string) error {
++			if uidOptionErr == nil {
++				uidOptionErr = process.SetAndroidUIDSocket(name)
++			}
++			return nil
++		})
++	}
+ 	flag.Parse()
++	if uidOptionErr != nil {
++		fmt.Fprintln(os.Stderr, uidOptionErr)
++		os.Exit(2)
++	}
+ }
+ 
+ func main() {
+diff --git a/rules/common/uid.go b/rules/common/uid.go
+index 535565c52f1f207b70b2e89b65958f95aa073e3a..a4495ab62a6cb1ee62f9ea98b8c18feb40d39ba4 100644
+--- a/rules/common/uid.go
++++ b/rules/common/uid.go
+@@ -6,7 +6,6 @@ import (
+ 
+ 	"github.com/metacubex/mihomo/common/utils"
+ 	C "github.com/metacubex/mihomo/constant"
+-	"github.com/metacubex/mihomo/log"
+ )
+ 
+ type Uid struct {
+@@ -42,15 +41,18 @@ func (u *Uid) RuleType() C.RuleType {
+ }
+ 
+ func (u *Uid) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, string) {
+-	if helper.FindProcess != nil {
+-		helper.FindProcess()
+-	}
+-	if metadata.Uid != 0 {
+-		if u.uids.Check(metadata.Uid) {
+-			return true, u.adapter
++	var uid uint32
++	if helper.FindUID != nil {
++		uid = helper.FindUID()
++	} else {
++		if helper.FindProcess != nil {
++			helper.FindProcess()
+ 		}
++		uid = metadata.Uid
++	}
++	if uid != 0 && u.uids.Check(uid) {
++		return true, u.adapter
+ 	}
+-	log.Warnln("[UID] could not get uid from %s", metadata.String())
+ 	return false, ""
+ }
+ 
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index 955f79912c7e62ddeb61bdc4cc2efbc289b50862..5ac79f3f8877f28ccef5d6f990069f66e8215da5 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -354,7 +354,12 @@ func preHandleMetadata(metadata *C.Metadata) error {
+ 	return nil
+ }
+ 
+-func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err error) {
++func resolveMetadata(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
++	return resolveFlow(metadata, metadata.AddrPort())
++}
++
++// Capture the destination as seen by the app before reverse DNS or sniffing.
++func resolveFlow(metadata *C.Metadata, originalDst netip.AddrPort) (proxy C.Proxy, rule C.Rule, err error) {
+ 	proxies := Proxies()
+ 	if metadata.SpecialProxy != "" {
+ 		var exist bool
+@@ -367,6 +372,8 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
+ 	var (
+ 		resolved             bool
+ 		attemptProcessLookup = metadata.Type != C.INNER
++		viaVPN               = metadata.Type == C.TUN && process.AndroidUIDEnabled()
++		nativeOwner          = runtime.GOOS == "android" && (metadata.Type == C.TUN || metadata.Type == C.TPROXY || metadata.Type == C.REDIR)
+ 	)
+ 
+ 	if node, ok := resolver.DefaultHosts.Search(metadata.Host, false); ok {
+@@ -396,7 +403,9 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
+ 					// normal check for process
+ 					uid, path, err := process.FindProcessName(metadata.NetWork.String(), metadata.SrcIP, int(metadata.SrcPort))
+ 					if err != nil {
+-						log.Debugln("[Process] find process error for %s: %v", metadata.String(), err)
++						if !viaVPN && !nativeOwner {
++							log.Debugln("[Process] find process error for %s: %v", metadata.String(), err)
++						}
+ 					} else {
+ 						metadata.Process = filepath.Base(path)
+ 						metadata.ProcessPath = path
+@@ -431,11 +440,28 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
+ 		},
+ 	}
+ 
++	if !features.CMFA && (viaVPN || nativeOwner) {
++		// UID rules must not depend on /proc/<pid> or the package list. Keep
++		// results local to the rule evaluation, including negative answers.
++		lookup := process.SocketUID
++		if viaVPN {
++			lookup = process.AndroidOwnerUID
++		}
++		network, local := metadata.NetWork.String(), metadata.SourceAddrPort()
++		helper.FindUID = sync.OnceValue(func() uint32 { return lookup(network, local, originalDst) })
++	}
+ 	switch FindProcessMode() {
+ 	case process.FindProcessAlways:
+-		helper.FindProcess()
+-		helper.FindProcess = nil
++		if viaVPN && helper.FindUID != nil {
++			// Don't run a second, unrelated process scan for an owner-only flow.
++			// Explicit PROCESS-NAME/PATH rules can still request the old lookup.
++			helper.FindUID()
++		} else {
++			helper.FindProcess()
++			helper.FindProcess = nil
++		}
+ 	case process.FindProcessOff:
++		helper.FindUID = nil
+ 		helper.FindProcess = nil
+ 	}
+ 
+@@ -479,6 +505,11 @@ func handleUDPConn(packet C.PacketAdapter) {
+ 	}
+ 
+ 	key := packet.Key()
++	if metadata.Type == C.TUN && process.AndroidUIDEnabled() {
++		// The source-only NAT key would reuse an earlier owner's route for
++		// another destination with the same local UDP port.
++		key = "uid-tun/" + key + "/" + metadata.AddrPort().String()
++	}
+ 	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
+ 		sender := newPacketSender()
+ 		if sniffingEnable && snifferDispatcher.Enable() {
+@@ -498,7 +529,7 @@ func handleUDPConn(packet C.PacketAdapter) {
+ 
+ 			_ = preHandleMetadata(metadata) // error was pre-checked
+ 
+-			proxy, rule, err := resolveMetadata(metadata)
++			proxy, rule, err := resolveFlow(metadata, originMetadata.AddrPort())
+ 			if err != nil {
+ 				log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
+ 				return nil, nil, err
+@@ -557,6 +588,7 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 	}
+ 	fixMetadata(metadata) // fix some metadata not set via metadata.SetRemoteAddr or metadata.SetRemoteAddress
+ 
++	originalDst := metadata.AddrPort()
+ 	preHandleFailed := false
+ 	if err := preHandleMetadata(metadata); err != nil {
+ 		log.Debugln("[Metadata PreHandle] error: %s", err)
+@@ -592,7 +624,7 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 		}()
+ 	}
+ 
+-	proxy, rule, err := resolveMetadata(metadata)
++	proxy, rule, err := resolveFlow(metadata, originalDst)
+ 	if err != nil {
+ 		log.Warnln("[Metadata] parse failed: %s", err.Error())
+ 		return
+@@ -666,6 +698,9 @@ func handleTCPConn(connCtx C.ConnContext) {
+ }
+ 
+ func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err error) {
++	if privateUIDRoute(metadata, rule) {
++		return
++	}
+ 	if rule == nil {
+ 		log.Warnln("[%s] dial %s %s --> %s error: %s", strings.ToUpper(metadata.NetWork.String()), proxy.Name(), metadata.SourceDetail(), metadata.RemoteAddress(), err.Error())
+ 	} else {
+@@ -674,6 +709,9 @@ func logMetadataErr(metadata *C.Metadata, rule C.Rule, proxy C.ProxyAdapter, err
+ }
+ 
+ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
++	if privateUIDRoute(metadata, rule) {
++		return
++	}
+ 	switch {
+ 	case metadata.SpecialProxy != "":
+ 		log.Infoln("[%s] %s --> %s using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())
+@@ -692,6 +730,10 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
+ 	}
+ }
+ 
++func privateUIDRoute(metadata *C.Metadata, rule C.Rule) bool {
++	return metadata.Type == C.TUN && process.AndroidUIDEnabled() || rule != nil && rule.RuleType() == C.Uid
++}
++
+ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, error) {
+ 	configMux.RLock()
+ 	defer configMux.RUnlock()
+diff --git a/tunnel/uid_android_test.go b/tunnel/uid_android_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d67abda4cd352983b447f2305273b6720e7ff73c
+--- /dev/null
++++ b/tunnel/uid_android_test.go
+@@ -0,0 +1,54 @@
++package tunnel
++
++import (
++	"net/netip"
++	"os"
++	"strconv"
++	"testing"
++
++	"github.com/metacubex/mihomo/component/process"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++// On Android the fixture supplies live endpoints owned by a different UID.
++// This path has no VPN socket and must work without a package resolver.
++func TestAndroidUIDNativeFlow(t *testing.T) {
++	if os.Getenv("MIHOMET_TEST_UID_LOCAL") == "" {
++		t.Skip("requires Android fixture sockets")
++	}
++	uid, err := strconv.ParseUint(os.Getenv("MIHOMET_TEST_UID_OWNER"), 10, 31)
++	if err != nil || uid == 0 || uid == uint64(os.Getuid()) {
++		t.Fatal("need a distinct socket owner")
++	}
++	if process.AndroidUIDEnabled() {
++		t.Fatal("socket flag unexpected")
++	}
++	if os.Getuid() != os.Geteuid() {
++		t.Fatal("uid mismatch")
++	}
++	t.Logf("caller uid=%d", os.Getuid())
++	uidRules(t, uint32(uid+1), uint32(uid))
++	local := netip.MustParseAddrPort(os.Getenv("MIHOMET_TEST_UID_LOCAL"))
++	remote := netip.MustParseAddrPort(os.Getenv("MIHOMET_TEST_UID_REMOTE"))
++	network := C.TCP
++	if os.Getenv("MIHOMET_TEST_UID_NETWORK") == "udp" {
++		network = C.UDP
++	}
++	for _, typ := range []C.Type{C.TUN, C.TPROXY, C.REDIR} {
++		m := &C.Metadata{Type: typ, NetWork: network, SrcIP: local.Addr(), SrcPort: local.Port(), DstIP: remote.Addr(), DstPort: remote.Port()}
++		// Exercise the same lookup after a fake-IP mapping has cleared DstIP.
++		m.DstIP = netip.Addr{}
++		m.Host = "mapped.invalid"
++		p, rule, err := resolveFlow(m, remote)
++		if err != nil || p.Name() != "beta" || rule.RuleType() != C.Uid || m.Process != "" || m.ProcessPath != "" {
++			t.Fatalf("%s %s could not use socket owner", typ, network)
++		}
++		t.Logf("%s %s chose second UID rule without process name", typ, network)
++		if network == C.TCP {
++			p, rule, err = resolveFlow(m, netip.AddrPortFrom(remote.Addr(), remote.Port()+1))
++			if err != nil || p.Name() != "fallback" || rule.RuleType() != C.MATCH {
++				t.Fatal("foreign TCP peer reached UID rule")
++			}
++		}
++	}
++}
+diff --git a/tunnel/uid_linux_test.go b/tunnel/uid_linux_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..150097207f09d5ee553b3e6b3f7ee1645a2cb815
+--- /dev/null
++++ b/tunnel/uid_linux_test.go
+@@ -0,0 +1,200 @@
++package tunnel
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/binary"
++	"encoding/hex"
++	"fmt"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"os/exec"
++	"strconv"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/component/process"
++	"github.com/metacubex/mihomo/component/resolver"
++	C "github.com/metacubex/mihomo/constant"
++	RC "github.com/metacubex/mihomo/rules/common"
++)
++
++type uidMapping struct{ resolver.Enhancer }
++
++func (uidMapping) MappingEnabled() bool        { return true }
++func (uidMapping) IsFakeIP(ip netip.Addr) bool { return ip == netip.MustParseAddr("198.18.0.9") }
++func (m uidMapping) FindHostByIP(ip netip.Addr) (string, bool) {
++	return "mapped.invalid", m.IsFakeIP(ip)
++}
++
++type uidDial struct {
++	adapter string
++	meta    C.Metadata
++}
++type uidProxy struct {
++	C.Proxy
++	name  string
++	calls chan uidDial
++}
++
++func (p *uidProxy) Name() string                     { return p.name }
++func (p *uidProxy) Adapter() C.ProxyAdapter          { return p }
++func (p *uidProxy) Type() C.AdapterType              { return C.Direct }
++func (p *uidProxy) Unwrap(*C.Metadata, bool) C.Proxy { return nil }
++func (p *uidProxy) SupportUDP() bool                 { return true }
++func (p *uidProxy) DialContext(_ context.Context, m *C.Metadata) (C.Conn, error) {
++	p.calls <- uidDial{p.name, *m}
++	return nil, resolver.ErrIPNotFound
++}
++func (p *uidProxy) ListenPacketContext(_ context.Context, m *C.Metadata) (C.PacketConn, error) {
++	p.calls <- uidDial{p.name, *m}
++	return nil, resolver.ErrIPNotFound
++}
++
++type uidDatagram struct {
++	C.UDPPacket
++	source  netip.AddrPort
++	dropped chan struct{}
++}
++
++func (p *uidDatagram) LocalAddr() net.Addr { return net.UDPAddrFromAddrPort(p.source) }
++func (p *uidDatagram) Drop()               { close(p.dropped) }
++
++func uidRules(t *testing.T, first, second uint32) chan uidDial {
++	t.Helper()
++	calls := make(chan uidDial, 10)
++	all := make(map[string]C.Proxy)
++	var rr []C.Rule
++	for i, name := range []string{"alpha", "beta", "fallback"} {
++		all[name] = &uidProxy{name: name, calls: calls}
++		if i < 2 {
++			r, err := RC.NewUid(strconv.Itoa(int([]uint32{first, second}[i])), name)
++			if err != nil {
++				t.Fatal(err)
++			}
++			rr = append(rr, r)
++		}
++	}
++	UpdateRules(append(rr, RC.NewMatch("fallback")), nil, nil)
++	UpdateProxies(all, nil)
++	OnRunning()
++	return calls
++}
++
++func uidDispatch(t *testing.T, m *C.Metadata, calls chan uidDial, expected string) {
++	t.Helper()
++	if m.NetWork == C.TCP {
++		a, b := net.Pipe()
++		b.Close()
++		Tunnel.HandleTCPConn(a, m)
++	} else {
++		packet := &uidDatagram{source: m.SourceAddrPort(), dropped: make(chan struct{})}
++		handleUDPConn(C.NewPacketAdapter(packet, m))
++		select {
++		case <-packet.dropped:
++		case <-time.After(2 * time.Second):
++			t.Fatal("UDP timeout")
++		}
++	}
++	select {
++	case dial := <-calls:
++		if dial.adapter != expected || dial.meta.Process != "" || dial.meta.ProcessPath != "" {
++			t.Fatalf("selected %s, want %s, process name present=%v", dial.adapter, expected, dial.meta.Process != "")
++		}
++		if dial.meta.Host != "mapped.invalid" || dial.meta.DstIP.IsValid() {
++			t.Fatal("did not exercise fake-IP preprocessing")
++		}
++	case <-time.After(time.Second):
++		t.Fatal("no actual adapter invocation")
++	}
++}
++
++func TestAndroidUIDRouting(t *testing.T) {
++	// Launch only this test in its own core process. Socket selection is a
++	// launch option and must not be reset while a tunnel might be running.
++	if os.Getenv("MIHOMET_TEST_UID_CHILD") != "1" {
++		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
++		defer cancel()
++		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAndroidUIDRouting$", "-test.v")
++		cmd.Env = append(os.Environ(), "MIHOMET_TEST_UID_CHILD=1")
++		if data, err := cmd.CombinedOutput(); err != nil {
++			t.Fatalf("routing: %s (%v)", data, err)
++		}
++		return
++	}
++	calls := uidRules(t, 10079, 110080)
++	resolver.DefaultHostMapper = uidMapping{}
++	var nonce [16]byte
++	if _, err := rand.Read(nonce[:]); err != nil {
++		t.Fatal(err)
++	}
++	name := "mihomet.uid." + hex.EncodeToString(nonce[:])
++	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: "@" + name, Net: "unix"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	if err := process.SetAndroidUIDSocket(name); err != nil {
++		t.Fatal(err)
++	}
++	for _, tc := range []struct {
++		network C.NetWork
++		port    uint16
++		owner   int32
++		want    string
++		mode    process.FindProcessMode
++	}{
++		{C.TCP, 443, 110080, "beta", process.FindProcessStrict},
++		{C.UDP, 443, 10079, "alpha", process.FindProcessStrict},
++		{C.UDP, 8443, 110080, "beta", process.FindProcessStrict},
++		{C.TCP, 443, -1, "fallback", process.FindProcessStrict},
++		{C.TCP, 443, 110080, "beta", process.FindProcessAlways},
++	} {
++		SetFindProcessMode(tc.mode)
++		done := make(chan error, 1)
++		go func() {
++			_ = ln.SetDeadline(time.Now().Add(2 * time.Second))
++			c, e := ln.Accept()
++			if e != nil {
++				done <- e
++				return
++			}
++			defer c.Close()
++			_ = c.SetDeadline(time.Now().Add(time.Second))
++			var b [40]byte
++			if _, e = io.ReadFull(c, b[:]); e != nil {
++				done <- e
++				return
++			}
++			proto := byte(6)
++			if tc.network == C.UDP {
++				proto = 17
++			}
++			want := [40]byte{1, proto, 4, 0, 0x04, 0xd2, 0, 0, 10, 0, 0, 2, 24: 198, 18, 0, 9}
++			binary.BigEndian.PutUint16(want[6:], tc.port)
++			if b != want {
++				done <- fmt.Errorf("lookup did not preserve original tuple")
++				return
++			}
++			done <- binary.Write(c, binary.BigEndian, tc.owner)
++		}()
++		m := &C.Metadata{Type: C.TUN, NetWork: tc.network, SrcIP: netip.MustParseAddr("10.0.0.2"), SrcPort: 1234, DstIP: netip.MustParseAddr("198.18.0.9"), DstPort: tc.port, Uid: 10079}
++		uidDispatch(t, m, calls, tc.want)
++		if err := <-done; err != nil {
++			t.Fatal(err)
++		}
++	}
++	SetFindProcessMode(process.FindProcessOff)
++	m := &C.Metadata{Type: C.TUN, NetWork: C.TCP, SrcIP: netip.MustParseAddr("10.0.0.2"), SrcPort: 1234, DstIP: netip.MustParseAddr("198.18.0.9"), DstPort: 443}
++	uidDispatch(t, m.Clone(), calls, "fallback")
++	SetFindProcessMode(process.FindProcessStrict)
++	m.Type = C.INNER
++	uidDispatch(t, m, calls, "fallback")
++	_ = ln.SetDeadline(time.Now().Add(30 * time.Millisecond))
++	if c, e := ln.Accept(); e == nil {
++		c.Close()
++		t.Fatal("duplicate or unrelated IPC request")
++	}
++}

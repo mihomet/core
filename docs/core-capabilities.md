@@ -398,3 +398,13 @@ Name-based behavior. Clients still preflight both exact capabilities on the actu
 opened selected image. New executable source qualification and later
 Android/client qualification are tracked in
 [stage7 verification](core-semantic-identity-verification.md).
+
+## Android owner UID extension
+
+`mihomet.android.connection-owner-uid` revision **1** covers the optional
+`-android-uid-socket` protocol and independent Android socket UID matching
+when process information is unavailable. Require it for per-app UID rules
+on all supported Android versions, including launches without that flag.
+The standalone Linux build exposes the same transport for integration tests.
+[Android routing and protocol](android-uid-routing.md) describes the mode
+selection, wire format and device-dependent limits.
