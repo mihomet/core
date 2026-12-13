@@ -7,7 +7,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"reflect"
+	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -48,6 +50,117 @@ func TestRunCapturesTypedDiagnosticsFromStdout(t *testing.T) {
 	}
 	if !matchesExpectedDiagnostic(stdout, stderr, stdoutTypedDiagnostic) {
 		t.Fatal("combined diagnostic matcher missed exact stdout contract error")
+	}
+}
+
+// Queue both pipe writers in the kernel. They outlive this process, as if a
+// descendant had inherited them, without starting an orphan in the test.
+func TestCLIOutputHolder(t *testing.T) {
+	path := os.Getenv("STAGE9_CLI_SOCKET")
+	if path == "" {
+		return
+	}
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if err := syscall.Sendmsg(fd, []byte{1}, syscall.UnixRights(1, 2), &syscall.SockaddrUnix{Name: path}, 0); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = os.Stdout.WriteString(strconv.Itoa(os.Getpid()) + "\n")
+	_, _ = os.Stderr.WriteString("stderr ready\n")
+	if os.Getenv("STAGE9_CLI_SLEEP") == "1" {
+		time.Sleep(40 * time.Second)
+	}
+}
+
+func TestRunDeadlineJoinsOutputWorkers(t *testing.T) {
+	for _, tc := range []struct {
+		name, sleep string
+		timeout     time.Duration
+	}{
+		{"kill-at-deadline", "1", time.Second},
+		{"exit-with-open-writers", "0", 10 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_DGRAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer syscall.Close(fd)
+			path := dir + "/sock"
+			if err := syscall.Bind(fd, &syscall.SockaddrUnix{Name: path}); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("STAGE9_CLI_SOCKET", path)
+			t.Setenv("STAGE9_CLI_SLEEP", tc.sleep)
+			if err := warmupInstalledNetworkPoller(); err != nil {
+				t.Fatal(err)
+			}
+			before, err := processFDTargets()
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := suite{root: dir, core: os.Args[0], mode: "installed-native"}
+			start := time.Now()
+			out, code := s.runWithTimeout(tc.name, tc.timeout, "-test.run=^TestCLIOutputHolder$")
+			elapsed := time.Since(start)
+			pid, err := strconv.Atoi(strings.SplitN(string(out), "\n", 2)[0])
+			if err != nil || pid <= 0 {
+				t.Fatalf("child never reported its PID: %q", out)
+			}
+			stderr, err := os.ReadFile(dir + "/" + tc.name + ".stderr")
+			if err != nil || string(stderr) != "stderr ready\n" {
+				t.Fatalf("stderr: %q, %v", stderr, err)
+			}
+			if code != 124 || len(s.records) != 1 || s.records[0]["deadline"] != true || s.records[0]["reaped"] != true || s.records[0]["exitCode"] != 124 {
+				t.Fatalf("timeout was not recorded as a reaped failure: %d %+v", code, s.records)
+			}
+			if elapsed > 6*time.Second || (tc.sleep == "1" && elapsed < tc.timeout) {
+				t.Fatalf("unexpected deadline/drain time: %v", elapsed)
+			}
+			if _, err := syscall.Wait4(pid, nil, syscall.WNOHANG, nil); err != syscall.ECHILD {
+				t.Fatalf("child %d not reaped by run: %v", pid, err)
+			}
+			after, err := processFDTargets()
+			if err != nil || !reflect.DeepEqual(before, after) {
+				t.Fatalf("leaked descriptors: %v %+v", err, fdTargetDiff(before, after))
+			}
+			assertPipeReadersClosed(t, fd)
+			stack := make([]byte, 128*1024)
+			n := runtime.Stack(stack, true)
+			if n == len(stack) || bytes.Contains(stack[:n], []byte("os/exec.(*Cmd).Wait(")) || bytes.Contains(stack[:n], []byte("os/exec.(*Cmd).writerDescriptor.func")) {
+				t.Fatalf("outstanding Wait or output pump: %s", stack[:n])
+			}
+			t.Logf("pid=%d elapsed=%v code=%d Wait4=ECHILD stdout/stderr=EPIPE FD delta=0", pid, elapsed, code)
+		})
+	}
+}
+
+func assertPipeReadersClosed(t *testing.T, fd int) {
+	t.Helper()
+	oob := make([]byte, syscall.CmsgSpace(8))
+	_, n, _, _, err := syscall.Recvmsg(fd, make([]byte, 1), oob, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := syscall.ParseSocketControlMessage(oob[:n])
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("expected both output writers: %v, %v", msgs, err)
+	}
+	writers, err := syscall.ParseUnixRights(&msgs[0])
+	for _, writer := range writers {
+		defer syscall.Close(writer)
+	}
+	if err != nil || len(writers) != 2 {
+		t.Fatalf("expected stdout and stderr: %v, %v", writers, err)
+	}
+	for i, writer := range writers {
+		if _, err := syscall.Write(writer, []byte{1}); err != syscall.EPIPE {
+			t.Errorf("stream %d still has a reader: %v", i+1, err)
+		}
 	}
 }
 

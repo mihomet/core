@@ -167,9 +167,16 @@ func fullJSON(data []byte) (map[string]any, error) {
 	return m, nil
 }
 func (s *suite) run(name string, args ...string) ([]byte, int) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	return s.runWithTimeout(name, 20*time.Second, args...)
+}
+
+func (s *suite) runWithTimeout(name string, timeout time.Duration, args ...string) ([]byte, int) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, s.core, args...)
+	// Bound both cancellation and inherited stdout/stderr writers. Wait joins
+	// the command and its output-copy workers before their state is inspected.
+	cmd.WaitDelay = 2 * time.Second
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	cmd.Env = append(os.Environ(), "GOMAXPROCS=2", "GOMEMLIMIT=512MiB")
 	var out, errout bytes.Buffer
@@ -188,26 +195,13 @@ func (s *suite) run(name string, args ...string) ([]byte, int) {
 	} else {
 		e = cmd.Start()
 	}
-	if e == nil {
-		wait := make(chan error, 1)
-		go func() { wait <- cmd.Wait() }()
-		select {
-		case e = <-wait:
-		case <-ctx.Done():
-			// CommandContext normally kills the direct child, but Android's
-			// bionic exec/wait path can leave the wait blocked. Kill explicitly
-			// and keep a bounded reap so one malformed admission cannot consume
-			// the whole installed fixture deadline.
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-			select {
-			case e = <-wait:
-			case <-time.After(2 * time.Second):
-				e = errors.New("child wait did not complete after bounded kill")
-			}
-		}
-	}
+	must(e)
+	e = cmd.Wait()
+	// CommandContext kills the child at the deadline. WaitDelay also closes
+	// parent pipe readers if another process retained a copy of either writer.
+	deadline := ctx.Err() != nil || errors.Is(e, exec.ErrWaitDelay)
+	reaped := cmd.ProcessState != nil
+	s.require(reaped, "child not reaped: %s", name)
 	var fdAudit record
 	if s.mode == "installed-native" {
 		fdTargetsAfter, fdErr := processFDTargets()
@@ -220,25 +214,16 @@ func (s *suite) run(name string, args ...string) ([]byte, int) {
 			"diff":          fdTargetDiff(fdTargetsBefore, fdTargetsAfter),
 		}
 	}
-	code := 0
-	if e != nil {
-		code = 1
-		var exit *exec.ExitError
-		if errors.As(e, &exit) {
-			code = exit.ExitCode()
-		}
-	}
-	if ctx.Err() != nil {
+	code := cmd.ProcessState.ExitCode()
+	if deadline {
 		code = 124
+	} else if e != nil {
+		var exit *exec.ExitError
+		s.require(errors.As(e, &exit) && code >= 0, "unexpected CLI failure %s: %v", name, e)
 	}
 	must(os.WriteFile(filepath.Join(s.root, name+".stdout"), out.Bytes(), 0600))
 	must(os.WriteFile(filepath.Join(s.root, name+".stderr"), errout.Bytes(), 0600))
-	reaped := cmd.ProcessState != nil && cmd.ProcessState.Exited()
-	if cmd.Process != nil {
-		reaped = reaped && errors.Is(syscall.Kill(cmd.Process.Pid, 0), syscall.ESRCH)
-	}
-	s.require(reaped, "child not reaped: %s", name)
-	runRecord := record{"argv": args, "exitCode": code, "elapsedMs": time.Since(start).Milliseconds(), "reaped": reaped, "deadline": ctx.Err() != nil}
+	runRecord := record{"argv": args, "exitCode": code, "elapsedMs": time.Since(start).Milliseconds(), "reaped": reaped, "deadline": deadline}
 	if fdAudit != nil {
 		runRecord["ownedProcessFDDelta"] = fdAudit
 	}
