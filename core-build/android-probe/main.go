@@ -29,11 +29,14 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 type record map[string]any
@@ -44,10 +47,13 @@ type suite struct {
 	newHash             string
 	legacyHash          string
 	expectedCoreHash    string
+	mode                string
+	fixturePackage      string
 	caps                map[string]any
 	records             []record
 	children            []*child
 	fixtures            *fixtures
+	affinityControl     record
 }
 
 const controllerSecret = "stage8-local-secret"
@@ -164,12 +170,56 @@ func (s *suite) run(name string, args ...string) ([]byte, int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, s.core, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	cmd.Env = append(os.Environ(), "GOMAXPROCS=2", "GOMEMLIMIT=512MiB")
 	var out, errout bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errout
+	var fdTargetsBefore []record
+	if s.mode == "installed-native" {
+		var fdErr error
+		fdTargetsBefore, fdErr = processFDTargets()
+		must(fdErr)
+	}
 	start := time.Now()
-	e := cmd.Run()
+	var e error
+	if s.mode == "installed-native" && s.affinityControl != nil && s.affinityControl["platformAllowsRestriction"] == true {
+		e = startWithThreadAffinity(cmd, s.affinityControl["requestedCpuList"].(string))
+	} else {
+		e = cmd.Start()
+	}
+	if e == nil {
+		wait := make(chan error, 1)
+		go func() { wait <- cmd.Wait() }()
+		select {
+		case e = <-wait:
+		case <-ctx.Done():
+			// CommandContext normally kills the direct child, but Android's
+			// bionic exec/wait path can leave the wait blocked. Kill explicitly
+			// and keep a bounded reap so one malformed admission cannot consume
+			// the whole installed fixture deadline.
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			select {
+			case e = <-wait:
+			case <-time.After(2 * time.Second):
+				e = errors.New("child wait did not complete after bounded kill")
+			}
+		}
+	}
+	var fdAudit record
+	if s.mode == "installed-native" {
+		fdTargetsAfter, fdErr := processFDTargets()
+		must(fdErr)
+		fdAudit = record{
+			"beforeCount":   len(fdTargetsBefore),
+			"afterCount":    len(fdTargetsAfter),
+			"beforeTargets": fdTargetsBefore,
+			"afterTargets":  fdTargetsAfter,
+			"diff":          fdTargetDiff(fdTargetsBefore, fdTargetsAfter),
+		}
+	}
 	code := 0
 	if e != nil {
 		code = 1
@@ -188,7 +238,11 @@ func (s *suite) run(name string, args ...string) ([]byte, int) {
 		reaped = reaped && errors.Is(syscall.Kill(cmd.Process.Pid, 0), syscall.ESRCH)
 	}
 	s.require(reaped, "child not reaped: %s", name)
-	s.note(name, record{"argv": args, "exitCode": code, "elapsedMs": time.Since(start).Milliseconds(), "reaped": reaped, "deadline": ctx.Err() != nil})
+	runRecord := record{"argv": args, "exitCode": code, "elapsedMs": time.Since(start).Milliseconds(), "reaped": reaped, "deadline": ctx.Err() != nil}
+	if fdAudit != nil {
+		runRecord["ownedProcessFDDelta"] = fdAudit
+	}
+	s.note(name, runRecord)
 	return out.Bytes(), code
 }
 
@@ -199,19 +253,25 @@ func (s *suite) config(name, text string) string {
 	must(os.WriteFile(p, []byte(text), 0600))
 	return p
 }
-func (s *suite) cli() {
-	out, code := s.run("version", "-v")
-	s.require(code == 0 && bytes.Contains(out, []byte(s.version)), "version: %d %s", code, out)
-	home := filepath.Join(s.root, "discovery-must-not-exist")
+func (s *suite) discover(home string) ([]byte, int) {
 	// Android shell SELinux can forbid FIFO creation in /data/local/tmp.
 	// A real unreadable regular file still proves discovery does not load it.
 	unreadable := filepath.Join(s.root, "unread-profile.yaml")
 	must(os.WriteFile(unreadable, []byte("invalid: [profile must never be parsed"), 0600))
 	must(os.Chmod(unreadable, 0000))
+	// Keep the denial real for the entire lookup, then allow run-as to archive our fixture.
+	defer func() { must(os.Chmod(unreadable, 0600)) }()
 	_, err := os.ReadFile(unreadable)
 	s.require(errors.Is(err, os.ErrPermission), "discovery fixture must actually be unreadable: %v", err)
 	s.note("discovery-profile-unreadable", record{"actualEACCES": true, "uid": os.Getuid(), "profile": unreadable})
-	out, code = s.run("capabilities", "-capabilities", "-d", home, "-f", unreadable)
+	return s.run("capabilities", "-capabilities", "-d", home, "-f", unreadable)
+}
+
+func (s *suite) cli() {
+	out, code := s.run("version", "-v")
+	s.require(code == 0 && bytes.Contains(out, []byte(s.version)), "version: %d %s", code, out)
+	home := filepath.Join(s.root, "discovery-must-not-exist")
+	out, code = s.discover(home)
 	s.require(code == 0, "capabilities exit %d", code)
 	caps, e := fullJSON(out)
 	must(e)
@@ -380,7 +440,7 @@ rules: ['MATCH,mapped-group']
 `, requirement, scope)
 }
 
-func mappedSubjectAdmissionConfig(probeURL, proxyRows, subjectRows, extraGroups string) string {
+func mappedSubjectAdmissionConfigWithMapExtra(probeURL, proxyRows, subjectRows, extraGroups, subjectMapExtra string) string {
 	return fmt.Sprintf(`mode: rule
 profile: {store-selected: false, store-fake-ip: false}
 dns: {enable: false}
@@ -398,12 +458,16 @@ xray-observatories:
     max-nodes: 4
     subject-map:
       scope: "stage8 admission/東京"
-      entries:
+%s      entries:
 %s
 proxy-groups:
 %s
 rules: ['MATCH,DIRECT']
-`, proxyRows, probeURL, subjectRows, extraGroups)
+`, proxyRows, probeURL, subjectMapExtra, subjectRows, extraGroups)
+}
+
+func mappedSubjectAdmissionConfig(probeURL, proxyRows, subjectRows, extraGroups string) string {
+	return mappedSubjectAdmissionConfigWithMapExtra(probeURL, proxyRows, subjectRows, extraGroups, "")
 }
 
 func (s *suite) scopedSubjectAdmissionCases() {
@@ -478,11 +542,13 @@ func (s *suite) scopedSubjectAdmissionCases() {
 		},
 		{
 			name: "scoped-endpoint-expansion-rejected",
-			config: mappedSubjectAdmissionConfig(
+			config: mappedSubjectAdmissionConfigWithMapExtra(
 				probeURL,
 				`  - {name: "runtime A", type: direct}`,
-				`        - {tag: "original/A", proxy: "runtime A", endpoints: ["one", "two"]}`,
-				baseGroup),
+				`        - {tag: "original/A", proxy: "runtime A"}`,
+				baseGroup,
+				`      endpoints: ["one", "two"]
+`),
 			expectedError: `unknown field \"endpoints\"`,
 		},
 	}
@@ -555,6 +621,687 @@ func (s *suite) selectedAdmission(name, config string, expectAccept bool) {
 	s.require(code != 124 && (code == 0) == expectAccept, "selected parser %s admission=%d expected=%v", name, code, expectAccept)
 }
 
+func finalProbeResult(status int, values record) record {
+	result := "FAIL"
+	if status == 0 {
+		result = "PASS"
+	}
+	values["result"] = result
+	values["exitCode"] = status
+	return values
+}
+
+const stage9FixturePackage = "org.mihomet.corequalification.stage9"
+
+func validateInstalledNativeIdentity(packageName string, uid, euid int, probePath, corePath string, probeMode, coreMode, nativeDirMode os.FileMode, probeWritable, coreWritable, nativeDirWritable bool, actualSHA, expectedSHA string) error {
+	if packageName != stage9FixturePackage {
+		return fmt.Errorf("unexpected installed-native fixture package %q", packageName)
+	}
+	if uid < 10000 || euid < 10000 || uid != euid {
+		return fmt.Errorf("installed-native requires ordinary uid/euid, got %d/%d", uid, euid)
+	}
+	probePath, corePath = filepath.Clean(probePath), filepath.Clean(corePath)
+	nativeDir := filepath.Dir(corePath)
+	if filepath.Dir(probePath) != nativeDir || filepath.Base(probePath) != "libstage9probe.so" {
+		return fmt.Errorf("probe/core are not co-located in one native library directory")
+	}
+	if !strings.HasPrefix(nativeDir, "/data/app/") || !strings.Contains(nativeDir, "/lib/") {
+		return fmt.Errorf("native image is outside package-manager installed library path: %s", nativeDir)
+	}
+	if !probeMode.IsRegular() || !coreMode.IsRegular() || !nativeDirMode.IsDir() {
+		return fmt.Errorf("installed probe/core/library directory have unexpected file types")
+	}
+	if probeMode.Perm()&0111 == 0 || coreMode.Perm()&0111 == 0 {
+		return fmt.Errorf("installed probe/core are not executable")
+	}
+	if probeWritable || coreWritable || nativeDirWritable {
+		return fmt.Errorf("installed probe/core/library directory are writable by the fixture uid")
+	}
+	if actualSHA == "" || expectedSHA == "" || actualSHA != expectedSHA {
+		return fmt.Errorf("installed core SHA-256 mismatch")
+	}
+	return nil
+}
+
+func fdTargetDiff(before, after []record) record {
+	index := func(rows []record) map[int]string {
+		out := make(map[int]string, len(rows))
+		for _, row := range rows {
+			fd, ok := row["fd"].(int)
+			if !ok {
+				continue
+			}
+			target, _ := row["target"].(string)
+			out[fd] = target
+		}
+		return out
+	}
+	old, current := index(before), index(after)
+	var added, removed, changed []record
+	for fd, target := range current {
+		prior, exists := old[fd]
+		if !exists {
+			added = append(added, record{"fd": fd, "target": target})
+		} else if prior != target {
+			changed = append(changed, record{"fd": fd, "before": prior, "after": target})
+		}
+	}
+	for fd, target := range old {
+		if _, exists := current[fd]; !exists {
+			removed = append(removed, record{"fd": fd, "target": target})
+		}
+	}
+	sort.Slice(added, func(i, j int) bool { return added[i]["fd"].(int) < added[j]["fd"].(int) })
+	sort.Slice(removed, func(i, j int) bool { return removed[i]["fd"].(int) < removed[j]["fd"].(int) })
+	sort.Slice(changed, func(i, j int) bool { return changed[i]["fd"].(int) < changed[j]["fd"].(int) })
+	return record{"added": added, "removed": removed, "changed": changed}
+}
+
+// Android attr/current may terminate its label with one NUL. Other bytes are identity.
+func procContext(raw []byte) string { return strings.TrimSuffix(string(raw), "\x00") }
+
+func (s *suite) installedNativeGate() {
+	s.require(s.mode == "installed-native", "unexpected installed fixture mode: %s", s.mode)
+	affinityControl, err := limitOwnTaskAffinity(2)
+	must(err)
+	s.affinityControl = affinityControl
+	probePath, err := os.Executable()
+	must(err)
+	probePath, err = filepath.EvalSymlinks(probePath)
+	must(err)
+	corePath, err := filepath.EvalSymlinks(s.core)
+	must(err)
+	probeInfo, err := os.Stat(probePath)
+	must(err)
+	coreInfo, err := os.Stat(corePath)
+	must(err)
+	nativeDirInfo, err := os.Stat(filepath.Dir(corePath))
+	must(err)
+	coreSHA := fileSHA256(corePath)
+	probeWritable, err := pathWritable(probePath)
+	must(err)
+	coreWritable, err := pathWritable(corePath)
+	must(err)
+	nativeDirWritable, err := pathWritable(filepath.Dir(corePath))
+	must(err)
+	if err := validateInstalledNativeIdentity(s.fixturePackage, os.Getuid(), os.Geteuid(), probePath, corePath, probeInfo.Mode(), coreInfo.Mode(), nativeDirInfo.Mode(), probeWritable, coreWritable, nativeDirWritable, coreSHA, s.newHash); err != nil {
+		panic(err)
+	}
+	if filepath.Base(corePath) != "libmihomo-arm64-v8a.so" && filepath.Base(corePath) != "libmihomo-x86_64.so" {
+		panic("installed core has unsupported Android ABI filename")
+	}
+	if err := validateInstalledWorkRoot(s.fixturePackage, s.root); err != nil {
+		panic(err)
+	}
+	s.require(runtime.GOMAXPROCS(0) == 2, "installed probe GOMAXPROCS=%d, want 2", runtime.GOMAXPROCS(0))
+	platformAllowsAffinity, ok := affinityControl["platformAllowsRestriction"].(bool)
+	s.require(ok, "installed CPU affinity capability result is missing")
+	if platformAllowsAffinity {
+		s.require(len(cpuIDs(currentAffinity())) <= 2, "installed probe CPU affinity exceeds two CPUs after restriction: %s", currentAffinity())
+	}
+	if err := warmupInstalledNetworkPoller(); err != nil {
+		panic(err)
+	}
+	resourcesBefore, err := installedProcessEvidence()
+	must(err)
+	fdPhaseBaseline := resourcesBefore["fdTargets"].([]record)
+	s.cli()
+	s.mappingAdmissions()
+	s.noteInstalledPhaseFD("installed-native-cli-resource-audit", &fdPhaseBaseline)
+	s.runtime()
+	s.noteInstalledPhaseFD("installed-native-basic-burst-resource-audit", &fdPhaseBaseline)
+	s.semanticRuntime()
+	s.noteInstalledPhaseFD("installed-native-semantic-resource-audit", &fdPhaseBaseline)
+	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
+	if platformAllowsAffinity {
+		finalAffinityControl, affinityErr := limitOwnTaskAffinity(2)
+		must(affinityErr)
+		finalAllowed, ok := finalAffinityControl["platformAllowsRestriction"].(bool)
+		s.require(ok && finalAllowed, "CPU affinity restriction stopped being available during the fixture")
+		s.affinityControl["finalVerification"] = finalAffinityControl
+	}
+	resourcesAfter, err := installedProcessEvidence()
+	must(err)
+	fdDiff := fdTargetDiff(resourcesBefore["fdTargets"].([]record), resourcesAfter["fdTargets"].([]record))
+	s.note("installed-native-resource-audit", record{"resourcesBefore": resourcesBefore, "resourcesAfter": resourcesAfter, "fdTargetDiff": fdDiff})
+	s.require(resourcesAfter["childPids"] == "", "owned child processes remain after fixture: %v", resourcesAfter["childPids"])
+	s.require(resourcesAfter["pid"] == resourcesBefore["pid"] && resourcesAfter["startTicks"] == resourcesBefore["startTicks"], "probe PID/startticks changed during fixture")
+	s.require(reflect.DeepEqual(resourcesBefore["fdTargets"], resourcesAfter["fdTargets"]), "fixture changed owned FD target set after network poller warmup")
+	if platformAllowsAffinity {
+		s.require(len(cpuIDs(resourcesAfter["cpuAffinityAllowedList"].(string))) <= 2, "installed probe CPU affinity exceeds two CPUs after fixture: %s", resourcesAfter["cpuAffinityAllowedList"])
+		s.require(allTaskAffinitiesWithin(resourcesBefore["taskAffinities"].([]record), cpuIDs(affinityControl["requestedCpuList"].(string))), "an installed probe task escaped the two-CPU affinity before the fixture: %v", resourcesBefore["taskAffinities"])
+		s.require(allTaskAffinitiesWithin(resourcesAfter["taskAffinities"].([]record), cpuIDs(affinityControl["requestedCpuList"].(string))), "an installed probe task escaped the two-CPU affinity: %v", resourcesAfter["taskAffinities"])
+	}
+	s.require(resourcesAfter["cpuAffinityAllowedList"] != "unavailable" && resourcesAfter["gomaxprocs"] == 2, "process CPU resource evidence unavailable or GOMAXPROCS was not capped: %v", resourcesAfter)
+	if err := validateInstalledNativeIdentity(s.fixturePackage, os.Getuid(), os.Geteuid(), probePath, corePath, probeInfo.Mode(), coreInfo.Mode(), nativeDirInfo.Mode(), probeWritable, coreWritable, nativeDirWritable, fileSHA256(corePath), s.newHash); err != nil {
+		panic(err)
+	}
+	s.note("installed-native-synthetic-pass", record{"mode": s.mode, "fixturePackage": s.fixturePackage, "uid": os.Getuid(), "effectiveUID": os.Geteuid(), "probePath": probePath, "probeMode": probeInfo.Mode().String(), "probeWritable": probeWritable, "nativeLibraryDir": filepath.Dir(corePath), "nativeLibraryDirMode": nativeDirInfo.Mode().String(), "nativeLibraryDirWritable": nativeDirWritable, "coreMode": coreInfo.Mode().String(), "coreWritable": coreWritable, "coreSha256": fileSHA256(corePath), "scopedCostFallbackTCPUDP": true, "boundedCleanup": true, "affinityControl": s.affinityControl, "resourcesBefore": resourcesBefore, "resourcesAfter": resourcesAfter, "standaloneOnly": true})
+}
+
+func (s *suite) noteInstalledPhaseFD(name string, previous *[]record) {
+	current, err := processFDTargets()
+	must(err)
+	s.note(name, record{"openFDCount": len(current), "fdTargets": current, "fdTargetDiff": fdTargetDiff(*previous, current)})
+	*previous = current
+}
+
+func validateInstalledWorkRoot(packageName, workRoot string) error {
+	if packageName != stage9FixturePackage {
+		return fmt.Errorf("unexpected fixture package for work directory")
+	}
+	clean := filepath.Clean(workRoot)
+	if !strings.HasSuffix(clean, filepath.Join(packageName, "files", "stage9-work")) || (!strings.HasPrefix(clean, "/data/user/") && !strings.HasPrefix(clean, "/data/user_de/")) {
+		return fmt.Errorf("synthetic evidence root is outside fixture-owned private files: %s", clean)
+	}
+	return nil
+}
+
+func currentAffinity() string {
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		panic(fmt.Errorf("read current CPU affinity: %w", err))
+	}
+	for _, line := range strings.Split(string(status), "\n") {
+		if strings.HasPrefix(line, "Cpus_allowed_list:") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "Cpus_allowed_list:"))
+		}
+	}
+	panic("current CPU affinity is unavailable")
+}
+
+func warmupInstalledNetworkPoller() error {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("warm up installed TCP poller: %w", err)
+	}
+	conn, err := net.DialTimeout("tcp", listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		listener.Close()
+		return fmt.Errorf("warm up installed TCP dialer: %w", err)
+	}
+	accepted, err := listener.Accept()
+	if err != nil {
+		conn.Close()
+		listener.Close()
+		return fmt.Errorf("warm up installed TCP acceptor: %w", err)
+	}
+	_ = conn.Close()
+	_ = accepted.Close()
+	_ = listener.Close()
+	packet, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return fmt.Errorf("warm up installed UDP poller: %w", err)
+	}
+	defer packet.Close()
+	if _, err = packet.WriteToUDP([]byte("stage9-poller-warmup"), packet.LocalAddr().(*net.UDPAddr)); err != nil {
+		return fmt.Errorf("warm up installed UDP writer: %w", err)
+	}
+	_ = packet.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 64)
+	if _, _, err = packet.ReadFromUDP(buf); err != nil {
+		return fmt.Errorf("warm up installed UDP reader: %w", err)
+	}
+	return nil
+}
+
+func pathWritable(path string) (bool, error) {
+	err := syscall.Access(path, 0x2) // POSIX W_OK; access() uses this app's real UID.
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EROFS) {
+		return false, nil
+	}
+	return false, fmt.Errorf("check effective write access for %s: %w", path, err)
+}
+
+func processFDTargets() ([]record, error) {
+	fdEntries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return nil, fmt.Errorf("read own fd table: %w", err)
+	}
+	fdTargets := make([]record, 0, len(fdEntries))
+	for _, entry := range fdEntries {
+		fd, parseErr := strconv.Atoi(entry.Name())
+		if parseErr != nil {
+			continue
+		}
+		target, readErr := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if errors.Is(readErr, os.ErrNotExist) {
+			continue
+		} // the directory descriptor used by ReadDir has already closed.
+		if readErr != nil {
+			return nil, fmt.Errorf("read own fd target %s: %w", entry.Name(), readErr)
+		}
+		fdTargets = append(fdTargets, record{"fd": fd, "target": target})
+	}
+	sort.Slice(fdTargets, func(i, j int) bool { return fdTargets[i]["fd"].(int) < fdTargets[j]["fd"].(int) })
+	return fdTargets, nil
+}
+
+func installedProcessEvidence() (record, error) {
+	fdTargets, err := processFDTargets()
+	if err != nil {
+		return nil, err
+	}
+	taskEntries, err := os.ReadDir("/proc/self/task")
+	if err != nil {
+		return nil, fmt.Errorf("read own task table: %w", err)
+	}
+	childSet := map[string]bool{}
+	taskCount := 0
+	taskAffinities := make([]record, 0, len(taskEntries))
+	for _, task := range taskEntries {
+		if !task.IsDir() {
+			continue
+		}
+		taskCount++
+		tid, parseErr := strconv.Atoi(task.Name())
+		if parseErr == nil && tid > 0 {
+			spec, affinityErr := taskAffinityList(tid)
+			if errors.Is(affinityErr, os.ErrNotExist) {
+				affinityErr = nil
+			} else if affinityErr == nil {
+				taskAffinities = append(taskAffinities, record{"tid": tid, "allowedList": spec, "allowedCpus": cpuIDs(spec)})
+			}
+			if affinityErr != nil {
+				return nil, fmt.Errorf("read CPU affinity for own task %d: %w", tid, affinityErr)
+			}
+		}
+		childrenPath := filepath.Join("/proc/self/task", task.Name(), "children")
+		children, readErr := os.ReadFile(childrenPath)
+		if errors.Is(readErr, os.ErrNotExist) {
+			continue
+		}
+		if readErr != nil {
+			return nil, fmt.Errorf("read own task child table %s: %w", task.Name(), readErr)
+		}
+		for _, childPID := range strings.Fields(string(children)) {
+			childSet[childPID] = true
+		}
+	}
+	childPIDs := make([]string, 0, len(childSet))
+	for childPID := range childSet {
+		childPIDs = append(childPIDs, childPID)
+	}
+	sort.Strings(childPIDs)
+	affinity := "unavailable"
+	status, statusErr := os.ReadFile("/proc/self/status")
+	if statusErr == nil {
+		for _, line := range strings.Split(string(status), "\n") {
+			if strings.HasPrefix(line, "Cpus_allowed_list:") {
+				affinity = strings.TrimSpace(strings.TrimPrefix(line, "Cpus_allowed_list:"))
+				break
+			}
+		}
+	}
+	contextBytes, contextErr := os.ReadFile("/proc/self/attr/current")
+	if contextErr != nil {
+		return nil, fmt.Errorf("read own SELinux context: %w", contextErr)
+	}
+	statBytes, statErr := os.ReadFile("/proc/self/stat")
+	if statErr != nil {
+		return nil, fmt.Errorf("read own process start ticks: %w", statErr)
+	}
+	_, _, startTicks, statErr := parseProcessStat(string(statBytes))
+	if statErr != nil {
+		return nil, fmt.Errorf("parse own process start ticks: %w", statErr)
+	}
+	const expectedMemoryLimit = int64(512 * 1024 * 1024)
+	actualMemoryLimit := debug.SetMemoryLimit(expectedMemoryLimit)
+	debug.SetMemoryLimit(actualMemoryLimit)
+	if actualMemoryLimit != expectedMemoryLimit {
+		return nil, fmt.Errorf("actual Go memory limit %d, expected %d", actualMemoryLimit, expectedMemoryLimit)
+	}
+	return record{"pid": os.Getpid(), "parentPID": os.Getppid(), "startTicks": startTicks, "uid": os.Getuid(), "effectiveUID": os.Geteuid(), "selinuxContext": procContext(contextBytes), "openFDCount": len(fdTargets), "fdTargets": fdTargets, "childPids": strings.Join(childPIDs, " "), "taskCount": taskCount, "taskAffinities": taskAffinities, "cpuAffinityAllowedList": affinity, "gomaxprocs": runtime.GOMAXPROCS(0), "gomemlimitBytes": actualMemoryLimit, "numCPUVisible": runtime.NumCPU(), "statusReadError": errorString(statusErr)}, nil
+}
+
+func parseProcessStat(text string) (pid, ppid int, startTicks uint64, err error) {
+	open := strings.IndexByte(text, '(')
+	close := strings.LastIndexByte(text, ')')
+	if open <= 0 || close <= open {
+		return 0, 0, 0, fmt.Errorf("malformed /proc stat")
+	}
+	pid64, parseErr := strconv.Atoi(strings.TrimSpace(text[:open]))
+	if parseErr != nil {
+		return 0, 0, 0, parseErr
+	}
+	fields := strings.Fields(text[close+1:])
+	if len(fields) <= 19 {
+		return 0, 0, 0, fmt.Errorf("short /proc stat")
+	}
+	ppid64, parseErr := strconv.Atoi(fields[1])
+	if parseErr != nil {
+		return 0, 0, 0, parseErr
+	}
+	ticks, parseErr := strconv.ParseUint(fields[19], 10, 64)
+	if parseErr != nil {
+		return 0, 0, 0, parseErr
+	}
+	return pid64, ppid64, ticks, nil
+}
+
+func processStatusIdentity(text string) (uid, euid int, affinity string, err error) {
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "Uid:") {
+			fields := strings.Fields(strings.TrimPrefix(line, "Uid:"))
+			if len(fields) < 2 {
+				return 0, 0, "", fmt.Errorf("short process Uid status")
+			}
+			uidValue, parseErr := strconv.Atoi(fields[0])
+			if parseErr != nil {
+				return 0, 0, "", parseErr
+			}
+			euidValue, parseErr := strconv.Atoi(fields[1])
+			if parseErr != nil {
+				return 0, 0, "", parseErr
+			}
+			uid, euid = uidValue, euidValue
+		}
+		if strings.HasPrefix(line, "Cpus_allowed_list:") {
+			affinity = strings.TrimSpace(strings.TrimPrefix(line, "Cpus_allowed_list:"))
+		}
+	}
+	if uid == 0 && euid == 0 {
+		return 0, 0, "", fmt.Errorf("process UID status missing")
+	}
+	if affinity == "" {
+		return 0, 0, "", fmt.Errorf("process CPU affinity missing")
+	}
+	return uid, euid, affinity, nil
+}
+
+func cpuIDs(spec string) []int {
+	ids := []int{}
+	for _, group := range strings.Split(spec, ",") {
+		parts := strings.SplitN(group, "-", 2)
+		low, err := strconv.Atoi(parts[0])
+		if err != nil || low < 0 {
+			return []int{}
+		}
+		high := low
+		if len(parts) == 2 {
+			high, err = strconv.Atoi(parts[1])
+			if err != nil || high < low || high-low > 4096 {
+				return []int{}
+			}
+		}
+		for id := low; id <= high; id++ {
+			ids = append(ids, id)
+		}
+	}
+	sort.Ints(ids)
+	return ids
+}
+
+func selectAffinityCPUs(spec string, limit int) ([]int, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("CPU affinity limit must be positive")
+	}
+	ids := cpuIDs(spec)
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("allowed CPU list is empty or malformed: %q", spec)
+	}
+	if len(ids) > limit {
+		ids = ids[:limit]
+	}
+	return ids, nil
+}
+
+func cpuSetMask(ids []int) ([]byte, error) {
+	// Android arm64/x86_64 expose far fewer than 1024 logical CPUs. Match the
+	// fixed cpu_set_t size used by bionic and reject values outside that ABI.
+	const maskSize = 128
+	mask := make([]byte, maskSize)
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("CPU affinity mask cannot be empty")
+	}
+	for _, id := range ids {
+		if id < 0 || id >= maskSize*8 {
+			return nil, fmt.Errorf("CPU id %d is outside cpu_set_t", id)
+		}
+		mask[id/8] |= byte(1 << uint(id%8))
+	}
+	return mask, nil
+}
+
+func setThreadAffinity(tid int, ids []int) error {
+	if tid <= 0 {
+		return fmt.Errorf("invalid owned task id %d", tid)
+	}
+	mask, err := cpuSetMask(ids)
+	if err != nil {
+		return err
+	}
+	_, _, errno := syscall.RawSyscall6(syscall.SYS_SCHED_SETAFFINITY, uintptr(tid), uintptr(len(mask)), uintptr(unsafe.Pointer(&mask[0])), 0, 0, 0)
+	runtime.KeepAlive(mask)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+func startWithThreadAffinity(cmd *exec.Cmd, cpuList string) error {
+	ids, err := selectAffinityCPUs(cpuList, 2)
+	if err != nil {
+		return err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := setThreadAffinity(syscall.Gettid(), ids); err != nil {
+		return fmt.Errorf("restrict command-launch thread to %s: %w", cpuList, err)
+	}
+	return cmd.Start()
+}
+
+func ownTaskIDs() ([]int, error) {
+	entries, err := os.ReadDir("/proc/self/task")
+	if err != nil {
+		return nil, fmt.Errorf("read own task IDs: %w", err)
+	}
+	ids := make([]int, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		id, parseErr := strconv.Atoi(entry.Name())
+		if parseErr != nil || id <= 0 {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	return ids, nil
+}
+
+func taskAffinityList(tid int) (string, error) {
+	status, err := os.ReadFile(filepath.Join("/proc/self/task", strconv.Itoa(tid), "status"))
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(status), "\n") {
+		if strings.HasPrefix(line, "Cpus_allowed_list:") {
+			value := strings.TrimSpace(strings.TrimPrefix(line, "Cpus_allowed_list:"))
+			if value == "" || len(cpuIDs(value)) == 0 {
+				return "", fmt.Errorf("task %d has invalid CPU affinity %q", tid, value)
+			}
+			return value, nil
+		}
+	}
+	return "", fmt.Errorf("task %d has no Cpus_allowed_list", tid)
+}
+
+func affinitySubset(actual, allowed []int) bool {
+	if len(actual) == 0 || len(allowed) == 0 {
+		return false
+	}
+	set := make(map[int]bool, len(allowed))
+	for _, id := range allowed {
+		set[id] = true
+	}
+	for _, id := range actual {
+		if !set[id] {
+			return false
+		}
+	}
+	return true
+}
+
+func taskAffinitySnapshot() ([]record, error) {
+	return processTaskAffinitySnapshot(os.Getpid())
+}
+
+func processTaskAffinitySnapshot(pid int) ([]record, error) {
+	if pid <= 0 {
+		return nil, fmt.Errorf("invalid process id %d", pid)
+	}
+	root := filepath.Join("/proc", strconv.Itoa(pid), "task")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, fmt.Errorf("read task IDs for process %d: %w", pid, err)
+	}
+	rows := make([]record, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		tid, parseErr := strconv.Atoi(entry.Name())
+		if parseErr != nil || tid <= 0 {
+			continue
+		}
+		status, readErr := os.ReadFile(filepath.Join(root, entry.Name(), "status"))
+		if errors.Is(readErr, os.ErrNotExist) {
+			continue
+		}
+		if readErr != nil {
+			return nil, fmt.Errorf("read CPU affinity for process %d task %d: %w", pid, tid, readErr)
+		}
+		var spec string
+		for _, line := range strings.Split(string(status), "\n") {
+			if strings.HasPrefix(line, "Cpus_allowed_list:") {
+				spec = strings.TrimSpace(strings.TrimPrefix(line, "Cpus_allowed_list:"))
+				break
+			}
+		}
+		if spec == "" || len(cpuIDs(spec)) == 0 {
+			return nil, fmt.Errorf("process %d task %d has invalid CPU affinity %q", pid, tid, spec)
+		}
+		rows = append(rows, record{"tid": tid, "allowedList": spec, "allowedCpus": cpuIDs(spec)})
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i]["tid"].(int) < rows[j]["tid"].(int) })
+	return rows, nil
+}
+
+func allTaskAffinitiesWithin(rows []record, allowed []int) bool {
+	if len(rows) == 0 {
+		return false
+	}
+	for _, row := range rows {
+		actual, ok := row["allowedCpus"].([]int)
+		if !ok || !affinitySubset(actual, allowed) {
+			return false
+		}
+	}
+	return true
+}
+
+func limitOwnTaskAffinity(limit int) (record, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	original := currentAffinity()
+	requested, err := selectAffinityCPUs(original, limit)
+	if err != nil {
+		return nil, err
+	}
+	requestedList := make([]string, len(requested))
+	for i, id := range requested {
+		requestedList[i] = strconv.Itoa(id)
+	}
+	requestedSpec := strings.Join(requestedList, ",")
+	initial, err := taskAffinitySnapshot()
+	if err != nil {
+		return nil, err
+	}
+	needsRestriction := false
+	for _, row := range initial {
+		if !affinitySubset(row["allowedCpus"].([]int), requested) {
+			needsRestriction = true
+			break
+		}
+	}
+	applied := false
+	if needsRestriction {
+		first := syscall.Gettid()
+		found := false
+		for _, row := range initial {
+			if row["tid"] == first && !affinitySubset(row["allowedCpus"].([]int), requested) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			first = 0
+			for _, row := range initial {
+				if !affinitySubset(row["allowedCpus"].([]int), requested) {
+					first = row["tid"].(int)
+					break
+				}
+			}
+		}
+		if first <= 0 {
+			return nil, fmt.Errorf("no own task selected for CPU affinity restriction")
+		}
+		if setErr := setThreadAffinity(first, requested); setErr != nil {
+			if errors.Is(setErr, syscall.EPERM) || errors.Is(setErr, syscall.EACCES) {
+				return record{"platformAllowsRestriction": false, "applied": false, "originalAllowedList": original, "requestedCpuList": requestedSpec, "observedTaskAffinities": initial, "restrictionError": setErr.Error()}, nil
+			}
+			return nil, fmt.Errorf("restrict first owned task %d to %s: %w", first, requestedSpec, setErr)
+		}
+		applied = true
+	}
+	for pass := 0; pass < 4; pass++ {
+		tids, readErr := ownTaskIDs()
+		if readErr != nil {
+			return nil, readErr
+		}
+		for _, tid := range tids {
+			spec, affinityErr := taskAffinityList(tid)
+			if errors.Is(affinityErr, os.ErrNotExist) {
+				continue
+			}
+			if affinityErr != nil {
+				return nil, affinityErr
+			}
+			if affinitySubset(cpuIDs(spec), requested) {
+				continue
+			}
+			if setErr := setThreadAffinity(tid, requested); setErr != nil {
+				if errors.Is(setErr, syscall.ESRCH) {
+					continue
+				}
+				return nil, fmt.Errorf("restrict owned task %d to %s: %w", tid, requestedSpec, setErr)
+			}
+			applied = true
+		}
+		rows, snapshotErr := taskAffinitySnapshot()
+		if snapshotErr != nil {
+			return nil, snapshotErr
+		}
+		if allTaskAffinitiesWithin(rows, requested) {
+			return record{"platformAllowsRestriction": true, "applied": applied, "originalAllowedList": original, "requestedCpuList": requestedSpec, "observedTaskAffinities": rows}, nil
+		}
+	}
+	return nil, fmt.Errorf("own task CPU affinities did not stabilize within %d passes", 4)
+}
+
+func errorString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
 func (s *suite) selectedGate() {
 	s.require(fileSHA256(s.newImage) == s.newHash, "new stage8 image hash mismatch")
 	s.require(fileSHA256(s.legacyImage) == s.legacyHash, "legacy control image hash mismatch")
@@ -616,6 +1363,11 @@ func (s *suite) selectedGate() {
 		_, code := s.run(row.name, "-t", "-d", home, "-f", path)
 		s.require(code != 0 && code != 124, "new strict parser accepted %s", row.name)
 	}
+	s.mappingAdmissions()
+	s.note("selected-capability-admission", record{"samePath": true, "sameVersion": s.version, "oldNewOld": []bool{false, true, false}, "newOldNew": []bool{true, false, true}, "mappedRequiresFiniteAndScoped": true})
+}
+
+func (s *suite) mappingAdmissions() {
 	// subject-map must opt in to both exact capabilities; either one alone is
 	// insufficient. Standalone scoped capability without a mapping is positive.
 	s.selectedAdmission("mapping-missing-scoped", s.mappingAdmissionConfig("scope/東京", "finite-only"), false)
@@ -623,7 +1375,7 @@ func (s *suite) selectedGate() {
 	s.selectedAdmission("mapping-requires-optin", s.mappingAdmissionConfig("scope/東京", "none"), false)
 	s.selectedAdmission("scoped-only-no-mapping", base+"required-capabilities: [{id: mihomet.least-load.scoped-subjects, revision: 1}]\n", true)
 	s.scopedSubjectAdmissionCases()
-	s.note("selected-capability-admission", record{"samePath": true, "sameVersion": s.version, "oldNewOld": []bool{false, true, false}, "newOldNew": []bool{true, false, true}, "mappedRequiresFiniteAndScoped": true})
+
 }
 
 func (s *suite) semanticConfig(f *fixtures, socks, controller int, route, probeURL string) string {
@@ -1080,13 +1832,43 @@ func (s *suite) semanticRuntime() {
 	s.note("semantic-explicit-fallback", record{"primaryTCPDelta": 0, "primaryUDPDelta": 0, "alternateTCPDelta": 0, "alternateUDPDelta": 0, "fallbackTCPDelta": 2, "fallbackUDPDelta": 2, "controlledEchoTCPDelta": actualTCPEcho, "controlledEchoUDPDelta": actualUDPEcho, "unavailableObserverHasNoFallbackApproximation": true})
 }
 
+type childResult struct {
+	err      error
+	exitCode int
+}
+
+func (c *child) wait() {
+	err := c.cmd.Wait()
+	c.done <- childResult{err, c.cmd.ProcessState.ExitCode()}
+}
+
+func waitForChild(done <-chan childResult, timeout time.Duration) (childResult, bool) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case result, ok := <-done:
+		if ok {
+			return result, true
+		}
+	case <-timer.C:
+	}
+	return childResult{errors.New("no Wait result"), -1}, false
+}
+
 type child struct {
-	cmd     *exec.Cmd
-	cancel  context.CancelFunc
-	done    chan error
-	log     *os.File
-	pid     int
-	stopped bool
+	cmd        *exec.Cmd
+	cancel     context.CancelFunc
+	ctx        context.Context
+	done       chan childResult
+	log        *os.File
+	pid        int
+	ppid       int
+	startTicks uint64
+	uid        int
+	euid       int
+	selinux    string
+	affinity   string
+	stopped    bool
 }
 
 func (s *suite) start(name, text string, env []string) *child {
@@ -1107,15 +1889,42 @@ func (s *suite) startWithHome(name, text string, env []string, prepared bool) *c
 	must(e)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	cmd := exec.CommandContext(ctx, s.core, "-d", home, "-f", p)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	cmd.Env = append(append(os.Environ(), "GOMAXPROCS=2", "GOMEMLIMIT=512MiB"), env...)
 	cmd.Stdout = log
 	cmd.Stderr = log
-	must(cmd.Start())
-	c := &child{cmd: cmd, cancel: cancel, done: make(chan error, 1), log: log, pid: cmd.Process.Pid}
+	if s.mode == "installed-native" && s.affinityControl != nil && s.affinityControl["platformAllowsRestriction"] == true {
+		e = startWithThreadAffinity(cmd, s.affinityControl["requestedCpuList"].(string))
+	} else {
+		e = cmd.Start()
+	}
+	if e != nil {
+		cancel()
+		_ = log.Close()
+		panic(e)
+	}
+	c := &child{cmd: cmd, cancel: cancel, ctx: ctx, done: make(chan childResult, 1), log: log, pid: cmd.Process.Pid, ppid: os.Getpid()}
 	s.children = append(s.children, c)
-	go func() { c.done <- cmd.Wait() }()
+	go c.wait()
 	stat, e := os.ReadFile(fmt.Sprintf("/proc/%d/stat", c.pid))
 	must(e)
+	statPID, statPPID, startTicks, e := parseProcessStat(string(stat))
+	must(e)
+	s.require(statPID == c.pid && statPPID == os.Getpid(), "core child process ancestry changed: pid=%d ppid=%d", statPID, statPPID)
+	c.startTicks, c.ppid = startTicks, statPPID
+	status, e := os.ReadFile(fmt.Sprintf("/proc/%d/status", c.pid))
+	must(e)
+	c.uid, c.euid, c.affinity, e = processStatusIdentity(string(status))
+	must(e)
+	if s.mode == "installed-native" && s.affinityControl != nil {
+		if permitted, ok := s.affinityControl["platformAllowsRestriction"].(bool); ok && permitted {
+			requested := cpuIDs(s.affinityControl["requestedCpuList"].(string))
+			s.require(affinitySubset(cpuIDs(c.affinity), requested), "core child affinity escaped the owned CPU set: %s", c.affinity)
+		}
+	}
+	contextBytes, e := os.ReadFile(fmt.Sprintf("/proc/%d/attr/current", c.pid))
+	must(e)
+	c.selinux = procContext(contextBytes)
 	image, err := os.ReadFile(fmt.Sprintf("/proc/%d/exe", c.pid))
 	must(err)
 	actualImage := sha256.Sum256(image)
@@ -1127,29 +1936,40 @@ func (s *suite) startWithHome(name, text string, env []string, prepared bool) *c
 	if s.expectedCoreHash != "" {
 		s.require(mappedHash == s.expectedCoreHash, "mapped executable differs from selected image: %s", mappedHash)
 	}
-	s.note(name+"-start", record{"pid": c.pid, "processStat": string(stat), "exe": s.core, "mappedExecutableSha256": mappedHash, "expectedExecutableSha256": s.expectedCoreHash, "deadlineSeconds": 90})
+	taskAffinities, taskAffinityErr := processTaskAffinitySnapshot(c.pid)
+	if errors.Is(taskAffinityErr, os.ErrNotExist) {
+		taskAffinityErr = nil
+	}
+	must(taskAffinityErr)
+	s.note(name+"-start", record{"pid": c.pid, "ppid": c.ppid, "startTicks": c.startTicks, "uid": c.uid, "effectiveUid": c.euid, "selinuxContext": c.selinux, "processStat": string(stat), "exe": s.core, "mappedExecutableSha256": mappedHash, "expectedExecutableSha256": s.expectedCoreHash, "deadlineSeconds": 90, "resources": record{"GOMAXPROCS": 2, "GOMEMLIMIT": "512MiB", "affinity": cpuIDs(c.affinity), "affinitySupported": c.affinity != "", "taskAffinities": taskAffinities}})
 	return c
 }
+func (c *child) shutdown(grace, forced time.Duration) (record, bool) {
+	signalErr := c.cmd.Process.Signal(syscall.SIGTERM)
+	result, reaped := waitForChild(c.done, grace)
+	escalated := !reaped
+	if escalated {
+		c.cancel()
+		result, reaped = waitForChild(c.done, forced)
+	}
+	deadline := errors.Is(c.ctx.Err(), context.DeadlineExceeded)
+	c.cancel()
+	logErr := c.log.Close()
+	c.stopped = true
+	reaped = reaped && errors.Is(syscall.Kill(c.pid, 0), syscall.ESRCH)
+	ok := reaped && !escalated && !deadline && signalErr == nil && logErr == nil && result.err == nil && result.exitCode == 0
+	return record{"pid": c.pid, "ppid": c.ppid, "startTicks": c.startTicks, "uid": c.uid, "effectiveUid": c.euid, "selinuxContext": c.selinux, "deadline": deadline, "shutdownEscalated": escalated, "signalError": errorString(signalErr), "reaped": reaped, "exitCode": result.exitCode, "waitError": fmt.Sprint(result.err), "logCloseError": errorString(logErr)}, ok
+}
+
 func (s *suite) stop(name string, c *child) {
 	if c.stopped {
 		return
 	}
-	must(c.cmd.Process.Signal(syscall.SIGTERM))
-	var waitErr error
-	select {
-	case waitErr = <-c.done:
-	case <-time.After(8 * time.Second):
-		c.cancel()
-		<-c.done
-		panic("core did not stop on SIGTERM")
-	}
-	c.cancel()
-	must(c.log.Close())
-	s.require(errors.Is(syscall.Kill(c.pid, 0), syscall.ESRCH), "core remains after reap")
-	c.stopped = true
-	s.note(name+"-stop", record{"pid": c.pid, "reaped": true, "exitCode": c.cmd.ProcessState.ExitCode(), "waitError": fmt.Sprint(waitErr)})
-	s.require(waitErr == nil && c.cmd.ProcessState.ExitCode() == 0, "nonzero core shutdown: %s %v", name, waitErr)
+	row, ok := c.shutdown(8*time.Second, 5*time.Second)
+	s.note(name+"-stop", row)
+	s.require(ok, "core shutdown failed: %s %v", name, row)
 }
+
 func httpRequest(port int, method, path, secret string, body []byte) (int, []byte, error) {
 	req, e := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d%s", port, path), bytes.NewReader(body))
 	if e != nil {
@@ -1483,6 +2303,13 @@ func dest(host string, port int) []byte {
 func (f *fixtures) allowed(host string, port int) bool {
 	return (host == "127.0.0.1" || host == "dns.example.invalid") && (port == f.tcp || port == f.udp || port == f.http || port == f.https || port == f.stall)
 }
+
+// TCPConn's splice fast path keeps pipe pairs in sync.Pool beyond relay close.
+// Hide both optional interfaces so the FD audit is independent of GC timing.
+func copyRelay(dst io.Writer, src io.Reader) {
+	_, _ = io.CopyBuffer(struct{ io.Writer }{dst}, struct{ io.Reader }{src}, make([]byte, 32*1024))
+}
+
 func (f *fixtures) socks(label string) int {
 	l := f.listen()
 	f.serve(l, func(c net.Conn) {
@@ -1519,8 +2346,8 @@ func (f *fixtures) socks(label string) int {
 			defer remote.Close()
 			_, _ = c.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0})
 			done := make(chan struct{})
-			go func() { _, _ = io.Copy(remote, c); _ = remote.Close(); close(done) }()
-			_, _ = io.Copy(c, remote)
+			go func() { copyRelay(remote, c); _ = remote.Close(); close(done) }()
+			copyRelay(c, remote)
 			_ = c.Close()
 			<-done
 		} else if req[1] == 3 {
@@ -1937,6 +2764,8 @@ func (f *fixtures) writeEvidence(root, name string) {
 }
 func main() {
 	selected := flag.String("selected", "", "single selected path for old/new replacement tests and actual execution")
+	mode := flag.String("mode", "stage8", "stage8 or installed-native")
+	fixturePackage := flag.String("fixture-package", "", "test-only Android package owning the installed-native fixture")
 	newImage := flag.String("new-image", "", "actual stage8 Android core executable")
 	newHash := flag.String("new-sha256", "", "expected stage8 core ELF hash")
 	legacyImage := flag.String("legacy-image", "", "same-version old-semantics Android control")
@@ -1946,7 +2775,7 @@ func main() {
 	flag.Parse()
 	s := &suite{root: *root, core: *selected, version: *version, newImage: *newImage,
 		legacyImage: *legacyImage, newHash: *newHash, legacyHash: *legacyHash,
-		expectedCoreHash: *newHash}
+		expectedCoreHash: *newHash, mode: *mode, fixturePackage: *fixturePackage}
 	status := 1
 	defer func() {
 		if e := recover(); e != nil {
@@ -1954,31 +2783,30 @@ func main() {
 		}
 		for _, c := range s.children {
 			if !c.stopped {
-				_ = c.cmd.Process.Signal(syscall.SIGTERM)
-				select {
-				case <-c.done:
-				case <-time.After(8 * time.Second):
-					c.cancel()
-					<-c.done
-				}
-				c.cancel()
-				_ = c.log.Close()
-				c.stopped = true
-				s.note("emergency-child-reap", record{"pid": c.pid, "exitCode": c.cmd.ProcessState.ExitCode(), "reaped": errors.Is(syscall.Kill(c.pid, 0), syscall.ESRCH)})
+				status = 1
+				row, _ := c.shutdown(8*time.Second, 5*time.Second)
+				s.note("emergency-child-reap", row)
 			}
 		}
-		writeJSON(filepath.Join(s.root, "result.json"), record{"exitCode": status, "records": s.records, "coreSha256": *newHash, "legacyControlSha256": *legacyHash, "capabilities": s.caps, "selectedPath": s.core, "uid": os.Getuid(), "goOS": runtime.GOOS, "goArch": runtime.GOARCH, "probeGoVersion": runtime.Version(), "version": *version})
+		result := finalProbeResult(status, record{"records": s.records, "coreSha256": *newHash, "legacyControlSha256": *legacyHash, "capabilities": s.caps, "selectedPath": s.core, "mode": *mode, "fixturePackage": *fixturePackage, "uid": os.Getuid(), "effectiveUID": os.Geteuid(), "goOS": runtime.GOOS, "goArch": runtime.GOARCH, "probeGoVersion": runtime.Version(), "version": *version})
+		writeJSON(filepath.Join(s.root, "result.json"), result)
 		os.Exit(status)
 	}()
-	s.require(*root != "" && *selected != "" && *newImage != "" && *legacyImage != "", "work/new/legacy/selected image paths are required")
-	s.require(*newHash != "" && *legacyHash != "" && *newHash != *legacyHash, "distinct new and legacy image identities are required")
+	s.require(*root != "" && *selected != "" && *newHash != "", "work/selected/new image paths are required")
 	s.require(os.Getuid() != 0, "must exercise unprivileged shell")
-	s.selectedGate()
-	s.cli()
-	s.runtime()
-	s.semanticRuntime()
-	s.tunPermission()
+	if *mode == "installed-native" {
+		s.require(*fixturePackage == stage9FixturePackage, "installed-native fixture package must be %s", stage9FixturePackage)
+		s.require(os.Getuid() >= 10000 && os.Geteuid() >= 10000 && os.Getuid() == os.Geteuid(), "installed-native requires ordinary app uid/euid: %d/%d", os.Getuid(), os.Geteuid())
+		s.installedNativeGate()
+	} else {
+		s.require(*newImage != "" && *legacyImage != "" && *legacyHash != "" && *newHash != *legacyHash, "distinct new and legacy image identities are required")
+		s.selectedGate()
+		s.cli()
+		s.runtime()
+		s.semanticRuntime()
+		s.tunPermission()
+	}
 	http.DefaultTransport.(*http.Transport).CloseIdleConnections()
-	status = 0
 	s.note("PASS", record{"allOwnedCoreProcessesReaped": true, "standaloneOnly": true})
+	status = 0
 }

@@ -1,0 +1,5 @@
+# Keep local qualification receipts and packaging output out of source control.
+/attempts/
+*.apk
+*.apk.idsig
+__pycache__/
