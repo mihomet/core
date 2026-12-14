@@ -32,6 +32,29 @@ cache while another resolver is still being cleared. No globally empty instant
 is promised. Serialize configuration replacement with this operation. If a
 reload is required, finish it before flushing the published resolver tree.
 
+## Changing the physical network
+
+For a network change, send exactly one `X-Mihomet-Network-Change: 1` header
+on the authenticated DNS flush. The core clears DNS, resets the active named
+Xray observatories in the published provider map, then replies with `204` and
+`X-Mihomet-Network-Change: 1`. The acknowledgement also applies to an empty
+map. An absent, duplicated or unrecognized value requests only a DNS flush.
+Older controllers may return `204` without acknowledging the extra operation.
+
+The reset clears basic and burst history. It cancels outstanding measurements
+and starts fresh probes as request slots become available. Until a fresh
+measurement is eligible, the configured fallback applies. A late response
+cannot populate the new history. Cancellation does not wait for network I/O.
+The existing observers keep their subjects, shared leases and request limits.
+This does not affect native bounded-burst or ordinary URL tests.
+
+The client then calls `DELETE /connections` if the same network event and
+controller are still active. Deleting connections by itself leaves the
+observation history intact. A repeated network reset starts a new generation,
+so avoid sending it for each update of unchanged capabilities. A simultaneous
+configuration reload can replace the published providers. Serialize reloads
+with resets if the new configuration must receive that specific reset.
+
 ## Limits
 
 The endpoint does not refresh the OS nameserver list, flush OS or upstream
@@ -47,6 +70,7 @@ with Go 1.26.12). The controller tests call the actual router with in-memory
 HTTP requests and a controlled UDP server on loopback.
 
 ```sh
+go test -mod=readonly -p 2 -race -count=5 -run 'NetworkChange' ./adapter/provider ./hub/route
 go test -mod=readonly -p 2 -count=1 -run '^TestDNSFlush' ./dns ./hub/route
 go test -mod=readonly -p 2 -tags with_gvisor -count=1 -run '^TestDNSFlush' ./dns ./hub/route
 go test -mod=readonly -p 2 -race -count=5 -run '^TestDNSFlush' ./dns ./hub/route

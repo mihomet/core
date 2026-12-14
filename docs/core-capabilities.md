@@ -1,8 +1,12 @@
 # Executable capability contract, schema 1
 
-Stage 4 adds discovery for the actual Mihomet executable selected by a future
-client. This is a native core contract, not a claim of exact/lossless imported
-Xray support. Application integration, app pin, release and Android/device work
+For the [current integration](xray-runtime-compatibility-plan.md), Android and
+Linux report five revision-1 IDs. The initial two, finite observatories,
+scoped subjects and Android UID matching are documented in order below.
+The example reports and test matrices are specific to their named stages.
+
+Stage 4 introduced discovery for the executable selected by the client.
+Each contract covers a defined subset of Xray behavior. Application integration, app pin, release and Android/device work
 are separate gates. Accepted parent: `84085003dfbec903e0b5f275aa49233cb7b0f06d`;
 its 289,580-byte canonical patch remains an exact prefix (SHA-256
 `a4c7cce005ba1c297486ae7ccf50a1c4e46e8cc9844b1041e5f6615996748083`).
@@ -148,7 +152,7 @@ retain upstream behavior and are not claimed to be universally redacted.
 Full authenticated `PUT /configs` returns 400 on unsupported requirements
 before replacing live state; an earlier valid controller remains available.
 
-## Mandatory future client preflight
+## Mandatory client preflight
 
 The pinned old core ignores unknown top-level YAML, including this marker.
 An old executable can accept a profile requiring an unavailable capability;
@@ -338,7 +342,7 @@ bundle's commit/result records; its source is identified here by exact patch
 and executable hashes rather than a circular self-referential commit hash.
 
 
-## Remaining work
+## Work remaining at stage 4
 
 The next client stage still needs actual bundled/root-updated selection,
 replacement-safe preflight and localized failure handling; no client code was
@@ -382,8 +386,8 @@ The Linux executable harness now holds an executable file descriptor through
 discovery/launch and checks the launched `/proc/PID/exe` image after replacing
 its pathname. Held-fd launch retains the new contract while ordinary path launch
 sees the replacement. This is host test evidence for identity handling; actual
-Android bundled/root-updated installation and preflight remain unimplemented
-client gates. Final graph-followup source/build/evidence binding passes: the
+Android bundled/root-updated installation and preflight were separate
+client work at stage 5. Final graph-followup source/build/evidence binding passes: the
 freshly built binary executes all 30 matrix rows and controller/reload checks. Exact final
 patch/binary hashes, commands and limits are recorded in the measurement
 record; earlier stage-4/checkpoint matrices above remain historical evidence.

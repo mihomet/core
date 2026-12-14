@@ -1,20 +1,21 @@
 # mihomet core
 
-Patched [mihomo](https://github.com/MetaCubeX/mihomo) builds for
-[Mihomet](https://github.com/mihomet/mihomet) — the Android client in this
-organization.
+Mihomet maintains a downstream fork of [mihomo](https://github.com/MetaCubeX/mihomo)
+for the [Android client](https://github.com/mihomet/mihomet). The build applies
+one versioned patch to a pinned upstream checkout. See the [compatibility
+plan](docs/xray-runtime-compatibility-plan.md) for the local feature set and
+which revisions have been tested.
 
 ## Why this exists
 
 Stock mihomo Android binaries fail to start their TUN listener without root:
 the sing-tun Android integration reads `/data/system/packages.xml`, which is
 unreadable to non-root apps ("Start TUN listening error: build android rules:
-read packages list: ... permission denied"). Mihomet handles per-app routing
-at the Android `VpnService.Builder` layer instead, so this repository ships
-cores with a narrow TUN patch: when no `include-package`/`exclude-package` filters
-are configured and the package list cannot be read, TUN setup proceeds without
-the android rules. With root (or when filters ARE configured) the stock
-behavior is preserved.
+read packages list: ... permission denied"). Mihomet uses
+`VpnService.Builder` to select which apps enter the VPN. When the package
+list is unreadable and both `include-package` and `exclude-package` are
+empty, the fork can start TUN without the package rules. Explicit package
+filters retain the upstream behavior.
 
 The patch also starts the controller only after the initial configuration has
 been applied, including its proxy map, listeners and providers. Older Mihomet
@@ -25,14 +26,21 @@ initialization can therefore delay initial controller availability; logs remain
 available through the core process output. API-driven config reloads retain
 the upstream execution path.
 
+Within the tunnel, [UID rules](docs/android-uid-routing.md) can route apps to
+different exits. The fork also supports native `least-load` with finite
+[Xray observatories](docs/xray-observer-compatibility.md). [Scoped subjects](docs/core-scoped-subjects.md)
+keep costs and selectors tied to original outbound tags when the client
+renames servers for display. Clients should check [executable capabilities](docs/core-capabilities.md)
+before using these features.
+
 The candidate patch also adds optional Xray-compatible REALITY ML-DSA-65 server
 verification through `reality-opts.mldsa65-verify`. When configured, the
 signature in the first certificate extension is checked against the authenticated
 ClientHello/ServerHello transcript. A missing or invalid signature cannot mark
 the connection as authenticated, and the option requires the existing X25519
-`public-key`. Omitting the option preserves current behavior. This is not yet a
-released capability and must remain gated in Mihomet's converter until both
-bundled and root-updatable cores advertise support.
+`public-key`. Omitting the option preserves current behavior. For profiles that require
+verification, check support on the exact bundled or root-updated executable
+that will run them.
 
 The core's own URI converter also preserves `pqv` and XHTTP download
 `realitySettings.mldsa65Verify`. Invalid XHTTP `extra` JSON, malformed
@@ -50,10 +58,10 @@ Patch idea credited to [Tropa](https://github.com/nvsbunny/tropa)
 
 ## Layout
 
-- `core-patch/mihomo-android-nonroot.patch` — Android non-root TUN, controller readiness, and candidate REALITY ML-DSA-65 verification patch (GPL-3.0)
+- `core-patch/mihomo-android-nonroot.patch` — downstream source changes and Go regression tests (GPL-3.0)
 - `core-build/reality-interop/` and `test-reality-interop.sh` — loopback handshake tests with independently built Mihomo/Go 1.26 and Xray/Go 1.27 processes
 - `docs/xray-runtime-compatibility-plan.md` — compatibility roadmap and current verification checkpoint
-- `docs/least-load-compatibility-plan.md` — reviewed balancer semantics and measurement/lifecycle gates for the next stage
+- `docs/least-load-compatibility-plan.md` — balancer semantics, measurements and lifecycle tests
 - `core-build/build-core.sh` — reproducible build: clones mihomo at the pinned
   tag, applies the patch, cross-compiles for arm64-v8a / armeabi-v7a / x86_64
   via the Android NDK (targeting android-26 — Mihomet's minSdk), prints sha256

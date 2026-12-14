@@ -22968,3 +22968,901 @@ index 0000000000000000000000000000000000000000..71cadc1f4314343fc71ae073c18812d6
 +		}
 +	}
 +}
+diff --git a/adapter/provider/xray_network_change_test.go b/adapter/provider/xray_network_change_test.go
+new file mode 100644
+--- /dev/null
++++ b/adapter/provider/xray_network_change_test.go
+@@ -0,0 +1,288 @@
++package provider
++
++import (
++	"context"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++// A canceled transport can still return a successful RTT. Hold its return until
++// after reset (and for burst, until a fresh result has already been published).
++func TestXrayNetworkChangeLateCompletion(t *testing.T) {
++	for _, mode := range []string{XrayBasic, XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			leaf := scopedLeaf("runtime")
++			policy := scopedPolicy(mode, "scope", XraySubject{Tag: "original/one", Proxy: leaf.Name()})
++			src, err := NewCompatibleProvider("source", []C.Proxy{leaf}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer src.Close()
++			sources := []P.ProxyProvider{src}
++			reg, err := NewXrayObservatoryRegistry(map[string]XrayObserverPolicy{"named": policy}, nil, sources, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer reg.Close()
++			if err = reg.ValidateGraph(nil, sources); err != nil {
++				t.Fatal(err)
++			}
++			owner := reg.observers["named"]
++			clock, calls := scopedClock(owner)
++			providers := reg.Providers()
++			providers["alias"] = reg.Providers()[XrayProviderPrefix+"named"]
++			providers["source"] = src
++			a, _ := reg.Acquire("named")
++			defer a.Close()
++			b, _ := reg.Acquire("named")
++			defer b.Close()
++			before, _ := a.Snapshot()
++			ResetXrayObservatories(providers)
++			inactive, _ := a.Snapshot()
++			if before[0].Generation != inactive[0].Generation {
++				t.Fatal("inactive observer started")
++			}
++			first := make(chan context.Context, 1)
++			release := make(chan struct{})
++			resume := sync.OnceFunc(func() { close(release) })
++			defer resume()
++			measure := owner.hc.xray.measure
++			var seen atomic.Bool
++			owner.hc.xray.measure = func(ctx context.Context, m XrayMeasurement, p C.Proxy) (time.Duration, error) {
++				if !seen.Swap(true) {
++					first <- ctx
++					<-release
++					return 99 * time.Millisecond, nil
++				}
++				return measure(ctx, m, p)
++			}
++			if err = owner.Activate(); err != nil {
++				t.Fatal(err)
++			}
++			var ctx context.Context
++			select {
++			case ctx = <-first:
++			case <-time.After(time.Second):
++				t.Fatal("no first probe")
++			}
++			// Advance an excluded publication too. Losing its revision blocks the graph.
++			src.setProxies([]C.Proxy{leaf, scopedLeaf("other")})
++			if ctx.Err() != nil {
++				t.Fatal("unrelated publication canceled measurement")
++			}
++			done := make(chan struct{})
++			go func() { ResetXrayObservatories(providers); close(done) }()
++			select {
++			case <-done:
++			case <-time.After(time.Second):
++				t.Fatal("reset waited for old worker")
++			}
++			got, err := b.Snapshot()
++			if ctx.Err() == nil || err != nil || len(got) != 1 || got[0].Generation != before[0].Generation+1 || got[0].Proxy != leaf || got[0].SubjectScope != "scope" || got[0].SemanticTag() != "original/one" || got[0].Alive {
++				t.Fatalf("bad reset: %+v %v", got, err)
++			}
++			// Serial basic has one slot, still owned until return.
++			if mode == XrayBasic {
++				resume()
++			}
++			fresh := xrayNext(t, calls)
++			if fresh.proxy != leaf || fresh.ctx.Err() != nil {
++				t.Fatal("lost selected adapter")
++			}
++			got, err = a.Snapshot()
++			if err != nil || got[0].Alive || got[0].Statistics.All != 0 {
++				t.Fatal("stale history", got, err)
++			}
++			fresh.release <- true
++			waitHealth(t, clock, func() bool { snap, err := a.Snapshot(); return err == nil && snap[0].Alive })
++			resume()
++			xrayIdle(t, owner, clock)
++			got, err = b.Snapshot()
++			if err != nil || got[0].DelayMillis != 12 || mode == XrayBurst && got[0].Statistics.All != 1 || len(calls) != 0 {
++				t.Fatal("late sample or duplicate loop", got, err)
++			}
++			next := scopedLeaf(leaf.Name())
++			src.setProxies([]C.Proxy{next})
++			call := xrayNext(t, calls)
++			if call.proxy != next {
++				t.Fatal("retained replaced adapter")
++			}
++			if err = reg.Close(); err != nil {
++				t.Fatal(err)
++			}
++			ResetXrayObservatories(providers)
++			clock.Advance(time.Hour)
++			if call.ctx.Err() == nil || clock.ActiveTimers() != 0 || len(calls) != 0 {
++				t.Fatal("retired observer restarted")
++			}
++		})
++	}
++}
++
++func TestXrayNetworkChangeDuringRefreshAndClose(t *testing.T) {
++	leaf := scopedLeaf("initial")
++	src, err := NewCompatibleProvider("source", []C.Proxy{leaf}, NewHealthCheck(nil, "", 5000, 0, false, nil))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer src.Close()
++	policy := XrayObserverPolicy{Measurement: XrayMeasurement{Mode: XrayBasic, URL: "http://127.0.0.1:1"}, SubjectSelector: []string{""}, MaxNodes: 1}
++	reg, err := NewXrayObservatoryRegistry(map[string]XrayObserverPolicy{"one": policy, "two": policy}, nil, []P.ProxyProvider{src}, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer reg.Close()
++	if err = reg.ValidateGraph(nil, []P.ProxyProvider{src}); err != nil {
++		t.Fatal(err)
++	}
++	ps := reg.Providers()
++	held := make(chan struct{})
++	release := sync.OnceFunc(func() { close(held) })
++	started := make(chan context.Context, 2)
++	fresh := make(chan C.Proxy, 2)
++	for name, o := range reg.observers {
++		lease, err := reg.Acquire(name)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer lease.Close()
++		o.hc.xray.measure = func(ctx context.Context, _ XrayMeasurement, p C.Proxy) (time.Duration, error) {
++			if p == leaf {
++				started <- ctx
++				<-held
++				return time.Second, nil
++			}
++			select {
++			case fresh <- p:
++			default:
++			}
++			<-ctx.Done()
++			return 0, ctx.Err()
++		}
++		if err = o.Activate(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	defer release()
++	wait := func(done <-chan struct{}) {
++		t.Helper()
++		select {
++		case <-done:
++		case <-time.After(2 * time.Second):
++			t.Fatal("lifecycle stalled")
++		}
++	}
++	a, b := <-started, <-started
++	next := scopedLeaf("next")
++	updated := make(chan struct{})
++	go func() { src.setProxies([]C.Proxy{next}); close(updated) }()
++	select {
++	case <-a.Done():
++	case <-b.Done():
++	case <-time.After(time.Second):
++		t.Fatal("refresh did not begin")
++	}
++	reset := make(chan struct{})
++	go func() { ResetXrayObservatories(ps); close(reset) }()
++	wait(reset)
++	wait(a.Done())
++	wait(b.Done())
++	release()
++	wait(updated)
++	for range 2 {
++		select {
++		case p := <-fresh:
++			if p != next {
++				t.Fatal("old adapter")
++			}
++		case <-time.After(time.Second):
++			t.Fatal("no recovery")
++		}
++	}
++	var wg sync.WaitGroup
++	wg.Add(3)
++	start := make(chan struct{})
++	go func() {
++		defer wg.Done()
++		<-start
++		for range 50 {
++			ResetXrayObservatories(ps)
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		<-start
++		for range 30 {
++			src.setProxies([]C.Proxy{scopedLeaf("next")})
++		}
++	}()
++	go func() { defer wg.Done(); <-start; _ = reg.Close() }()
++	close(start)
++	done := make(chan struct{})
++	go func() { wg.Wait(); close(done) }()
++	wait(done)
++	for _, p := range ps {
++		if p.Count() != 0 || p.Initial() == nil {
++			t.Fatal("observer survived close")
++		}
++	}
++}
++
++// Even a transport that ignores cancellation must not multiply the reservation.
++func TestXrayNetworkChangeSaturation(t *testing.T) {
++	for _, mode := range []string{XrayBasic, XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			owner, lease, clock, calls := newXrayTest(t, mode, []C.Proxy{scopedLeaf("one")})
++			hc := owner.hc
++			held := make(chan struct{})
++			defer close(held)
++			hc.xray.measure = func(ctx context.Context, _ XrayMeasurement, p C.Proxy) (time.Duration, error) {
++				call := xrayCall{proxy: p, ctx: ctx, release: make(chan bool, 1)}
++				calls <- call
++				select {
++				case <-call.release:
++				case <-held:
++				}
++				return time.Millisecond, nil
++			}
++			if err := owner.Activate(); err != nil {
++				t.Fatal(err)
++			}
++			limit := xrayRequestReservation(hc.xray.policy)
++			var retired []xrayCall
++			for range limit {
++				c := xrayNext(t, calls)
++				retired = append(retired, c)
++				owner.resetNetwork()
++				if c.ctx.Err() == nil {
++					t.Fatal("uncanceled probe")
++				}
++			}
++			for range 10 {
++				owner.resetNetwork()
++			}
++			hc.mu.Lock()
++			n, err := hc.xray.stream.inflight, hc.xray.err
++			hc.mu.Unlock()
++			if n != limit || err != nil || len(calls) != 0 {
++				t.Fatal("exceeded reservation", n, limit, err)
++			}
++			retired[0].release <- true
++			fresh := xrayNext(t, calls)
++			for _, c := range retired[1:] {
++				c.release <- true
++			}
++			fresh.release <- true
++			xrayIdle(t, owner, clock)
++			got, err := lease.Snapshot()
++			if err != nil || len(got) != 1 || !got[0].Alive || mode == XrayBurst && got[0].Statistics.All != 1 || len(calls) != 0 {
++				t.Fatal("failed to recover with a single fresh sample", got, err)
++			}
++		})
++	}
++}
+diff --git a/adapter/provider/xray_registry.go b/adapter/provider/xray_registry.go
+--- a/adapter/provider/xray_registry.go
++++ b/adapter/provider/xray_registry.go
+@@ -132,6 +132,18 @@
+ 	return json.Marshal(providerForApi{Name: p.Name(), Type: p.Type().String(), VehicleType: p.VehicleType().String(), Proxies: proxies})
+ }
+ 
++// ResetXrayObservatories visits only named observers in the published config.
++// Leases and alternate wrappers may refer to the same owner.
++func ResetXrayObservatories(providers map[string]P.ProxyProvider) {
++	seen := make(map[*XrayObservatory]bool)
++	for _, p := range providers {
++		if named, ok := p.(*xrayObservationProvider); ok && !seen[named.observer] {
++			seen[named.observer] = true
++			named.observer.resetNetwork()
++		}
++	}
++}
++
+ // SampleSlots is the immutable maximum reserved across all declared observers.
+ func (r *XrayObservatoryRegistry) SampleSlots() int { return r.sampleSlots }
+ func (r *XrayObservatoryRegistry) ReleaseOnRetirement(release func()) error {
+diff --git a/adapter/provider/xray_schedule.go b/adapter/provider/xray_schedule.go
+--- a/adapter/provider/xray_schedule.go
++++ b/adapter/provider/xray_schedule.go
+@@ -33,6 +33,7 @@
+ 	nextRound    time.Time
+ 	round        uint64
+ 	inflight     int
++	draining     int // Canceled probes still occupy their original request slots.
+ 	basicRunning int
+ 	basicIndex   int
+ 	basicWake    time.Time
+@@ -85,6 +86,41 @@
+ 	}
+ }
+ 
++// Rotate only the measurement context. Keep the membership, publication vector,
++// storage and join group so refresh/close still own every outstanding request.
++func (o *XrayObservatory) resetNetwork() {
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	if o.closed || !o.active {
++		return
++	}
++	hc := o.hc
++	hc.mu.Lock()
++	defer hc.mu.Unlock()
++	s := hc.xray.stream
++	// A refresh that already canceled this stream owns its replacement.
++	if hc.closed || s.ctx.Err() != nil {
++		return
++	}
++	s.cancel()
++	s.ctx, s.cancel = context.WithCancel(hc.ctx)
++	hc.generation++
++	s.generation = hc.generation
++	s.draining = s.inflight
++	s.basicRunning, s.basicIndex, s.round = 0, 0, 0
++	s.events = nil
++	s.basicWake = hc.clock.Now()
++	s.nextRound = s.basicWake
++	for i := range s.nodes {
++		n := &s.nodes[i]
++		n.alive, n.delay = false, 99999999
++		clear(n.window.samples)
++		n.window.count, n.window.next = 0, 0
++	}
++	hc.stopTimerLocked()
++	hc.notify()
++}
++
+ func (hc *HealthCheck) scheduleXray(now time.Time, deadline *time.Time) {
+ 	state := hc.xray
+ 	if state == nil || state.err != nil || state.stream.ctx.Err() != nil {
+@@ -105,6 +141,15 @@
+ 		if len(stream.nodes) == 0 {
+ 			stream.basicWake = now.Add(p.Interval)
+ 			setHealthDeadline(deadline, stream.basicWake)
++			return
++		}
++		// Start a full batch as soon as its reservation is available. Completing
++		// workers wake this same scheduler, even after repeated network changes.
++		needed := 1
++		if p.EnableConcurrency {
++			needed = len(stream.nodes)
++		}
++		if stream.draining+needed > xrayRequestReservation(p) {
+ 			return
+ 		}
+ 		if p.EnableConcurrency {
+@@ -141,6 +186,10 @@
+ 		}
+ 	}
+ 	for len(stream.events) > 0 && !stream.events[0].at.After(now) {
++		if stream.draining > 0 && stream.inflight >= xrayRequestReservation(p) {
++			setHealthDeadline(deadline, stream.nextRound)
++			return
++		}
+ 		event := stream.events[0]
+ 		stream.events = stream.events[1:]
+ 		hc.launchXray(state, stream, event.node, stream.round, event.warm)
+@@ -164,7 +213,7 @@
+ 	if state.policy.Measurement.Mode == XrayBasic {
+ 		stream.basicRunning++
+ 	}
+-	node := stream.nodes[index]
++	proxy, ctx := stream.nodes[index].proxy, stream.ctx
+ 	hc.wg.Add(1)
+ 	stream.wg.Add(1)
+ 	go func() {
+@@ -172,10 +221,9 @@
+ 		defer stream.wg.Done()
+ 		// Client.Timeout starts at Do, as in Xray; construction/header work is
+ 		// outside that deadline. The owned transport separately bounds/joins dials.
+-		ctx := stream.ctx
+-		rtt, err := state.measure(ctx, state.policy.Measurement, node.proxy)
++		rtt, err := state.measure(ctx, state.policy.Measurement, proxy)
+ 		networkGood := true
+-		if err != nil && stream.ctx.Err() == nil && state.policy.Connectivity != "" {
++		if err != nil && ctx.Err() == nil && state.policy.Connectivity != "" {
+ 			connectivity := state.policy.Measurement
+ 			connectivity.URL = state.policy.Connectivity
+ 			_, connectErr := state.connectivity(ctx, connectivity, state.route)
+@@ -183,6 +231,12 @@
+ 		}
+ 		hc.mu.Lock()
+ 		stream.inflight--
++		if ctx != stream.ctx {
++			stream.draining--
++			hc.mu.Unlock()
++			hc.notify()
++			return
++		}
+ 		if state.policy.Measurement.Mode == XrayBasic {
+ 			stream.basicRunning--
+ 			if stream.basicRunning == 0 {
+diff --git a/component/resolver/resolver.go b/component/resolver/resolver.go
+--- a/component/resolver/resolver.go
++++ b/component/resolver/resolver.go
+@@ -5,6 +5,7 @@
+ 	"errors"
+ 	"fmt"
+ 	"net/netip"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/utils"
+@@ -230,11 +231,23 @@
+ 	return ResolveECHWithResolver(ctx, host, DefaultResolver)
+ }
+ 
++// Pair cache flush with executor reload without holding the config lock across I/O.
++var defaultResolverMu sync.Mutex
++
++func SetDefaultResolver(r Resolver) {
++	defaultResolverMu.Lock()
++	DefaultResolver = r
++	defaultResolverMu.Unlock()
++}
++
+ // ClearCache returns only after both resolver trees have retired their old queries.
+ func ClearCache() {
+ 	SystemResolver.ClearCache()
+-	if DefaultResolver != nil {
+-		DefaultResolver.ClearCache()
++	defaultResolverMu.Lock()
++	current := DefaultResolver
++	defaultResolverMu.Unlock()
++	if current != nil {
++		current.ClearCache()
+ 	}
+ }
+ 
+diff --git a/hub/executor/executor.go b/hub/executor/executor.go
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -237,7 +237,7 @@
+ 
+ func updateDNS(c *config.DNS, generalIPv6 bool) {
+ 	if !c.Enable {
+-		resolver.DefaultResolver = nil
++		resolver.SetDefaultResolver(nil)
+ 		resolver.DefaultHostMapper = nil
+ 		resolver.DefaultService = nil
+ 		resolver.ProxyServerHostResolver = nil
+@@ -281,7 +281,7 @@
+ 
+ 	s := dns.NewService(r, m)
+ 
+-	resolver.DefaultResolver = r
++	resolver.SetDefaultResolver(r)
+ 	resolver.DefaultHostMapper = m
+ 	resolver.DefaultService = s
+ 	resolver.UseSystemHosts = c.UseSystemHosts
+diff --git a/hub/route/cache.go b/hub/route/cache.go
+--- a/hub/route/cache.go
++++ b/hub/route/cache.go
+@@ -1,7 +1,9 @@
+ package route
+ 
+ import (
++	"github.com/metacubex/mihomo/adapter/provider"
+ 	"github.com/metacubex/mihomo/component/resolver"
++	"github.com/metacubex/mihomo/tunnel"
+ 
+ 	"github.com/metacubex/chi"
+ 	"github.com/metacubex/chi/render"
+@@ -27,5 +29,10 @@
+ 
+ func flushDnsCache(w http.ResponseWriter, r *http.Request) {
+ 	resolver.ClearCache()
++	const header = "X-Mihomet-Network-Change"
++	if values := r.Header.Values(header); len(values) == 1 && values[0] == "1" {
++		provider.ResetXrayObservatories(tunnel.Providers())
++		w.Header().Set(header, "1")
++	}
+ 	render.NoContent(w, r)
+ }
+diff --git a/hub/route/network_change_reload_test.go b/hub/route/network_change_reload_test.go
+new file mode 100644
+--- /dev/null
++++ b/hub/route/network_change_reload_test.go
+@@ -0,0 +1,124 @@
++package route
++
++import (
++	"net/http"
++	stdtest "net/http/httptest"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http/httptest"
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/adapter/provider"
++	"github.com/metacubex/mihomo/component/resolver"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/tunnel"
++)
++
++type networkChangeResolver struct {
++	resolver.Resolver
++	clears      atomic.Int32
++	beforeClear func()
++}
++
++func (r *networkChangeResolver) ClearCache() {
++	r.clears.Add(1)
++	if r.beforeClear != nil {
++		r.beforeClear()
++	}
++}
++
++func TestNetworkChangeReload(t *testing.T) {
++	h := router(false, "test", "", Cors{})
++	post := func(token string, header string) int {
++		req := httptest.NewRequest("POST", "/cache/dns/flush", nil)
++		req.Header.Set("Authorization", "Bearer "+token)
++		req.Header.Set(changeHeader, header)
++		w := httptest.NewRecorder()
++		h.ServeHTTP(w, req)
++		if (w.Header().Get(changeHeader) == "1") != (token == "test" && header == "1") {
++			t.Error("wrong acknowledgement")
++		}
++		return w.Code
++	}
++	old := resolver.DefaultResolver
++	defer resolver.SetDefaultResolver(old)
++	endpoint := stdtest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
++	defer endpoint.Close()
++	defer tunnel.UpdateProxies(nil, nil)
++	node := adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "edge"}))
++	publish := func(nodes ...C.Proxy) *provider.XrayObservationLease {
++		reg, err := provider.NewXrayObservatoryRegistry(map[string]provider.XrayObserverPolicy{"same-name": {Measurement: provider.XrayMeasurement{Mode: provider.XrayBasic, URL: endpoint.URL}, SubjectSelector: []string{"edge"}}}, nodes, nil, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		lease, err := reg.Acquire("same-name")
++		if err != nil {
++			t.Fatal(err)
++		}
++		owners := reg.Providers()
++		tunnel.UpdateProxies(nil, owners)
++		for _, p := range owners {
++			if err = p.Initial(); err != nil {
++				t.Fatal(err)
++			}
++		}
++		return lease
++	}
++	r := &networkChangeResolver{}
++	resolver.SetDefaultResolver(r)
++	if post("bad", "1") != 401 || r.clears.Load() != 0 || post("test", "unknown") != 204 || r.clears.Load() != 1 {
++		t.Fatal("DNS authorization or legacy flush")
++	}
++	first := publish(node)
++	defer first.Close()
++	start := make(chan struct{})
++	resume := make(chan struct{})
++	r.beforeClear = func() { close(start); <-resume }
++	done := make(chan int, 1)
++	go func() { done <- post("test", "1") }()
++	<-start
++	second := publish(node)
++	before, err := second.Snapshot()
++	defer second.Close()
++	close(resume)
++	select {
++	case code := <-done:
++		if code != 204 {
++			t.Fatal(code)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("blocked reload")
++	}
++	after, afterErr := second.Snapshot()
++	if err != nil || afterErr != nil || len(before) != 1 || len(after) != 1 || after[0].Generation != before[0].Generation+1 {
++		t.Fatalf("reset did not use post-DNS provider: %v %v %v %v", before, after, err, afterErr)
++	}
++	if _, err := first.Snapshot(); err == nil {
++		t.Fatal("old lease survived reload")
++	}
++	r.beforeClear = nil
++	var wg sync.WaitGroup
++	wg.Add(2)
++	for range 2 {
++		go func() {
++			defer wg.Done()
++			for range 60 {
++				if post("test", "1") != 204 {
++					t.Error("flush")
++				}
++			}
++		}()
++	}
++	for i := range 30 {
++		resolver.SetDefaultResolver(&networkChangeResolver{})
++		lease := publish()
++		if i%2 == 0 {
++			tunnel.UpdateProxies(nil, nil)
++		}
++		_ = lease.Close()
++	}
++	wg.Wait()
++}
+diff --git a/hub/route/network_change_test.go b/hub/route/network_change_test.go
+new file mode 100644
+--- /dev/null
++++ b/hub/route/network_change_test.go
+@@ -0,0 +1,209 @@
++package route
++
++import (
++	"context"
++	"io"
++	"net"
++	stdhttp "net/http"
++	stdtest "net/http/httptest"
++	"slices"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http/httptest"
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/adapter/outboundgroup"
++	"github.com/metacubex/mihomo/adapter/provider"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++	"github.com/metacubex/mihomo/tunnel"
++)
++
++const changeHeader = "X-Mihomet-Network-Change"
++
++func TestNetworkChangeController(t *testing.T) {
++	ctrl := httptest.NewServer(router(false, "local-test", "", Cors{}))
++	defer ctrl.Close()
++	client := &stdhttp.Client{Transport: &stdhttp.Transport{}, Timeout: 2 * time.Second}
++	defer client.CloseIdleConnections()
++	flush := func(t *testing.T, token string, values ...string) bool {
++		t.Helper()
++		req, err := stdhttp.NewRequest("POST", ctrl.URL+"/cache/dns/flush", nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		req.Header.Set("Authorization", "Bearer "+token)
++		for _, v := range values {
++			req.Header.Add(changeHeader, v)
++		}
++		start := time.Now()
++		resp, err := client.Do(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer resp.Body.Close()
++		ack := resp.Header.Values(changeHeader)
++		authorized := token == "local-test"
++		if (!authorized && resp.StatusCode != 401) || (authorized && resp.StatusCode != 204) {
++			t.Fatal(resp.Status)
++		}
++		if !authorized || !slices.Equal(values, []string{"1"}) {
++			if len(ack) != 0 {
++				t.Fatal("unexpected acknowledgement", ack)
++			}
++			return false
++		}
++		t.Logf("POST status=%d ack=%q elapsed=%v", resp.StatusCode, ack, time.Since(start))
++		return slices.Equal(ack, []string{"1"})
++	}
++	if !flush(t, "local-test", "1") {
++		t.Error("no acknowledgement without observers")
++	}
++	for _, mode := range []string{provider.XrayBasic, provider.XrayBurst} {
++		t.Run(mode, func(t *testing.T) {
++			type probe struct {
++				release  chan struct{}
++				canceled <-chan struct{}
++			}
++			started := make(chan probe, 16)
++			endpoint := stdtest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
++				p := probe{make(chan struct{}), r.Context().Done()}
++				started <- p
++				select {
++				case <-p.release:
++					w.WriteHeader(204)
++				case <-p.canceled:
++				}
++			}))
++			defer endpoint.Close()
++			next := func() probe {
++				t.Helper()
++				select {
++				case p := <-started:
++					return p
++				case <-time.After(2 * time.Second):
++					t.Fatal("missing HTTP probe")
++					return probe{}
++				}
++			}
++			leaf := adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "edge"}))
++			fallback := adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "standby"}))
++			policy := provider.XrayObserverPolicy{Measurement: provider.XrayMeasurement{Mode: mode, URL: endpoint.URL}, SubjectSelector: []string{"edge"}, MaxNodes: 1, Interval: time.Hour}
++			if mode == provider.XrayBurst {
++				policy.Sampling = 1
++			}
++			registry, err := provider.NewXrayObservatoryRegistry(map[string]provider.XrayObserverPolicy{"shared": policy}, []C.Proxy{leaf}, nil, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer registry.Close()
++			budget := outboundgroup.NewLeastLoadBudget()
++			if err = budget.BindXrayObservatories(registry); err != nil {
++				t.Fatal(err)
++			}
++			group, err := outboundgroup.ParseProxyGroup(map[string]any{"name": "choice", "type": "load-balance", "strategy": "least-load", "fallback": "standby", "least-load": map[string]any{"observatory": "shared", "selector": []string{"edge"}}}, map[string]C.Proxy{"standby": fallback}, map[string]P.ProxyProvider{}, nil, nil, budget)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer group.Close()
++			owners := registry.Providers()
++			tunnel.UpdateProxies(map[string]C.Proxy{"choice": adapter.NewProxy(group)}, owners)
++			defer tunnel.UpdateProxies(nil, nil)
++			for _, p := range owners {
++				if err = p.Initial(); err != nil {
++					t.Fatal(err)
++				}
++			}
++			dst, err := net.Listen("tcp4", "127.0.0.1:0")
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer dst.Close()
++			dial := func(label string, want C.Proxy) {
++				t.Helper()
++				m := &C.Metadata{NetWork: C.TCP}
++				if err := m.SetRemoteAddress(dst.Addr().String()); err != nil {
++					t.Fatal(err)
++				}
++				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++				defer cancel()
++				c, err := group.DialContext(ctx, m)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer c.Close()
++				deadline := time.Now().Add(time.Second)
++				dst.(*net.TCPListener).SetDeadline(deadline)
++				peer, err := dst.Accept()
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer peer.Close()
++				peer.SetDeadline(deadline)
++				c.SetDeadline(deadline)
++				if _, err = c.Write([]byte(label)); err != nil {
++					t.Fatal(err)
++				}
++				buf := make([]byte, len(label))
++				if _, err = io.ReadFull(peer, buf); err != nil || string(buf) != label {
++					t.Fatal(err, string(buf))
++				}
++				t.Logf("TCP %s chain=%q", label, []string(c.Chains()))
++				if !slices.Equal(c.Chains(), C.Chain{want.Name(), "choice"}) {
++					t.Errorf("%s wanted %s", label, want.Name())
++				}
++			}
++			publish := func(p probe) {
++				t.Helper()
++				close(p.release)
++				deadline := time.Now().Add(time.Second)
++				for group.Unwrap(nil, true) != leaf {
++					if time.Now().After(deadline) {
++						t.Fatal("no successful observation")
++					}
++					time.Sleep(time.Millisecond)
++				}
++			}
++			publish(next())
++			dial("before", leaf)
++			flush(t, "wrong", "1")
++			flush(t, "local-test")
++			flush(t, "local-test", "0")
++			flush(t, "local-test", "1, 1")
++			flush(t, "local-test", "1", "1")
++			flush(t, "local-test", "1", "2")
++			req, _ := stdhttp.NewRequest("DELETE", ctrl.URL+"/connections", nil)
++			req.Header.Set("Authorization", "Bearer local-test")
++			req.Header.Set(changeHeader, "1")
++			res, err := client.Do(req)
++			if err != nil {
++				t.Fatal(err)
++			}
++			res.Body.Close()
++			if res.StatusCode != 204 || len(res.Header.Values(changeHeader)) != 0 {
++				t.Fatal("DELETE changed")
++			}
++			dial("legacy", leaf)
++			ok := flush(t, "local-test", "1")
++			dial("history-cleared", fallback)
++			if !ok {
++				t.Fatal("no acknowledgement")
++			}
++			held := next()
++			if !flush(t, "local-test", "1") {
++				t.Fatal("no repeated acknowledgement")
++			}
++			select {
++			case <-held.canceled:
++			case <-time.After(time.Second):
++				t.Fatal("HTTP request not canceled")
++			}
++			fresh := next()
++			close(held.release)
++			dial("old-canceled", fallback)
++			publish(fresh)
++			dial("fresh", leaf)
++		})
++	}
++}
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -49,7 +49,7 @@
+ 	proxies   = make(map[string]C.Proxy)
+ 	// Getter snapshots also serve dialer-proxy lookups inside routing read locks.
+ 	publishedProxies = atomic.NewTypedValue(proxies)
+-	providers        map[string]P.ProxyProvider
++	providers        atomic.TypedValue[map[string]P.ProxyProvider]
+ 	ruleProviders    map[string]P.RuleProvider
+ 	configMux        sync.RWMutex
+ 
+@@ -125,7 +125,7 @@
+ }
+ 
+ func (t tunnel) Providers() map[string]P.ProxyProvider {
+-	return providers
++	return providers.Load()
+ }
+ 
+ func (t tunnel) RuleProviders() map[string]P.RuleProvider {
+@@ -224,7 +224,7 @@
+ 
+ // Providers return all compatible providers
+ func Providers() map[string]P.ProxyProvider {
+-	return providers
++	return providers.Load()
+ }
+ 
+ // RuleProviders return all loaded rule providers
+@@ -235,11 +235,10 @@
+ // UpdateProxies handle update proxies
+ func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) {
+ 	configMux.Lock()
+-	previous := providers
+ 	previousProxies := proxies
+ 	proxies = newProxies
+ 	publishedProxies.Store(newProxies)
+-	providers = newProviders
++	previous := providers.Swap(newProviders)
+ 	configMux.Unlock()
+ 	// A group may disappear while its providers survive. Close its leases before
+ 	// retiring providers; checking only the provider map would leak that policy.
