@@ -89,6 +89,36 @@ keeps its previous destination separation independently of these switches.
 An existing sender for the same key retains its decision until it closes.
 Changing a rule or reassigning the same tuple does not force a new lookup.
 
+### Closing an active UDP route
+
+After changing the selected outbound, wait for the controller to finish
+`DELETE /connections/{id}` for the old flow or `DELETE /connections` for all
+flows. The next datagram from the same socket can then select a new route.
+Previously the controller could return 204 while the old sender still held
+its NAT key. The first datagram could reach an already closed socket.
+
+For an active tunnel session, closing the tracker now stops the sender,
+retires its reply path, closes its local return sockets and removes its NAT
+key before removing the tracker. The read loop and the controller share this
+cleanup. A late read completion cannot remove a replacement sender. A TProxy
+reply can create a return socket, so closing that session waits for any
+TProxy write already in progress. Other inbounds do not wait on a blocked
+write. The separate DNS and proxy dialer trackers retain their own lifetimes.
+
+This applies to sessions the controller finds and closes. A bulk close is
+not an atomic snapshot. It does not cancel an unregistered dial, stop new
+traffic or replay packets that were in flight. Clearing the DNS cache is a
+separate operation described in [DNS cache flush](dns-cache-flush.md).
+
+On Linux, run the controller, queue and concurrent close regressions from
+the applied tree with the existing build limits. The controller test delays
+read completion and includes single and bulk deletion, a late TProxy reply
+and continued use of a second destination.
+
+```sh
+go test -mod=readonly -p 2 -tags with_gvisor -race -count=5 -run '^Test(UDPReconnect|UDPCloseDuringRetirement|UDPSenderConcurrentClose|UDPReplyRetirement)$' ./hub/route ./tunnel ./tunnel/statistic
+```
+
 ## Private channel v1
 
 The launcher creates an abstract `LocalServerSocket` before starting the core,

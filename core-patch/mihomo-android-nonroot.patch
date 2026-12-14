@@ -22248,3 +22248,723 @@ index 0000000000000000000000000000000000000000..b2bc6cad7c4d9c7ce12a53e0a9fbc319
 +		})
 +	}
 +}
+diff --git a/hub/route/udp_reconnect_linux_test.go b/hub/route/udp_reconnect_linux_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..cbb551faf25228d223148c5ddfd02481a3ca6903
+--- /dev/null
++++ b/hub/route/udp_reconnect_linux_test.go
+@@ -0,0 +1,369 @@
++package route
++
++import (
++	"context"
++	"errors"
++	"net"
++	"os"
++	"os/exec"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/inbound"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	"github.com/metacubex/mihomo/component/process"
++	C "github.com/metacubex/mihomo/constant"
++	RC "github.com/metacubex/mihomo/rules/common"
++	"github.com/metacubex/mihomo/transport/socks5"
++	"github.com/metacubex/mihomo/tunnel"
++	"github.com/metacubex/mihomo/tunnel/statistic"
++)
++
++// Pause a real read error or a selected reply before the receive loop sees it.
++// The controller can still close the socket and return an HTTP response.
++type delayedUDPRead struct {
++	C.PacketConn
++	failed, release, resumed chan struct{}
++	held                     bool
++	staleWrites, closes      atomic.Int32
++}
++
++func (c *delayedUDPRead) WaitReadFrom() ([]byte, func(), net.Addr, error) {
++	b, put, a, err := c.PacketConn.WaitReadFrom()
++	if err == nil && string(b) == "held" {
++		c.held = true
++		close(c.failed)
++		<-c.release
++		return b, func() {
++			if put != nil {
++				put()
++			}
++			close(c.resumed)
++		}, a, nil
++	}
++	if err != nil && !c.held {
++		close(c.failed)
++		<-c.release
++		close(c.resumed)
++	}
++	return b, put, a, err
++}
++func (c *delayedUDPRead) Close() error {
++	c.closes.Add(1)
++	return c.PacketConn.Close()
++}
++func (c *delayedUDPRead) WriteTo(p []byte, a net.Addr) (int, error) {
++	n, err := c.PacketConn.WriteTo(p, a)
++	if errors.Is(err, net.ErrClosed) {
++		c.staleWrites.Add(1)
++	}
++	return n, err
++}
++
++type reconnectDirect struct {
++	*outbound.Direct
++	opened  chan *delayedUDPRead
++	release chan struct{}
++}
++
++func (p *reconnectDirect) ListenPacketContext(ctx context.Context, m *C.Metadata) (C.PacketConn, error) {
++	pc, err := p.Direct.ListenPacketContext(ctx, m)
++	if err != nil {
++		return nil, err
++	}
++	c := &delayedUDPRead{PacketConn: pc, failed: make(chan struct{}), release: p.release, resumed: make(chan struct{})}
++	p.opened <- c
++	return c, nil
++}
++
++type reconnectDatagram struct {
++	data    []byte
++	client  net.Addr
++	ingress *net.UDPConn
++	dropped chan struct{}
++	key     string
++}
++
++func (p *reconnectDatagram) LocalAddr() net.Addr { return p.client }
++func (p *reconnectDatagram) Data() []byte        { return p.data }
++func (p *reconnectDatagram) Drop()               { close(p.dropped) }
++func (p *reconnectDatagram) SetNATKey(k string)  { p.key = k }
++func (p *reconnectDatagram) WriteBack(b []byte, a net.Addr) (int, error) {
++	return p.ingress.WriteTo(b, p.client)
++}
++
++func TestUDPReconnect(t *testing.T) {
++	// The UID socket and tunnel configuration are process globals.
++	if os.Getenv("MIHOMET_RECONNECT_CHILD") != "1" {
++		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++		defer cancel()
++		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestUDPReconnect$", "-test.v")
++		cmd.Env = append(os.Environ(), "MIHOMET_RECONNECT_CHILD=1")
++		data, err := cmd.CombinedOutput()
++		t.Log(string(data))
++		if err != nil {
++			t.Fatal(err)
++		}
++		return
++	}
++	// Enable the actual per-destination TUN key. Port rules need no UID query.
++	if err := process.SetAndroidUIDSocket("mihomet.uid.00000000000000000000000000000001"); err != nil {
++		t.Fatal(err)
++	}
++	for _, tc := range []struct {
++		name string
++		typ  C.Type
++		byID bool
++	}{
++		{"source", C.SOCKS5, false}, {"tuple", C.TUN, false}, {"single", C.TUN, true}, {"late-reply", C.TPROXY, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) { checkUDPReconnect(t, tc.typ, tc.byID) })
++	}
++}
++
++func checkUDPReconnect(t *testing.T, typ C.Type, byID bool) {
++	listen := func() *net.UDPConn {
++		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { c.Close() })
++		return c
++	}
++	wait := func(done chan struct{}) {
++		t.Helper()
++		select {
++		case <-done:
++		case <-time.After(2 * time.Second):
++			t.Fatal("event missing")
++		}
++	}
++	client, ingress, a, b := listen(), listen(), listen(), listen()
++	source := client.LocalAddr().String()
++	release := make(chan struct{})
++	resume := sync.OnceFunc(func() { close(release) })
++	opened := make(chan *delayedUDPRead, 12)
++	oldProxy := &reconnectDirect{Direct: outbound.NewDirectWithOption(outbound.DirectOption{Name: "old"}), opened: opened, release: release}
++	tunnel.UpdateProxies(map[string]C.Proxy{
++		"old":   adapter.NewProxy(oldProxy),
++		"new":   adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "new"})),
++		"other": adapter.NewProxy(outbound.NewDirectWithOption(outbound.DirectOption{Name: "other"})),
++	}, nil)
++	routes := func(name string) {
++		r, err := RC.NewPort(strconv.Itoa(a.LocalAddr().(*net.UDPAddr).Port), name, C.DstPort)
++		if err != nil {
++			t.Fatal(err)
++		}
++		tunnel.UpdateRules([]C.Rule{r, RC.NewMatch("other")}, nil, nil)
++	}
++	routes("old")
++	tunnel.OnRunning()
++	h := router(false, "reconnect", "", Cors{})
++	del := func(path, token string) int {
++		req := httptest.NewRequest(http.MethodDelete, path, nil)
++		req.Header.Set("Authorization", "Bearer "+token)
++		w := httptest.NewRecorder()
++		h.ServeHTTP(w, req)
++		return w.Code
++	}
++	const all = "/connections"
++	defer func() { resume(); del(all, "reconnect") }()
++	read := func(c *net.UDPConn, want string) net.Addr {
++		t.Helper()
++		var buf [128]byte
++		c.SetReadDeadline(time.Now().Add(2 * time.Second))
++		n, addr, err := c.ReadFrom(buf[:])
++		if err != nil || string(buf[:n]) != want {
++			t.Fatalf("expected %s: n=%d err=%v", want, n, err)
++		}
++		return addr
++	}
++	send := func(dst *net.UDPConn, value string) string {
++		t.Helper()
++		if _, err := client.WriteTo([]byte(value), ingress.LocalAddr()); err != nil {
++			t.Fatal(err)
++		}
++		from := read(ingress, value)
++		if from.String() != source {
++			t.Fatal("changed source")
++		}
++		p := &reconnectDatagram{data: []byte(value), client: from, ingress: ingress, dropped: make(chan struct{}), key: source}
++		target := socks5.AddrFromStdAddrPort(dst.LocalAddr().(*net.UDPAddr).AddrPort())
++		_, m := inbound.NewPacket(target, p, typ)
++		tunnel.Tunnel.HandleUDPPacket(p, m)
++		wait(p.dropped)
++		return p.key
++	}
++	exchange := func(dst *net.UDPConn, value string) {
++		t.Helper()
++		addr := read(dst, value)
++		if _, err := dst.WriteTo([]byte("echo-"+value), addr); err != nil {
++			t.Fatal(err)
++		}
++		read(client, "echo-"+value)
++	}
++	tracker := func(name string) statistic.Tracker {
++		t.Helper()
++		var got statistic.Tracker
++		statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
++			if c.Info().Chain.String() == name {
++				if got != nil {
++					t.Fatal("duplicate tracker", name)
++				}
++				got = c
++			}
++			return true
++		})
++		if got == nil {
++			t.Fatal("missing tracker", name)
++		}
++		return got
++	}
++	key := send(a, "before")
++	exchange(a, "before")
++	old := tracker("old")
++	conn := <-opened
++	otherKey := send(b, "second")
++	exchange(b, "second")
++	if (typ == C.TUN) != (key != otherKey) {
++		t.Fatal("wrong NAT isolation")
++	}
++	var other statistic.Tracker
++	if typ == C.TUN {
++		other = tracker("other")
++	} else if len(statistic.DefaultManager.Snapshot().Connections) != 1 {
++		t.Fatal("source-only sender changed")
++	}
++	table := tunnel.NatTable()
++	marker := listen()
++	if !table.AddForLocalConn(key, "return", marker) {
++		t.Fatal("missing NAT before delete")
++	}
++	routes("new")
++	if del(all, "bad") != 401 {
++		t.Fatal("auth")
++	}
++	send(a, "retained")
++	exchange(a, "retained")
++	if tracker("old") != old {
++		t.Fatal("old mapping not retained")
++	}
++	path := all
++	if byID {
++		path += "/" + old.ID()
++	}
++	if typ == C.TPROXY {
++		// Hold a successful receive across replacement, including buffer release.
++		send(a, "hold")
++		addr := read(a, "hold")
++		if _, err := a.WriteTo([]byte("held"), addr); err != nil {
++			t.Fatal(err)
++		}
++		wait(conn.failed)
++	}
++	if del(path, "reconnect") != 204 {
++		t.Fatal("delete")
++	}
++	// No polling, retries, sleeps or read-loop progress between 204 and the next send.
++	if send(a, "first") != key {
++		t.Fatal("key changed")
++	}
++	wait(conn.failed)
++	if statistic.DefaultManager.Get(old.ID()) != nil {
++		t.Fatal("old tracker still present")
++	}
++	if n := conn.staleWrites.Load(); n != 0 {
++		t.Errorf("first post-204 packet sent to closed socket: writes=%d", n)
++	}
++	if table.GetForLocalConn(key, "return") != nil || !errors.Is(marker.SetDeadline(time.Now()), net.ErrClosed) {
++		t.Error("old local return socket survived 204")
++	}
++	if typ == C.TUN {
++		send(b, "second-after")
++		exchange(b, "second-after")
++		if (tracker("other") == other) != byID {
++			t.Fatal("incorrect second tracker lifetime")
++		}
++		t.Logf("second destination delivered, retained=%t", byID)
++	}
++	if conn.staleWrites.Load() != 0 {
++		// Diagnose the original failure without masking it with a retry.
++		a.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
++		var buf [128]byte
++		if _, _, err := a.ReadFrom(buf[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
++			t.Fatalf("expected lost datagram, got %v", err)
++		}
++		resume()
++		wait(conn.resumed)
++		if typ == C.TPROXY {
++			read(client, "held")
++			t.Log("late pre-close reply forwarded after 204")
++		}
++		until := time.Now().Add(2 * time.Second)
++		for table.GetForLocalConn(key, "return") != nil {
++			if time.Now().After(until) {
++				t.Fatal("no read-loop cleanup")
++			}
++			time.Sleep(time.Millisecond)
++		}
++		send(a, "recovered")
++		exchange(a, "recovered")
++		tracker("new")
++		t.Log("first packet absent at receiver; route recovered after read-loop cleanup")
++		return // already failed above
++	}
++	exchange(a, "first")
++	fresh := tracker("new")
++	if typ != C.TUN {
++		send(b, "shared")
++		exchange(b, "shared")
++		if tracker("new") != fresh || len(statistic.DefaultManager.Snapshot().Connections) != 1 {
++			t.Fatal("second destination lost source-only sharing")
++		}
++	}
++	marker2 := listen()
++	if !table.AddForLocalConn(key, "return", marker2) {
++		t.Fatal("replacement NAT missing")
++	}
++	resume()
++	wait(conn.resumed)
++	// Concurrent old closes must not affect the new generation. This is a bounded
++	// check of cleanup ordering, while the new sender is still observable.
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() { defer wg.Done(); _ = old.Close() }()
++	}
++	wg.Wait()
++	send(a, "again")
++	exchange(a, "again")
++	if tracker("new") != fresh || table.GetForLocalConn(key, "return") != marker2 || marker2.SetDeadline(time.Time{}) != nil {
++		t.Fatal("late cleanup destroyed replacement")
++	}
++	if conn.closes.Load() != 1 {
++		t.Fatal("old socket closed more than once")
++	}
++	start := make(chan struct{})
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			<-start
++			if del(all, "reconnect") != 204 || !errors.Is(marker2.SetDeadline(time.Now()), net.ErrClosed) {
++				t.Error("concurrent DELETE returned before local cleanup")
++			}
++		}()
++	}
++	close(start)
++	wg.Wait()
++	if len(statistic.DefaultManager.Snapshot().Connections) != 0 {
++		t.Fatal("final cleanup")
++	}
++	t.Log("same source, first post-204 packet and reply on new route, replacement survived stale closes")
++}
+diff --git a/tunnel/connection.go b/tunnel/connection.go
+index 5dd73adbdf7d8d726ab70f6e95972abf3bba21aa..6119104be95d3170fc1fa26c8d4759297eaba2d2 100644
+--- a/tunnel/connection.go
++++ b/tunnel/connection.go
+@@ -14,6 +14,7 @@ import (
+ )
+ 
+ type packetSender struct {
++	sendMu sync.Mutex
+ 	ctx    context.Context
+ 	cancel context.CancelFunc
+ 	ch     chan C.PacketAdapter
+@@ -131,25 +132,25 @@ func (s *packetSender) dropAll() {
+ }
+ 
+ func (s *packetSender) Send(packet C.PacketAdapter) {
+-	select {
+-	case <-s.ctx.Done():
+-		packet.Drop() // sender closed before Send()
+-		return
+-	default:
+-	}
+-
+-	select {
+-	case s.ch <- packet:
+-		// put ok, so don't drop packet, will process by other side of chan
+-	case <-s.ctx.Done():
+-		packet.Drop() // sender closed when putting data to chan
+-	default:
+-		packet.Drop() // chan is full
++	// Never enqueue after Close has drained the queue, even when cancellation
++	// and a free channel slot would both be selectable.
++	s.sendMu.Lock()
++	if s.ctx.Err() == nil {
++		select {
++		case s.ch <- packet:
++			s.sendMu.Unlock()
++			return
++		default:
++		}
+ 	}
++	s.sendMu.Unlock()
++	packet.Drop()
+ }
+ 
+ func (s *packetSender) Close() {
++	s.sendMu.Lock()
+ 	s.cancel()
++	s.sendMu.Unlock()
+ 	s.dropAll()
+ }
+ 
+@@ -169,13 +170,37 @@ func handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, addr *net.UDPAddr) e
+ 	return nil
+ }
+ 
+-func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSender, key string, oAddrPort netip.AddrPort, private bool) {
+-	defer func() {
+-		sender.Close()
+-		_ = pc.Close()
+-		closeAllLocalCoon(key, private)
+-		natTable.Delete(key)
+-	}()
++// Only TProxy writebacks can create local return sockets by NAT key. Finish
++// those before reusing the key, without waiting on reads or other inbounds.
++type udpReplies struct {
++	C.WriteBackProxy
++	mu     sync.Mutex
++	closed bool
++	tproxy bool
++}
++
++func (r *udpReplies) WriteBack(data []byte, addr net.Addr) (int, error) {
++	r.mu.Lock()
++	if r.closed {
++		r.mu.Unlock()
++		return 0, net.ErrClosed
++	}
++	if r.tproxy {
++		defer r.mu.Unlock()
++	} else {
++		r.mu.Unlock()
++	}
++	return r.WriteBackProxy.WriteBack(data, addr)
++}
++
++func (r *udpReplies) close() {
++	r.mu.Lock()
++	r.closed = true
++	r.mu.Unlock()
++}
++
++func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSender, oAddrPort netip.AddrPort, private bool) {
++	defer pc.Close()
+ 
+ 	for {
+ 		_ = pc.SetReadDeadline(time.Now().Add(udpTimeout))
+diff --git a/tunnel/statistic/tracker.go b/tunnel/statistic/tracker.go
+index 2fbb1cf9e350605e47c2ebf478ac6ab0f4ebf472..09979e2ac5fc4a834cfd0ad8983b5070cf369cc1 100644
+--- a/tunnel/statistic/tracker.go
++++ b/tunnel/statistic/tracker.go
+@@ -3,6 +3,7 @@ package statistic
+ import (
+ 	"io"
+ 	"net"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/atomic"
+@@ -154,6 +155,7 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
+ }
+ 
+ type udpTracker struct {
++	closeSession func() error
+ 	C.PacketConn `json:"-"`
+ 	*TrackerInfo
+ 	manager *Manager
+@@ -200,6 +202,9 @@ func (ut *udpTracker) WriteTo(b []byte, addr net.Addr) (int, error) {
+ }
+ 
+ func (ut *udpTracker) Close() error {
++	if ut.closeSession != nil {
++		return ut.closeSession()
++	}
+ 	ut.manager.Leave(ut)
+ 	return ut.PacketConn.Close()
+ }
+@@ -209,6 +214,15 @@ func (ut *udpTracker) Upstream() any {
+ }
+ 
+ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool) *udpTracker {
++	return newUDPTracker(conn, manager, metadata, rule, uploadTotal, downloadTotal, pushToManager, nil)
++}
++
++// NewUDPSessionTracker installs the NAT cleanup before publishing the tracker.
++func NewUDPSessionTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, rule C.Rule, retire func()) *udpTracker {
++	return newUDPTracker(conn, manager, metadata, rule, 0, 0, true, retire)
++}
++
++func newUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, rule C.Rule, uploadTotal int64, downloadTotal int64, pushToManager bool, retire func()) *udpTracker {
+ 	metadata.RemoteDst = conn.RemoteDestination()
+ 
+ 	ut := &udpTracker{
+@@ -241,6 +255,15 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
+ 		ut.TrackerInfo.RulePayload = rule.Payload()
+ 	}
+ 
++	if retire != nil {
++		// Concurrent DELETEs must still find this tracker until its sender is gone.
++		// A late read-loop exit must never retire the replacement for the same key.
++		ut.closeSession = sync.OnceValue(func() error {
++			retire()
++			manager.Leave(ut)
++			return conn.Close()
++		})
++	}
+ 	manager.Join(ut)
+ 	return ut
+ }
+diff --git a/tunnel/statistic/udp_close_test.go b/tunnel/statistic/udp_close_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..e913e6dc63d260163933cbc26f0477461c70450b
+--- /dev/null
++++ b/tunnel/statistic/udp_close_test.go
+@@ -0,0 +1,55 @@
++package statistic
++
++import (
++	"errors"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type closingDatagram struct {
++	C.PacketConn
++	calls atomic.Int32
++	err   error
++}
++
++func (*closingDatagram) RemoteDestination() string { return "" }
++func (*closingDatagram) Chains() C.Chain           { return nil }
++func (*closingDatagram) ProviderChains() C.Chain   { return nil }
++func (c *closingDatagram) Close() error            { c.calls.Add(1); return c.err }
++
++func TestUDPCloseDuringRetirement(t *testing.T) {
++	m := &Manager{}
++	c := &closingDatagram{err: errors.New("close failed")}
++	started, release := make(chan struct{}), make(chan struct{})
++	tr := NewUDPSessionTracker(c, m, &C.Metadata{}, nil, func() { close(started); <-release })
++	results := make(chan error, 8)
++	go func() { results <- tr.Close() }()
++	<-started
++	// Both controller paths must still see the retiring session. A missing
++	// tracker would allow a concurrent 204 while NAT still held the key.
++	var found Tracker
++	m.Range(func(v Tracker) bool { found = v; return true })
++	if m.Get(tr.ID()) != tr || found != tr {
++		t.Error("tracker disappeared before retirement")
++	}
++	for i := 1; i < cap(results); i++ {
++		go func() { results <- tr.Close() }()
++	}
++	close(release)
++	for i := 0; i < cap(results); i++ {
++		select {
++		case err := <-results:
++			if err != c.err {
++				t.Errorf("unexpected close result %v", err)
++			}
++		case <-time.After(time.Second):
++			t.Fatal("Close stuck")
++		}
++	}
++	if m.Get(tr.ID()) != nil || c.calls.Load() != 1 {
++		t.Fatal("session leaked or double closed")
++	}
++}
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index a24e66b53ed2d3e0e534942ae4e58dfe32e4b453..9935e9fc1ad89d05904fb38a6eb4c31f99c53465 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -564,14 +564,17 @@ func handleUDPConn(packet C.PacketAdapter) {
+ 			}
+ 			logMetadata(metadata, rule, rawPc)
+ 
+-			pc := statistic.NewUDPTracker(rawPc, statistic.DefaultManager, metadata, rule, 0, 0, true)
+-
+ 			sender.AddMapping(originMetadata, dialMetadata)
+-			oAddrPort := dialMetadata.AddrPort()
+-			writeBackProxy := nat.NewWriteBackProxy(packet)
+-
+-			go handleUDPToLocal(writeBackProxy, pc, sender, key, oAddrPort, metadata.PrivateUID)
+-			return pc, writeBackProxy, nil
++			replies := &udpReplies{WriteBackProxy: nat.NewWriteBackProxy(packet), tproxy: metadata.Type == C.TPROXY}
++			private := metadata.PrivateUID
++			pc := statistic.NewUDPSessionTracker(rawPc, statistic.DefaultManager, metadata, rule, func() {
++				sender.Close()
++				replies.close()
++				closeAllLocalCoon(key, private)
++				natTable.Delete(key)
++			})
++			go handleUDPToLocal(replies, pc, sender, dialMetadata.AddrPort(), private)
++			return pc, replies, nil
+ 		}
+ 
+ 		go func() {
+diff --git a/tunnel/udp_close_test.go b/tunnel/udp_close_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..71cadc1f4314343fc71ae073c18812d63b5adc92
+--- /dev/null
++++ b/tunnel/udp_close_test.go
+@@ -0,0 +1,90 @@
++package tunnel
++
++import (
++	"errors"
++	"net"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type countedDatagram struct {
++	C.PacketAdapter
++	drops atomic.Int32
++}
++
++func (d *countedDatagram) Drop() { d.drops.Add(1) }
++
++func TestUDPSenderConcurrentClose(t *testing.T) {
++	// Model a stopped consumer. Every datagram (queued, rejected or racing
++	// with cancellation) still has to be released exactly once.
++	for round := 0; round < 64; round++ {
++		sender := newPacketSender()
++		packets := make([]countedDatagram, 2*senderCapacity)
++		for i := 0; i < senderCapacity+1; i++ {
++			sender.Send(&packets[i])
++		}
++		start := make(chan struct{})
++		var wg sync.WaitGroup
++		for i := senderCapacity + 1; i < len(packets); i++ {
++			wg.Add(1)
++			go func() { defer wg.Done(); <-start; sender.Send(&packets[i]) }()
++		}
++		close(start)
++		sender.Close()
++		wg.Wait()
++		for i := range packets {
++			if n := packets[i].drops.Load(); n != 1 {
++				t.Fatalf("packet %d dropped %d times", i, n)
++			}
++		}
++	}
++}
++
++type slowReply struct {
++	C.WriteBackProxy
++	started, release chan struct{}
++}
++
++func (p *slowReply) WriteBack([]byte, net.Addr) (int, error) {
++	close(p.started)
++	<-p.release
++	return 1, nil
++}
++
++func TestUDPReplyRetirement(t *testing.T) {
++	for _, tproxy := range []bool{false, true} {
++		sink := &slowReply{started: make(chan struct{}), release: make(chan struct{})}
++		r := &udpReplies{WriteBackProxy: sink, tproxy: tproxy}
++		done := make(chan struct{})
++		go func() { defer close(done); _, _ = r.WriteBack([]byte{1}, nil) }()
++		<-sink.started
++		// TProxy is the sole writer that can allocate a socket by the old
++		// key. For other inbounds even a stalled reply must not block DELETE.
++		if tproxy {
++			if r.mu.TryLock() {
++				r.mu.Unlock()
++				close(sink.release)
++				t.Fatal("return socket creation not protected")
++			}
++			close(sink.release)
++		}
++		retired := make(chan struct{})
++		go func() { r.close(); close(retired) }()
++		select {
++		case <-retired:
++		case <-time.After(time.Second):
++			t.Fatal("reply retirement stuck")
++		}
++		if !tproxy {
++			close(sink.release)
++		}
++		<-done
++		if _, err := r.WriteBack([]byte{2}, nil); !errors.Is(err, net.ErrClosed) {
++			t.Fatal("late reply accepted")
++		}
++	}
++}
