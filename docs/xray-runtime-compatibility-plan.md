@@ -6,7 +6,7 @@ Add only Xray capabilities that Mihomet users need and that cannot be represente
 
 ## Local integration status (15 December 2026)
 
-The fork uses a single patch against Mihomo `v1.19.34` (`0455d0d2`). The
+The fork uses a single patch against Mihomo `v1.19.35` (`af0c8cd6`). The
 Xray reference is `v26.10.31` (`a4a3dff5`). The feature set below describes
 local source. A released client may still carry an earlier core.
 
@@ -23,6 +23,11 @@ will run the profile. The client integration derives requirements after
 runtime overrides and checks the selected image before launch. Old binaries
 can ignore required YAML fields. A version string or a successful config
 parse alone cannot establish support.
+
+The 1.19.35 port keeps the upstream return values of `UpdateRules` and
+`UpdateProxies`, the Android UID policy and observer retirement on reload.
+The network-change request clears named observatory measurements and starts
+fresh probes. Late results cannot replace them. See the [controller contract](dns-cache-flush.md).
 
 At core `9be1b2cd` (patch SHA-256
 `67eff08bc77444214f804db42b3167ad27d56f3ef3fe4b714e11b7bb5d034aa1`),

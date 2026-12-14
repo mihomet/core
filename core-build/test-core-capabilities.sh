@@ -11,11 +11,15 @@ if [ "${CAPABILITIES_KEEP_WORK:-0}" != 1 ]; then
   trap 'rm -rf "$WORK_DIR"' EXIT
 fi
 mkdir "$WORK_DIR/mihomo" "$WORK_DIR/old" "$WORK_DIR/parent" "$WORK_DIR/bin"
+# Reproduce the historical capability set on its original Mihomo base.
+# The current fork advertises additional IDs and has moved to a new base.
+git -C "$SCRIPT_DIR/.." show 82de8e39d1784a524c4c229195e67830eadc8290:core-patch/mihomo-android-nonroot.patch > "$WORK_DIR/stage.patch"
+( cd "$WORK_DIR" && printf '%s  stage.patch\n' 5d77bb778f5cb9784854cee4b48fd5cc55e7463167f6f26cc537b192a5d605a8 | sha256sum -c - )
 git -C "$1" archive 0455d0d28c4526937380505153e65a843d8612e8 > "$WORK_DIR/upstream.tar"
 for tree in mihomo old parent; do
   tar -xf "$WORK_DIR/upstream.tar" -C "$WORK_DIR/$tree"
 done
-PATCH="$SCRIPT_DIR/../core-patch/mihomo-android-nonroot.patch"
+PATCH="$WORK_DIR/stage.patch"
 head -c 289580 "$PATCH" > "$WORK_DIR/accepted-prefix.patch"
 EXPECTED_PREFIX=a4c7cce005ba1c297486ae7ccf50a1c4e46e8cc9844b1041e5f6615996748083
 ACTUAL_PREFIX="$(sha256sum "$WORK_DIR/accepted-prefix.patch")"

@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MIHOMO_SOURCE="${1:?Usage: test-reality-interop.sh MIHOMO_GIT_CHECKOUT XRAY_GIT_CHECKOUT}"
 XRAY_SOURCE="${2:?Xray Git checkout required}"
-MIHOMO_COMMIT="${MIHOMO_COMMIT:-0455d0d28c4526937380505153e65a843d8612e8}"
+MIHOMO_COMMIT="${MIHOMO_COMMIT:-af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0}"
 XRAY_COMMIT="a4a3dff5b20c2faae567b742c172c7b95e75c083"
 [[ "$MIHOMO_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo 'Full Mihomo commit required' >&2; exit 1; }
 WORK_DIR="$(mktemp -d /tmp/mihomet-reality-interop.XXXXXX)"

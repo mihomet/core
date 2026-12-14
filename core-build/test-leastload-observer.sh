@@ -9,7 +9,7 @@ if [ "$#" -ne 2 ]; then
   exit 2
 fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MIHOMO_COMMIT=0455d0d28c4526937380505153e65a843d8612e8
+MIHOMO_COMMIT=af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0
 XRAY_COMMIT=a4a3dff5b20c2faae567b742c172c7b95e75c083
 WORK_DIR="$(mktemp -d "${OBSERVER_WORK_PARENT:-${TMPDIR:-/tmp}}/mihomet-observer.XXXXXX")"
 if [ "${OBSERVER_KEEP_WORK:-0}" != 1 ]; then

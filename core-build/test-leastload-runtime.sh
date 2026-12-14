@@ -11,7 +11,7 @@ if [ "${RUNTIME_KEEP_WORK:-0}" != 1 ]; then
   trap 'rm -rf "$WORK_DIR"' EXIT
 fi
 mkdir "$WORK_DIR/mihomo" "$WORK_DIR/xray"
-git -C "$1" archive 0455d0d28c4526937380505153e65a843d8612e8 | tar -x -C "$WORK_DIR/mihomo"
+git -C "$1" archive af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0 | tar -x -C "$WORK_DIR/mihomo"
 git -C "$2" archive a4a3dff5b20c2faae567b742c172c7b95e75c083 | tar -x -C "$WORK_DIR/xray"
 git -C "$WORK_DIR/mihomo" apply --check "$SCRIPT_DIR/../core-patch/mihomo-android-nonroot.patch"
 git -C "$WORK_DIR/mihomo" apply "$SCRIPT_DIR/../core-patch/mihomo-android-nonroot.patch"

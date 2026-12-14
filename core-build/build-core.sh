@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # core-build/build-core.sh — build the Mihomet patched mihomo core for Android.
 #
-# Builds upstream mihomo v1.19.34 + core-patch/mihomo-android-nonroot.patch
-# (non-root TUN fix, see the patch header) as three GOOS=android binaries:
+# Builds upstream mihomo v1.19.35 + core-patch/mihomo-android-nonroot.patch
+# as three GOOS=android binaries:
 #
 #   arm64-v8a   -> GOARCH=arm64              -> dist/libmihomo-arm64-v8a.so
 #   armeabi-v7a -> GOARCH=arm GOARM=7        -> dist/libmihomo-armeabi-v7a.so
 #   x86_64      -> GOARCH=amd64              -> dist/libmihomo-x86_64.so
 #
 # Build configuration mirrors the official MetaCubeX release workflow
-# (.github/workflows/build.yml @ v1.19.34): android targets are cgo builds
+# (.github/workflows/build.yml @ v1.19.35): android targets are cgo builds
 # linked with the Android NDK clang (android/amd64 has no internal-linker
 # support, so CGO_ENABLED=0 cannot produce it), with -tags with_gvisor (the
 # gVisor TUN stack, same tag as the official Makefile GOBUILD), -trimpath and
@@ -28,10 +28,10 @@
 set -euo pipefail
 
 UPSTREAM_REPO="https://github.com/MetaCubeX/mihomo.git"
-UPSTREAM_VERSION="${UPSTREAM_VERSION:-v1.19.34}"                # upstream tag to build from
+UPSTREAM_VERSION="${UPSTREAM_VERSION:-v1.19.35}"                # upstream tag to build from
 # Version stamp baked into constant.Version; overridable via env. The stamp
 # must match the GitHub release tag the built artifacts are published under.
-CORE_VERSION="${CORE_VERSION:-v1.19.34-mihomet.1}"
+CORE_VERSION="${CORE_VERSION:-v1.19.35-mihomet.2}"
 GO_IMAGE="${GO_IMAGE:-golang:1.26}"
 RELEASE_TAG="${CORE_RELEASE_TAG:-core-$CORE_VERSION}"
 ANDROID_API="${ANDROID_API:-26}"           # minSdk of the app: binaries must run on Android 8+
@@ -77,6 +77,9 @@ git clone --depth 1 --branch "$UPSTREAM_VERSION" "$UPSTREAM_REPO" "$WORK_DIR/mih
   || die "failed to clone $UPSTREAM_REPO ($UPSTREAM_VERSION)"
 
 UPSTREAM_SHA="$(git -C "$WORK_DIR/mihomo" rev-parse HEAD)"
+if [ "$UPSTREAM_VERSION" = v1.19.35 ]; then
+  [ "$UPSTREAM_SHA" = af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0 ] || die "v1.19.35 tag moved"
+fi
 if [ -n "${UPSTREAM_COMMIT:-}" ] && [ "$UPSTREAM_SHA" != "$UPSTREAM_COMMIT" ]; then
   die "upstream tag moved after resolution: expected $UPSTREAM_COMMIT, got $UPSTREAM_SHA"
 fi

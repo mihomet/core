@@ -69,10 +69,21 @@ Patch idea credited to [Tropa](https://github.com/nvsbunny/tropa)
 ## Reproduce
 
 ```sh
-# Defaults: upstream v1.19.34, core-v1.19.34-mihomet.1, Android API 26.
+# Defaults: upstream v1.19.35, core-v1.19.35-mihomet.2, Android API 26.
 ANDROID_NDK_HOME=/path/to/ndk ./core-build/build-core.sh
 # artifacts + SHA256SUMS in core-build/dist/
 ```
+
+The default stamp names a local candidate. The published `.1` build for
+this upstream tag predates these fork changes. A build becomes eligible for
+updates only after the client checks and manifest signature described below.
+
+The model, observer, runtime and REALITY runners use the current patch.
+`test-core-capabilities.sh` and `test-xray-observer.sh` reproduce the two- and
+three-capability contracts on 1.19.34. Run them from a Git clone containing
+`82de8e3` and `4c0cb30`. They verify the complete historical patch and its
+accepted prefix. The current five-ID implementation is exercised by the Go
+suites and the client integration tests.
 
 Requires Docker (golang:1.26) and the Android NDK. The GitHub Actions
 workflow builds the same artifacts on tag push (`core-*`). The ML-DSA patch
@@ -83,7 +94,7 @@ image remains Go 1.26.
 ## REALITY interoperability check
 
 Use Git checkouts containing Mihomo commit
-`0455d0d28c4526937380505153e65a843d8612e8` (v1.19.34) and Xray commit
+`af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0` (v1.19.35) and Xray commit
 `a4a3dff5b20c2faae567b742c172c7b95e75c083` (v26.10.31):
 
 ```sh

@@ -10,10 +10,14 @@ WORK_DIR="$(mktemp -d "${XRAY_OBSERVER_WORK_PARENT:-${TMPDIR:-/tmp}}/mihomet-xra
 if [ "${XRAY_OBSERVER_KEEP_WORK:-0}" != 1 ]; then trap 'rm -rf "$WORK_DIR"' EXIT; fi
 if [ -n "${XRAY_OBSERVER_RESULT_PATH:-}" ]; then printf '%s\n' "$WORK_DIR" > "$XRAY_OBSERVER_RESULT_PATH"; fi
 mkdir "$WORK_DIR/mihomo" "$WORK_DIR/xray" "$WORK_DIR/bin"
+# Reproduce the historical capability set on its original Mihomo base.
+# The current fork advertises additional IDs and has moved to a new base.
+git -C "$SCRIPT_DIR/.." show 4c0cb30a180a1c72339d0684acee0153c90ca3bb:core-patch/mihomo-android-nonroot.patch > "$WORK_DIR/stage.patch"
+( cd "$WORK_DIR" && printf '%s  stage.patch\n' bf6401f6daa0f25f9d27df8b80ccb9069fa4345816df21ccbcd80b87a166b735 | sha256sum -c - )
 git -C "$1" archive 0455d0d28c4526937380505153e65a843d8612e8 | tar -x -C "$WORK_DIR/mihomo"
 git -C "$2" archive a4a3dff5b20c2faae567b742c172c7b95e75c083 | tar -x -C "$WORK_DIR/xray"
-git -C "$WORK_DIR/mihomo" apply --check "$SCRIPT_DIR/../core-patch/mihomo-android-nonroot.patch"
-git -C "$WORK_DIR/mihomo" apply "$SCRIPT_DIR/../core-patch/mihomo-android-nonroot.patch"
+git -C "$WORK_DIR/mihomo" apply --check "$WORK_DIR/stage.patch"
+git -C "$WORK_DIR/mihomo" apply "$WORK_DIR/stage.patch"
 python3 - "$SCRIPT_DIR" "$WORK_DIR" <<'PY'
 from pathlib import Path
 import sys,hashlib,json,re,os
@@ -47,7 +51,7 @@ assert (work/'mihomo/adapter/provider/coordinator_selection_publication_test.go'
 coherent=(ref/'coordinator_selection_coherent_sources_test.go').read_bytes()
 assert hashlib.sha256(coherent).hexdigest()=='3a72e938d6ba0b21b0e7f4886f1aaede30e3d1cc4f83e5faf04e4e1c46a113e6'
 assert (work/'mihomo/adapter/provider/coordinator_selection_coherent_sources_test.go').read_bytes()==coherent
-patch=(scripts/'../core-patch/mihomo-android-nonroot.patch').read_bytes()
+patch=(work/'stage.patch').read_bytes()
 assert hashlib.sha256(patch[:317723]).hexdigest()=='5d77bb778f5cb9784854cee4b48fd5cc55e7463167f6f26cc537b192a5d605a8'
 paths=sorted(set(b.decode() for a,b in re.findall(rb'^diff --git a/(\S+) b/(\S+)$',patch,re.M)))
 expected=os.environ.get('XRAY_OBSERVER_EXPECTED_SOURCE')
@@ -68,7 +72,7 @@ PY
 python3 "$SCRIPT_DIR/leastload-observer-reference/instrument.py" "$WORK_DIR/xray"
 python3 "$SCRIPT_DIR/xray-observer-reference/instrument.py" "$WORK_DIR/xray"
 printf 'Xray observatory: scratch %s; patch ' "$WORK_DIR"
-sha256sum "$SCRIPT_DIR/../core-patch/mihomo-android-nonroot.patch"
+sha256sum "$WORK_DIR/stage.patch"
 TEST_FILTER='^(TestXray|TestCoordinatorXray|TestHealthCheck|TestLeastLoadObserver|TestLeastLoadRuntime|TestProviderReload|TestCoreCapabilities|TestCapabilities)'
 if [ "${XRAY_OBSERVER_SCOPE:-full}" = delta ]; then
  TEST_FILTER='^(TestXrayObserver|TestXrayNative|TestXrayDialer|TestCoordinatorXray|TestCoreCapabilities|TestCapabilities)'

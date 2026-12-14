@@ -8,9 +8,9 @@ The example reports and test matrices are specific to their named stages.
 Stage 4 introduced discovery for the executable selected by the client.
 Each contract covers a defined subset of Xray behavior. Application integration, app pin, release and Android/device work
 are separate gates. Accepted parent: `84085003dfbec903e0b5f275aa49233cb7b0f06d`;
-its 289,580-byte canonical patch remains an exact prefix (SHA-256
+its 289,580-byte canonical patch is an exact prefix of the stage 4 patch (SHA-256
 `a4c7cce005ba1c297486ae7ccf50a1c4e46e8cc9844b1041e5f6615996748083`).
-Pinned Mihomo source: `0455d0d28c4526937380505153e65a843d8612e8` / v1.19.34.
+Stage 4 Mihomo source: `0455d0d28c4526937380505153e65a843d8612e8` / v1.19.34.
 
 ## Discovery schema and source of truth
 
