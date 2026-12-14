@@ -20119,3 +20119,1554 @@ index 0000000000000000000000000000000000000000..150097207f09d5ee553b3e6b3f7ee164
 +		t.Fatal("duplicate or unrelated IPC request")
 +	}
 +}
+diff --git a/component/sniffer/dispatcher.go b/component/sniffer/dispatcher.go
+index 3f5180ea528e9d1594ef5f259d22f20e963df386..ce9762cb2ab59688c46dda75c8832a38cb0d4668 100644
+--- a/component/sniffer/dispatcher.go
++++ b/component/sniffer/dispatcher.go
+@@ -95,7 +95,9 @@ func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSend
+ 						if sd.domainCanReplace(host) {
+ 							replaceDomain(metadata, host, overrideDest)
+ 						} else {
+-							log.Debugln("[Sniffer] Skip sni[%s]", host)
++							if !metadata.PrivateUID {
++								log.Debugln("[Sniffer] Skip sni[%s]", host)
++							}
+ 						}
+ 					}
+ 
+@@ -139,7 +141,9 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool
+ 		dst := metadata.AddrPort()
+ 		if !forceSniffer {
+ 			if count, ok := sd.skipList.Get(dst); ok && count > 5 {
+-				log.Debugln("[Sniffer] Skip sniffing[%s] due to multiple failures", dst)
++				if !metadata.PrivateUID {
++					log.Debugln("[Sniffer] Skip sniffing[%s] due to multiple failures", dst)
++				}
+ 				return false
+ 			}
+ 		}
+@@ -149,12 +153,16 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool
+ 			if !forceSniffer {
+ 				sd.cacheSniffFailed(metadata)
+ 			}
+-			log.Debugln("[Sniffer] All sniffing sniff failed with from [%s:%d] to [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
++			if !metadata.PrivateUID {
++				log.Debugln("[Sniffer] All sniffing sniff failed with from [%s:%d] to [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
++			}
+ 			return false
+ 		}
+ 
+ 		if !sd.domainCanReplace(host) {
+-			log.Debugln("[Sniffer] Skip sni[%s]", host)
++			if !metadata.PrivateUID {
++				log.Debugln("[Sniffer] Skip sni[%s]", host)
++			}
+ 			return false
+ 		}
+ 
+@@ -169,11 +177,13 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool
+ func replaceDomain(metadata *C.Metadata, host string, overrideDest bool) {
+ 	metadata.SniffHost = host
+ 	if overrideDest {
+-		log.Debugln("[Sniffer] Sniff %s [%s]-->[%s] success, replace domain [%s]-->[%s]",
+-			metadata.NetWork,
+-			metadata.SourceDetail(),
+-			metadata.RemoteAddress(),
+-			metadata.Host, host)
++		if !metadata.PrivateUID {
++			log.Debugln("[Sniffer] Sniff %s [%s]-->[%s] success, replace domain [%s]-->[%s]",
++				metadata.NetWork,
++				metadata.SourceDetail(),
++				metadata.RemoteAddress(),
++				metadata.Host, host)
++		}
+ 		metadata.Host = host
+ 		metadata.DstIP = netip.Addr{}
+ 	}
+@@ -230,7 +240,9 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
+ 		// The caller owns failure accounting and the connection lifetime. No
+ 		// initial data can be valid for a server-first protocol, so sniffing must
+ 		// not close the connection merely because this deadline expired.
+-		log.Debugln("[Sniffer] [%s] the data length not enough, error: %v", metadata.DstIP, err)
++		if !metadata.PrivateUID {
++			log.Debugln("[Sniffer] [%s] the data length not enough, error: %v", metadata.DstIP, err)
++		}
+ 		return "", SnifferConfig{}, err
+ 	}
+ 
+@@ -251,7 +263,9 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
+ 		if err != nil {
+ 			// Initial data was received, so leave the connection open for the caller
+ 			// to continue relaying without a sniffed domain.
+-			log.Debugln("[Sniffer] [%s] the data length not enough, error: %v", metadata.DstIP, err)
++			if !metadata.PrivateUID {
++				log.Debugln("[Sniffer] [%s] the data length not enough, error: %v", metadata.DstIP, err)
++			}
+ 			return "", SnifferConfig{}, err
+ 		}
+ 
+diff --git a/constant/adapters.go b/constant/adapters.go
+index 9b0b70ce4948bded42b902b471039b9c643ff522..a029132085c9a000b4ef0a5d0eb5f555891b199f 100644
+--- a/constant/adapters.go
++++ b/constant/adapters.go
+@@ -305,11 +305,15 @@ func (s *packetAdapter) Key() string {
+ }
+ 
+ func NewPacketAdapter(packet UDPPacket, metadata *Metadata) PacketAdapter {
+-	return &packetAdapter{
+-		packet,
+-		metadata,
+-		packet.LocalAddr().String(),
++	return &packetAdapter{packet, metadata, packet.LocalAddr().String()}
++}
++
++// NewPacketAdapterWithKey pins the same NAT entry for forwarding and replies.
++func NewPacketAdapterWithKey(packet UDPPacket, metadata *Metadata, key string) PacketAdapter {
++	if w, ok := packet.(interface{ SetNATKey(string) }); ok {
++		w.SetNATKey(key)
+ 	}
++	return &packetAdapter{packet, metadata, key}
+ }
+ 
+ type WriteBack interface {
+diff --git a/constant/metadata.go b/constant/metadata.go
+index 76d1e0e5c598311dca962e67db9d28e2425e0b43..a8e9d52321caac76369bc985fa12820e1700d979 100644
+--- a/constant/metadata.go
++++ b/constant/metadata.go
+@@ -217,6 +217,9 @@ type Metadata struct {
+ 	RawDstAddr net.Addr `json:"-"`
+ 	// Only domain rule
+ 	SniffHost string `json:"sniffHost"`
++
++	// Keep diagnostics private even when owner lookup misses or the rules change.
++	PrivateUID bool `json:"-"`
+ }
+ 
+ func (m *Metadata) RemoteAddress() string {
+diff --git a/constant/rule.go b/constant/rule.go
+index ae1eaf52f6fd66ceab02e28f60b1d073be133044..d6654d9009ffdf1ea985db3e5539deb42e592a65 100644
+--- a/constant/rule.go
++++ b/constant/rule.go
+@@ -131,6 +131,15 @@ type Rule interface {
+ 	ProviderNames() []string
+ }
+ 
++// UsesUID checks parsed rule types without matching a packet or parsing payload text.
++func UsesUID(r Rule) bool {
++	if r.RuleType() == Uid {
++		return true
++	}
++	composite, ok := r.(interface{ UsesUID() bool })
++	return ok && composite.UsesUID()
++}
++
+ type RuleWrapper interface {
+ 	Rule
+ 
+diff --git a/listener/tproxy/packet.go b/listener/tproxy/packet.go
+index 0a0f5cd8026d0cdb232a4c241889855445235272..b2f785b2b966c399dddcc1b29eba201f736533a3 100644
+--- a/listener/tproxy/packet.go
++++ b/listener/tproxy/packet.go
+@@ -14,6 +14,7 @@ import (
+ 
+ type packet struct {
+ 	pc        net.PacketConn
++	natKey    string
+ 	lAddr     netip.AddrPort
+ 	buf       []byte
+ 	tunnel    C.Tunnel
+@@ -24,10 +25,14 @@ func (c *packet) Data() []byte {
+ 	return c.buf
+ }
+ 
++// An isolated sender may outlive a rule change. The address on a reply can
++// also differ from the original destination, e.g. for STUN.
++func (c *packet) SetNATKey(key string) { c.natKey = key }
++
+ // WriteBack opens a new socket binding `addr` to write UDP packet back
+ func (c *packet) WriteBack(b []byte, addr net.Addr) (n int, err error) {
+ 	rAddr := addr.(*net.UDPAddr).AddrPort() // tunnel's handleUDPToLocal will ensure addr is *net.UDPAddr
+-	tc, err := createOrGetLocalConn(rAddr, c.lAddr, c.tunnel, c.additions...)
++	tc, err := c.createOrGetLocalConn(rAddr)
+ 	if err != nil {
+ 		return
+ 	}
+@@ -52,10 +57,13 @@ func (c *packet) InAddr() net.Addr {
+ // this function listen at rAddr and write to lAddr
+ // for here, rAddr is the ip/port client want to access
+ // lAddr is the ip/port client opened
+-func createOrGetLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...inbound.Addition) (*net.UDPConn, error) {
++func (c *packet) createOrGetLocalConn(rAddr netip.AddrPort) (*net.UDPConn, error) {
+ 	remote := rAddr.String()
+-	local := lAddr.String()
+-	natTable := tunnel.NatTable()
++	local := c.natKey
++	if local == "" {
++		local = c.lAddr.String()
++	}
++	natTable := c.tunnel.NatTable()
+ 	localConn := natTable.GetForLocalConn(local, remote)
+ 	// localConn not exist
+ 	if localConn == nil {
+@@ -77,9 +85,13 @@ func createOrGetLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, addition
+ 				natTable.DeleteLockForLocalConn(local, remote)
+ 				cond.Broadcast()
+ 			}()
+-			conn, err := listenLocalConn(rAddr, lAddr, tunnel, additions...)
++			conn, err := listenLocalConn(rAddr, c.lAddr, c.tunnel, c.natKey != "", c.additions...)
+ 			if err != nil {
+-				log.Errorln("listenLocalConn failed with error: %s, packet loss (rAddr[%T]=%s lAddr[%T]=%s)", err.Error(), rAddr, remote, lAddr, local)
++				if c.natKey == "" {
++					log.Errorln("listenLocalConn failed with error: %s, packet loss (rAddr[%T]=%s lAddr[%T]=%s)", err.Error(), rAddr, remote, c.lAddr, local)
++				} else {
++					log.Errorln("TProxy UDP return socket unavailable")
++				}
+ 				return nil, err
+ 			}
+ 			natTable.AddForLocalConn(local, remote, conn)
+@@ -91,19 +103,23 @@ func createOrGetLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, addition
+ 
+ // this function listen at rAddr
+ // and send what received to program itself, then send to real remote
+-func listenLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, additions ...inbound.Addition) (*net.UDPConn, error) {
++func listenLocalConn(rAddr, lAddr netip.AddrPort, tunnel C.Tunnel, private bool, additions ...inbound.Addition) (*net.UDPConn, error) {
+ 	lc, err := dialUDP("udp", rAddr, lAddr)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	go func() {
+-		log.Debugln("TProxy listenLocalConn rAddr=%s lAddr=%s", rAddr, lAddr)
++		if !private {
++			log.Debugln("TProxy listenLocalConn rAddr=%s lAddr=%s", rAddr, lAddr)
++		}
+ 		for {
+ 			buf := pool.Get(pool.UDPBufferSize)
+ 			br, err := lc.Read(buf)
+ 			if err != nil {
+ 				if errors.Is(err, net.ErrClosed) {
+-					log.Debugln("TProxy local conn listener exit.. rAddr=%s lAddr=%s", rAddr, lAddr)
++					if !private {
++						log.Debugln("TProxy local conn listener exit.. rAddr=%s lAddr=%s", rAddr, lAddr)
++					}
+ 					pool.Put(buf)
+ 					return
+ 				}
+diff --git a/listener/tproxy/uid_datagram_test.go b/listener/tproxy/uid_datagram_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b32e23e0889bc042287bff54be96eaf349d85b7
+--- /dev/null
++++ b/listener/tproxy/uid_datagram_test.go
+@@ -0,0 +1,64 @@
++package tproxy
++
++import (
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/component/nat"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type uidReplyTunnel struct {
++	C.Tunnel
++	table *nat.Table
++}
++
++func (t uidReplyTunnel) NatTable() C.NatTable { return t.table }
++
++// Use real cached return sockets. A reply can be from a different port than
++// the request, so deriving the NAT key from the reply would pick the wrong entry.
++func TestUIDDatagramPinnedTProxyReplies(t *testing.T) {
++	listener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	tun := uidReplyTunnel{table: nat.New()}
++	src := listener.LocalAddr().(*net.UDPAddr).AddrPort()
++	reply := netip.MustParseAddrPort("192.0.2.9:5500")
++	var adapters []C.PacketAdapter
++	var sockets []*net.UDPConn
++	for _, key := range []string{src.String(), "session-a", "session-b"} {
++		p := &packet{lAddr: src, tunnel: tun}
++		var adapter C.PacketAdapter
++		if key == src.String() {
++			adapter = C.NewPacketAdapter(p, &C.Metadata{})
++		} else {
++			adapter = C.NewPacketAdapterWithKey(p, &C.Metadata{}, key)
++		}
++		adapters = append(adapters, adapter)
++		conn, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(src))
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer conn.Close()
++		sockets = append(sockets, conn)
++		tun.table.GetOrCreate(key, func() C.PacketSender { return nil })
++		if !tun.table.AddForLocalConn(key, reply.String(), conn) {
++			t.Fatal("missing NAT entry")
++		}
++	}
++	for _, i := range []int{2, 0, 1, 2} {
++		if _, err := adapters[i].WriteBack([]byte{byte(i)}, net.UDPAddrFromAddrPort(reply)); err != nil {
++			t.Fatal(err)
++		}
++		var b [2]byte
++		_ = listener.SetReadDeadline(time.Now().Add(time.Second))
++		n, from, err := listener.ReadFromUDP(b[:])
++		if err != nil || n != 1 || b[0] != byte(i) || from.String() != sockets[i].LocalAddr().String() {
++			t.Fatalf("wrong return socket for entry %d: %v", i, err)
++		}
++	}
++}
+diff --git a/rules/logic/logic.go b/rules/logic/logic.go
+index 3c372e070833d6ce857d865f36e636da58a09c1b..c81891ae593ba9e6c185521904aed2710c09e38b 100644
+--- a/rules/logic/logic.go
++++ b/rules/logic/logic.go
+@@ -176,6 +176,17 @@ func (logic *Logic) RuleType() C.RuleType {
+ 	return logic.ruleType
+ }
+ 
++// UsesUID inspects only the parsed predicate. Sub-rule targets are separate
++// rule lists and may also be selected directly by an inbound.
++func (logic *Logic) UsesUID() bool {
++	for _, r := range logic.rules {
++		if C.UsesUID(r) {
++			return true
++		}
++	}
++	return false
++}
++
+ func matchSubRules(metadata *C.Metadata, name string, subRules map[string][]C.Rule, helper C.RuleMatchHelper) (bool, string) {
+ 	for _, rule := range subRules[name] {
+ 		if m, a := rule.Match(metadata, helper); m {
+@@ -183,7 +194,7 @@ func matchSubRules(metadata *C.Metadata, name string, subRules map[string][]C.Ru
+ 				m, a = matchSubRules(metadata, rule.Adapter(), subRules, helper)
+ 			}
+ 			if m && (a == "PASS-RULE" || (helper.CheckPassRule != nil && helper.CheckPassRule(a))) {
+-				continue 
++				continue
+ 			}
+ 			return m, a
+ 		}
+diff --git a/rules/provider/classical_strategy.go b/rules/provider/classical_strategy.go
+index 497f9168137800e1c598a6d2c358d97e9c1afb7f..3bdf25a5cd2d9d8cf755de30efd6aba3fdf3f400 100644
+--- a/rules/provider/classical_strategy.go
++++ b/rules/provider/classical_strategy.go
+@@ -10,9 +10,10 @@ import (
+ )
+ 
+ type classicalStrategy struct {
+-	rules []C.Rule
+-	count int
+-	parse common.ParseRuleFunc
++	rules   []C.Rule
++	count   int
++	usesUID bool
++	parse   common.ParseRuleFunc
+ }
+ 
+ func (c *classicalStrategy) Behavior() P.RuleBehavior {
+@@ -33,7 +34,10 @@ func (c *classicalStrategy) Count() int {
+ 	return c.count
+ }
+ 
++func (c *classicalStrategy) UsesUID() bool { return c.usesUID }
++
+ func (c *classicalStrategy) Reset() {
++	c.usesUID = false
+ 	c.rules = nil
+ 	c.count = 0
+ }
+@@ -43,6 +47,7 @@ func (c *classicalStrategy) Insert(rule string) {
+ 	if err != nil {
+ 		log.Warnln("parse classical rule [%s] error: %s", rule, err.Error())
+ 	} else {
++		c.usesUID = c.usesUID || C.UsesUID(r)
+ 		c.rules = append(c.rules, r)
+ 		c.count++
+ 	}
+diff --git a/rules/provider/provider.go b/rules/provider/provider.go
+index 2e7829ae71af03449f6ec134157402deff914aac..b1ac86c8af13759d80877f5951e0e3137c422b62 100644
+--- a/rules/provider/provider.go
++++ b/rules/provider/provider.go
+@@ -9,6 +9,7 @@ import (
+ 	"strings"
+ 	"time"
+ 
++	"github.com/metacubex/mihomo/common/atomic"
+ 	"github.com/metacubex/mihomo/common/pool"
+ 	"github.com/metacubex/mihomo/common/yaml"
+ 	"github.com/metacubex/mihomo/component/resource"
+@@ -61,7 +62,7 @@ type mrsRuleStrategy interface {
+ 
+ type baseProvider struct {
+ 	behavior P.RuleBehavior
+-	strategy ruleStrategy
++	strategy atomic.TypedValue[ruleStrategy]
+ }
+ 
+ func (bp *baseProvider) Type() P.ProviderType {
+@@ -73,15 +74,16 @@ func (bp *baseProvider) Behavior() P.RuleBehavior {
+ }
+ 
+ func (bp *baseProvider) Count() int {
+-	return bp.strategy.Count()
++	return bp.strategy.Load().Count()
+ }
+ 
+ func (bp *baseProvider) Match(metadata *C.Metadata, helper C.RuleMatchHelper) bool {
+-	return bp.strategy != nil && bp.strategy.Match(metadata, helper)
++	strategy := bp.strategy.Load()
++	return strategy != nil && strategy.Match(metadata, helper)
+ }
+ 
+ func (bp *baseProvider) Strategy() any {
+-	return bp.strategy
++	return bp.strategy.Load()
+ }
+ 
+ type ruleSetProvider struct {
+@@ -110,7 +112,7 @@ func (rp *ruleSetProvider) MarshalJSON() ([]byte, error) {
+ 			Behavior:    rp.behavior.String(),
+ 			Format:      rp.format.String(),
+ 			Name:        rp.Fetcher.Name(),
+-			RuleCount:   rp.strategy.Count(),
++			RuleCount:   rp.Count(),
+ 			Type:        rp.Type().String(),
+ 			UpdatedAt:   rp.UpdatedAt(),
+ 			VehicleType: rp.VehicleType().String(),
+@@ -131,14 +133,15 @@ func NewRuleSetProvider(name string, behavior P.RuleBehavior, format P.RuleForma
+ 	}
+ 
+ 	onUpdate := func(strategy ruleStrategy) {
+-		rp.strategy = strategy
++		rp.strategy.Store(strategy)
+ 		tunnel.RuleUpdateCallback().Emit(rp)
+ 	}
+ 
+-	rp.strategy = newStrategy(behavior, parse)
++	initial := newStrategy(behavior, parse)
+ 	if len(payload) > 0 { // using as fallback rules
+-		rp.strategy = rulesParseInline(payload, rp.strategy)
++		initial = rulesParseInline(payload, initial)
+ 	}
++	rp.strategy.Store(initial)
+ 	rp.Fetcher = resource.NewFetcher(name, interval, vehicle, bundleFile, func(bytes []byte) (ruleStrategy, error) {
+ 		return rulesParse(bytes, newStrategy(behavior, parse), format)
+ 	}, onUpdate)
+@@ -311,7 +314,7 @@ func (i *inlineProvider) MarshalJSON() ([]byte, error) {
+ 		providerForApi{
+ 			Behavior:    i.behavior.String(),
+ 			Name:        i.Name(),
+-			RuleCount:   i.strategy.Count(),
++			RuleCount:   i.Count(),
+ 			Type:        i.Type().String(),
+ 			VehicleType: i.VehicleType().String(),
+ 			UpdatedAt:   i.updateAt,
+@@ -323,13 +326,12 @@ func NewInlineProvider(name string, behavior P.RuleBehavior, payload []string, p
+ 	ip := &inlineProvider{
+ 		baseProvider: baseProvider{
+ 			behavior: behavior,
+-			strategy: newStrategy(behavior, parse),
+ 		},
+ 		payload:  payload,
+ 		name:     name,
+ 		updateAt: time.Now(),
+ 	}
+-	ip.strategy = rulesParseInline(payload, ip.strategy)
++	ip.strategy.Store(rulesParseInline(payload, newStrategy(behavior, parse)))
+ 
+ 	wrapper := &InlineProvider{
+ 		ip,
+diff --git a/tunnel/connection.go b/tunnel/connection.go
+index 3a66a76e545826ecaba8a938ba7d199a58e676d0..5dd73adbdf7d8d726ab70f6e95972abf3bba21aa 100644
+--- a/tunnel/connection.go
++++ b/tunnel/connection.go
+@@ -86,13 +86,17 @@ func (s *packetSender) processPacket(pc C.PacketConn, packet C.PacketAdapter) {
+ 			// TODO: ResolveUDP may take a long time to block the Process loop
+ 			//       but we want keep sequence sending so can't open a new goroutine
+ 			if err := pc.ResolveUDP(s.ctx, metadata); err != nil {
+-				log.Warnln("[UDP] Resolve Ip error: %s", err)
++				if !metadata.PrivateUID {
++					log.Warnln("[UDP] Resolve Ip error: %s", err)
++				}
+ 				return
+ 			}
+ 		}
+ 
+ 		if !metadata.DstIP.IsValid() {
+-			log.Warnln("[UDP] Destination ip not valid: %#v", metadata)
++			if !metadata.PrivateUID {
++				log.Warnln("[UDP] Destination ip not valid: %#v", metadata)
++			}
+ 			return
+ 		}
+ 		s.AddMapping(originMetadata, metadata)
+@@ -165,11 +169,11 @@ func handleUDPToRemote(packet C.UDPPacket, pc C.PacketConn, addr *net.UDPAddr) e
+ 	return nil
+ }
+ 
+-func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSender, key string, oAddrPort netip.AddrPort) {
++func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSender, key string, oAddrPort netip.AddrPort, private bool) {
+ 	defer func() {
+ 		sender.Close()
+ 		_ = pc.Close()
+-		closeAllLocalCoon(key)
++		closeAllLocalCoon(key, private)
+ 		natTable.Delete(key)
+ 	}()
+ 
+@@ -183,10 +187,14 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
+ 		fromUDPAddr, isUDPAddr := from.(*net.UDPAddr)
+ 		if !isUDPAddr {
+ 			fromUDPAddr = net.UDPAddrFromAddrPort(oAddrPort) // oAddrPort was Unmapped
+-			log.Warnln("server return a [%T](%s) which isn't a *net.UDPAddr, force replace to (%s), this may be caused by a wrongly implemented server", from, from, oAddrPort)
++			if !private {
++				log.Warnln("server return a [%T](%s) which isn't a *net.UDPAddr, force replace to (%s), this may be caused by a wrongly implemented server", from, from, oAddrPort)
++			}
+ 		} else if fromUDPAddr == nil {
+ 			fromUDPAddr = net.UDPAddrFromAddrPort(oAddrPort) // oAddrPort was Unmapped
+-			log.Warnln("server return a nil *net.UDPAddr, force replace to (%s), this may be caused by a wrongly implemented server", oAddrPort)
++			if !private {
++				log.Warnln("server return a nil *net.UDPAddr, force replace to (%s), this may be caused by a wrongly implemented server", oAddrPort)
++			}
+ 		}
+ 
+ 		fromAddrPort := fromUDPAddr.AddrPort()
+@@ -207,12 +215,14 @@ func handleUDPToLocal(writeBack C.WriteBack, pc C.PacketConn, sender C.PacketSen
+ 	}
+ }
+ 
+-func closeAllLocalCoon(lAddr string) {
++func closeAllLocalCoon(lAddr string, private bool) {
+ 	natTable.RangeForLocalConn(lAddr, func(key string, value *net.UDPConn) bool {
+ 		conn := value
+ 
+ 		conn.Close()
+-		log.Debugln("Closing TProxy local conn... lAddr=%s rAddr=%s", lAddr, key)
++		if !private {
++			log.Debugln("Closing TProxy local conn... lAddr=%s rAddr=%s", lAddr, key)
++		}
+ 		return true
+ 	})
+ }
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index 5ac79f3f8877f28ccef5d6f990069f66e8215da5..a24e66b53ed2d3e0e534942ae4e58dfe32e4b453 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -60,12 +60,13 @@ var (
+ 	udpInOnce sync.Once
+ 
+ 	// Outbound Rule
+-	mode = Rule
++	mode = atomic.NewInt32Enum(Rule)
+ 
+ 	// default timeout for UDP session
+ 	udpTimeout = 60 * time.Second
+ 
+ 	findProcessMode = atomic.NewInt32Enum(process.FindProcessStrict)
++	uidRulePolicies atomic.TypedValue[uidPolicy]
+ 
+ 	snifferDispatcher *sniffer.Dispatcher
+ 	sniffingEnable    = false
+@@ -102,7 +103,7 @@ func initUDP() {
+ func (t tunnel) HandleUDPPacket(packet C.UDPPacket, metadata *C.Metadata) {
+ 	udpInit.Do(initUDP)
+ 
+-	packetAdapter := C.NewPacketAdapter(packet, metadata)
++	packetAdapter := newUDPPacket(packet, metadata)
+ 	key := packetAdapter.Key()
+ 
+ 	hash := utils.MapHash(key)
+@@ -207,10 +208,12 @@ func Listeners() map[string]C.InboundListener {
+ 
+ // UpdateRules handle update rules
+ func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, rp map[string]P.RuleProvider) {
++	uidPolicy := collectUIDPolicy(newRules, newSubRule, rp)
+ 	configMux.Lock()
+ 	rules = newRules
+ 	ruleProviders = rp
+ 	subRules = newSubRule
++	uidRulePolicies.Store(uidPolicy)
+ 	configMux.Unlock()
+ }
+ 
+@@ -289,12 +292,12 @@ func UpdateSniffer(dispatcher *sniffer.Dispatcher) {
+ 
+ // Mode return current mode
+ func Mode() TunnelMode {
+-	return mode
++	return mode.Load()
+ }
+ 
+ // SetMode change the mode of tunnel
+ func SetMode(m TunnelMode) {
+-	mode = m
++	mode.Store(m)
+ }
+ 
+ func FindProcessMode() process.FindProcessMode {
+@@ -388,9 +391,13 @@ func resolveFlow(metadata *C.Metadata, originalDst netip.AddrPort) (proxy C.Prox
+ 				defer cancel()
+ 				ip, err := resolver.ResolveIP(ctx, metadata.Host)
+ 				if err != nil {
+-					log.Debugln("[DNS] resolve %s error: %s", metadata.Host, err.Error())
++					if !privateUIDRoute(metadata, nil) {
++						log.Debugln("[DNS] resolve %s error: %s", metadata.Host, err.Error())
++					}
+ 				} else {
+-					log.Debugln("[DNS] %s --> %s", metadata.Host, ip.String())
++					if !privateUIDRoute(metadata, nil) {
++						log.Debugln("[DNS] %s --> %s", metadata.Host, ip.String())
++					}
+ 					metadata.DstIP = ip
+ 				}
+ 				resolved = true
+@@ -419,7 +426,9 @@ func resolveFlow(metadata *C.Metadata, originalDst netip.AddrPort) (proxy C.Prox
+ 					// check package names
+ 					pkg, err := process.FindPackageName(metadata)
+ 					if err != nil {
+-						log.Debugln("[Process] find process error for %s: %v", metadata.String(), err)
++						if !metadata.PrivateUID {
++							log.Debugln("[Process] find process error for %s: %v", metadata.String(), err)
++						}
+ 					} else {
+ 						metadata.Process = pkg
+ 					}
+@@ -448,7 +457,10 @@ func resolveFlow(metadata *C.Metadata, originalDst netip.AddrPort) (proxy C.Prox
+ 			lookup = process.AndroidOwnerUID
+ 		}
+ 		network, local := metadata.NetWork.String(), metadata.SourceAddrPort()
+-		helper.FindUID = sync.OnceValue(func() uint32 { return lookup(network, local, originalDst) })
++		helper.FindUID = sync.OnceValue(func() uint32 {
++			metadata.PrivateUID = true
++			return lookup(network, local, originalDst)
++		})
+ 	}
+ 	switch FindProcessMode() {
+ 	case process.FindProcessAlways:
+@@ -465,7 +477,7 @@ func resolveFlow(metadata *C.Metadata, originalDst netip.AddrPort) (proxy C.Prox
+ 		helper.FindProcess = nil
+ 	}
+ 
+-	switch mode {
++	switch Mode() {
+ 	case Direct:
+ 		proxy = proxies["DIRECT"]
+ 	case Global:
+@@ -493,23 +505,23 @@ func handleUDPConn(packet C.PacketAdapter) {
+ 	metadata := packet.Metadata()
+ 	if !metadata.Valid() {
+ 		packet.Drop()
+-		log.Warnln("[Metadata] not valid: %#v", metadata)
++		if !privateUIDRoute(metadata, nil) {
++			log.Warnln("[Metadata] not valid: %#v", metadata)
++		}
+ 		return
+ 	}
+ 	fixMetadata(metadata) // fix some metadata not set via metadata.SetRemoteAddr or metadata.SetRemoteAddress
+ 
+ 	if err := preHandleMetadata(metadata.Clone()); err != nil { // precheck without modify metadata
+ 		packet.Drop()
+-		log.Debugln("[Metadata PreHandle] error: %s", err)
++		if !privateUIDRoute(metadata, nil) {
++			log.Debugln("[Metadata PreHandle] error: %s", err)
++		}
+ 		return
+ 	}
+ 
+ 	key := packet.Key()
+-	if metadata.Type == C.TUN && process.AndroidUIDEnabled() {
+-		// The source-only NAT key would reuse an earlier owner's route for
+-		// another destination with the same local UDP port.
+-		key = "uid-tun/" + key + "/" + metadata.AddrPort().String()
+-	}
++	originalDst := metadata.AddrPort()
+ 	sender, loaded := natTable.GetOrCreate(key, func() C.PacketSender {
+ 		sender := newPacketSender()
+ 		if sniffingEnable && snifferDispatcher.Enable() {
+@@ -523,15 +535,19 @@ func handleUDPConn(packet C.PacketAdapter) {
+ 			metadata = metadata.Clone() // don't modify PacketAdapter's metadata
+ 
+ 			if err := sender.DoSniff(metadata); err != nil {
+-				log.Warnln("[UDP] DoSniff error: %s", err.Error())
++				if !metadata.PrivateUID {
++					log.Warnln("[UDP] DoSniff error: %s", err.Error())
++				}
+ 				return nil, nil, err
+ 			}
+ 
+ 			_ = preHandleMetadata(metadata) // error was pre-checked
+ 
+-			proxy, rule, err := resolveFlow(metadata, originMetadata.AddrPort())
++			proxy, rule, err := resolveFlow(metadata, originalDst)
+ 			if err != nil {
+-				log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
++				if !metadata.PrivateUID {
++					log.Warnln("[UDP] Parse metadata failed: %s", err.Error())
++				}
+ 				return nil, nil, err
+ 			}
+ 
+@@ -554,7 +570,7 @@ func handleUDPConn(packet C.PacketAdapter) {
+ 			oAddrPort := dialMetadata.AddrPort()
+ 			writeBackProxy := nat.NewWriteBackProxy(packet)
+ 
+-			go handleUDPToLocal(writeBackProxy, pc, sender, key, oAddrPort)
++			go handleUDPToLocal(writeBackProxy, pc, sender, key, oAddrPort, metadata.PrivateUID)
+ 			return pc, writeBackProxy, nil
+ 		}
+ 
+@@ -582,8 +598,11 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 	}(connCtx.Conn())
+ 
+ 	metadata := connCtx.Metadata()
++	metadata.PrivateUID = privateUIDInbound(metadata)
+ 	if !metadata.Valid() {
+-		log.Warnln("[Metadata] not valid: %#v", metadata)
++		if !privateUIDRoute(metadata, nil) {
++			log.Warnln("[Metadata] not valid: %#v", metadata)
++		}
+ 		return
+ 	}
+ 	fixMetadata(metadata) // fix some metadata not set via metadata.SetRemoteAddr or metadata.SetRemoteAddress
+@@ -591,7 +610,9 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 	originalDst := metadata.AddrPort()
+ 	preHandleFailed := false
+ 	if err := preHandleMetadata(metadata); err != nil {
+-		log.Debugln("[Metadata PreHandle] error: %s", err)
++		if !privateUIDRoute(metadata, nil) {
++			log.Debugln("[Metadata PreHandle] error: %s", err)
++		}
+ 		preHandleFailed = true
+ 	}
+ 
+@@ -608,8 +629,10 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 
+ 	// If both trials have failed, we can do nothing but give up
+ 	if preHandleFailed {
+-		log.Debugln("[Metadata PreHandle] failed to sniff a domain for connection %s --> %s, give up",
+-			metadata.SourceDetail(), metadata.RemoteAddress())
++		if !privateUIDRoute(metadata, nil) {
++			log.Debugln("[Metadata PreHandle] failed to sniff a domain for connection %s --> %s, give up",
++				metadata.SourceDetail(), metadata.RemoteAddress())
++		}
+ 		return
+ 	}
+ 
+@@ -626,7 +649,9 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 
+ 	proxy, rule, err := resolveFlow(metadata, originalDst)
+ 	if err != nil {
+-		log.Warnln("[Metadata] parse failed: %s", err.Error())
++		if !metadata.PrivateUID {
++			log.Warnln("[Metadata] parse failed: %s", err.Error())
++		}
+ 		return
+ 	}
+ 
+@@ -721,9 +746,9 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
+ 		} else {
+ 			log.Infoln("[%s] %s --> %s match %s using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), rule.RuleType().String(), remoteConn.Chains().String())
+ 		}
+-	case mode == Global:
++	case Mode() == Global:
+ 		log.Infoln("[%s] %s --> %s using GLOBAL", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
+-	case mode == Direct:
++	case Mode() == Direct:
+ 		log.Infoln("[%s] %s --> %s using DIRECT", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress())
+ 	default:
+ 		log.Infoln("[%s] %s --> %s doesn't match any rule using %s", strings.ToUpper(metadata.NetWork.String()), metadata.SourceDetail(), metadata.RemoteAddress(), remoteConn.Chains().String())
+@@ -731,7 +756,7 @@ func logMetadata(metadata *C.Metadata, rule C.Rule, remoteConn C.Connection) {
+ }
+ 
+ func privateUIDRoute(metadata *C.Metadata, rule C.Rule) bool {
+-	return metadata.Type == C.TUN && process.AndroidUIDEnabled() || rule != nil && rule.RuleType() == C.Uid
++	return metadata.PrivateUID || metadata.Type == C.TUN && process.AndroidUIDEnabled() || rule != nil && rule.RuleType() == C.Uid
+ }
+ 
+ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, error) {
+diff --git a/tunnel/uid_android_test.go b/tunnel/uid_android_test.go
+index d67abda4cd352983b447f2305273b6720e7ff73c..8d2bf671aec2c1687f485552750175f084c27689 100644
+--- a/tunnel/uid_android_test.go
++++ b/tunnel/uid_android_test.go
+@@ -1,13 +1,25 @@
+ package tunnel
+ 
+ import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
+ 	"net/netip"
+ 	"os"
+ 	"strconv"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/metacubex/mihomo/component/process"
+ 	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/listener/sing"
++	R "github.com/metacubex/mihomo/rules"
++	RC "github.com/metacubex/mihomo/rules/common"
++	"github.com/metacubex/mihomo/tunnel/statistic"
++	"github.com/metacubex/sing/common/buf"
++	M "github.com/metacubex/sing/common/metadata"
++	"github.com/metacubex/sing/common/network"
+ )
+ 
+ // On Android the fixture supplies live endpoints owned by a different UID.
+@@ -40,7 +52,7 @@ func TestAndroidUIDNativeFlow(t *testing.T) {
+ 		m.DstIP = netip.Addr{}
+ 		m.Host = "mapped.invalid"
+ 		p, rule, err := resolveFlow(m, remote)
+-		if err != nil || p.Name() != "beta" || rule.RuleType() != C.Uid || m.Process != "" || m.ProcessPath != "" {
++		if err != nil || p.Name() != "beta" || rule.RuleType() != C.Uid || m.Uid != 0 || m.Process != "" || m.ProcessPath != "" {
+ 			t.Fatalf("%s %s could not use socket owner", typ, network)
+ 		}
+ 		t.Logf("%s %s chose second UID rule without process name", typ, network)
+@@ -51,4 +63,106 @@ func TestAndroidUIDNativeFlow(t *testing.T) {
+ 			}
+ 		}
+ 	}
++	if network == C.UDP {
++		t.Run("unchanged-modes", func(t *testing.T) { uidUnrelatedModes(t, local) })
++		for _, typ := range []C.Type{C.TUN, C.TPROXY} {
++			t.Run(typ.String()+"/deny-ip-and-port", func(t *testing.T) { uidDenyOtherDestinations(t, typ, local, uint32(uid)) })
++			for _, reverse := range []bool{false, true} {
++				name := typ.String() + "/port-first"
++				if reverse {
++					name = typ.String() + "/uid-first"
++				}
++				t.Run(name, func(t *testing.T) { uidLiveDestinations(t, typ, local, uint32(uid), reverse) })
++			}
++		}
++	}
++}
++
++// The unconnected socket belongs to the other APK. Feed the actual sing TUN
++// handler or the TProxy tunnel boundary, keeping its first allowed route live.
++func uidDenyOtherDestinations(t *testing.T, typ C.Type, local netip.AddrPort, uid uint32) {
++	blocked := make(chan uidDial, 3)
++	live := make(chan *net.UDPConn, 3)
++	UpdateProxies(map[string]C.Proxy{
++		"allow": &uidLiveProxy{&uidProxy{name: "allow"}, live},
++		"deny":  &uidProxy{name: "deny", calls: blocked},
++	}, nil)
++	defer func() {
++		for len(live) > 0 {
++			(<-live).Close()
++		}
++		deadline := time.Now().Add(time.Second)
++		for len(statistic.DefaultManager.Snapshot().Connections) != 0 {
++			if time.Now().After(deadline) {
++				t.Fatal("allowed tracker survived close")
++			}
++			time.Sleep(time.Millisecond)
++		}
++	}()
++	sink, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer sink.Close()
++	allowed := sink.LocalAddr().(*net.UDPAddr).AddrPort()
++	policy, err := R.ParseRule("AND", fmt.Sprintf("((UID,%d),(DST-PORT,%d),(IP-CIDR,127.0.0.1/32))", uid, allowed.Port()), "allow", nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	UpdateRules([]C.Rule{policy, RC.NewMatch("deny")}, nil, nil)
++	h := &sing.ListenerHandler{ListenerConfig: sing.ListenerConfig{Tunnel: Tunnel, Type: C.TUN}}
++	send := func(dst netip.AddrPort) {
++		if typ == C.TUN {
++			h.NewPacket(context.Background(), local, buf.As([]byte("question")), M.Metadata{Source: M.SocksaddrFromNetIP(local), Destination: M.SocksaddrFromNetIP(dst)}, func(network.PacketConn) network.PacketWriter { return uidNoReply{} })
++		} else {
++			Tunnel.HandleUDPPacket(&uidLivePacket{uidDatagram: &uidDatagram{source: local, dropped: make(chan struct{})}}, &C.Metadata{Type: typ, NetWork: C.UDP, SrcIP: local.Addr(), SrcPort: local.Port(), DstIP: dst.Addr(), DstPort: dst.Port()})
++		}
++	}
++	read := func(s *net.UDPConn, d time.Duration) (netip.AddrPort, error) {
++		_ = s.SetReadDeadline(time.Now().Add(d))
++		var b [16]byte
++		n, addr, e := s.ReadFromUDPAddrPort(b[:])
++		if e == nil && string(b[:n]) != "question" {
++			t.Fatal("wrong payload")
++		}
++		return addr, e
++	}
++	send(allowed)
++	peer, err := read(sink, time.Second)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, address := range []*net.UDPAddr{{IP: net.IPv4(127, 0, 0, 1)}, {IP: net.IPv4(127, 0, 0, 2), Port: int(allowed.Port())}} {
++		other, err := net.ListenUDP("udp4", address)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer other.Close()
++		dst := other.LocalAddr().(*net.UDPAddr).AddrPort()
++		send(dst)
++		select {
++		case call := <-blocked:
++			if call.adapter != "deny" || call.meta.AddrPort() != dst {
++				t.Fatal("unexpected denial")
++			}
++		case <-time.After(time.Second):
++			t.Fatal("no separate denial for second destination")
++		}
++		if _, err := read(other, 40*time.Millisecond); !errors.Is(err, os.ErrDeadlineExceeded) {
++			t.Fatal("blocked destination received a packet or could not be checked", err)
++		}
++	}
++	send(allowed)
++	again, err := read(sink, time.Second)
++	if err != nil || again != peer || len(live) != 1 {
++		t.Fatal("lost allowed session", err)
++	}
++	t.Log("original route reused, changed IP and changed port each denied with no delivery")
++}
++
++type uidNoReply struct{}
++
++func (uidNoReply) WritePacket(b *buf.Buffer, _ M.Socksaddr) error {
++	b.Release()
++	return errors.New("unexpected reply")
+ }
+diff --git a/tunnel/uid_datagram.go b/tunnel/uid_datagram.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..34136eac65d03e19ba615047c5938968e2595d67
+--- /dev/null
++++ b/tunnel/uid_datagram.go
+@@ -0,0 +1,94 @@
++package tunnel
++
++import (
++	"runtime"
++
++	"github.com/metacubex/mihomo/component/process"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/constant/features"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++// Only remember predicates that can use UID. Wrapper switches and classical
++// provider publications can change without another UpdateRules call.
++type uidPredicate struct {
++	wrapper  C.RuleWrapper
++	provider P.RuleProvider
++}
++
++type uidPolicy []uidPredicate
++
++func collectUIDPolicy(roots []C.Rule, sub map[string][]C.Rule, providers map[string]P.RuleProvider) uidPolicy {
++	var policy uidPolicy
++	collect := func(rules []C.Rule) {
++		for _, r := range rules {
++			wrapper, _ := r.(C.RuleWrapper)
++			if wrapper != nil {
++				r = wrapper.Unwrap()
++			}
++			if C.UsesUID(r) {
++				policy = append(policy, uidPredicate{wrapper, nil})
++				continue
++			}
++			for _, name := range r.ProviderNames() {
++				if p := providers[name]; p != nil && p.Behavior() == P.Classical {
++					policy = append(policy, uidPredicate{wrapper, p})
++				}
++			}
++		}
++	}
++	collect(roots)
++	// Inbounds and rematch can enter any of the named lists directly.
++	for _, rules := range sub {
++		collect(rules)
++	}
++	return policy
++}
++
++func (p uidPolicy) active() bool {
++	for _, item := range p {
++		if item.wrapper != nil && item.wrapper.IsDisabled() {
++			continue
++		}
++		if item.provider == nil {
++			return true
++		}
++		if s, ok := item.provider.Strategy().(interface{ UsesUID() bool }); ok && s.UsesUID() {
++			return true
++		}
++	}
++	return false
++}
++
++func nativeUIDPolicy() bool {
++	return !features.CMFA && Mode() == Rule && FindProcessMode() != process.FindProcessOff && uidRulePolicies.Load().active()
++}
++
++func privateUIDInbound(m *C.Metadata) bool {
++	if m.Type == C.TUN && process.AndroidUIDEnabled() {
++		return true
++	}
++	return runtime.GOOS == "android" && (m.Type == C.TUN || m.Type == C.TPROXY || m.Type == C.REDIR) && m.SpecialProxy == "" && nativeUIDPolicy()
++}
++
++// Use the original tuple, before sniffing or fake-IP rewriting. Source-only
++// senders retain the first outbound and never evaluate rules for later packets.
++func uidDatagramKey(source string, m *C.Metadata) string {
++	switch m.Type {
++	case C.TUN:
++		return "uid-tun/" + source + "/" + m.AddrPort().String()
++	case C.TPROXY:
++		return "uid-tproxy/" + source + "/" + m.AddrPort().String()
++	}
++	return source
++}
++
++func newUDPPacket(packet C.UDPPacket, m *C.Metadata) C.PacketAdapter {
++	m.PrivateUID = privateUIDInbound(m)
++	if m.PrivateUID && (m.Type == C.TUN || m.Type == C.TPROXY) {
++		fixMetadata(m)
++		key := uidDatagramKey(packet.LocalAddr().String(), m)
++		return C.NewPacketAdapterWithKey(packet, m, key)
++	}
++	return C.NewPacketAdapter(packet, m)
++}
+diff --git a/tunnel/uid_datagram_linux_test.go b/tunnel/uid_datagram_linux_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..247c839357f3c7ab2d8cf89ad2828c544b34e42f
+--- /dev/null
++++ b/tunnel/uid_datagram_linux_test.go
+@@ -0,0 +1,276 @@
++package tunnel
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net"
++	"net/netip"
++	"strconv"
++	"strings"
++	"testing"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/log"
++	RC "github.com/metacubex/mihomo/rules/common"
++	RW "github.com/metacubex/mihomo/rules/wrapper"
++	"github.com/metacubex/mihomo/tunnel/statistic"
++)
++
++// Keep both destinations alive. An adapter that returns an immediate dial
++// error deletes the sender and cannot reproduce cross-destination reuse.
++type uidTestPacketConn struct {
++	*net.UDPConn
++	chain C.Chain
++}
++
++func (p *uidTestPacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
++	data = make([]byte, 65535)
++	var n int
++	n, addr, err = p.ReadFrom(data)
++	return data[:n], nil, addr, err
++}
++func (p *uidTestPacketConn) Chains() C.Chain                               { return p.chain }
++func (p *uidTestPacketConn) ProviderChains() C.Chain                       { return nil }
++func (p *uidTestPacketConn) AppendToChains(a C.ProxyAdapter)               { p.chain = append(p.chain, a.Name()) }
++func (p *uidTestPacketConn) RemoteDestination() string                     { return "127.0.0.1" }
++func (p *uidTestPacketConn) ResolveUDP(context.Context, *C.Metadata) error { return nil }
++
++type uidLiveProxy struct {
++	*uidProxy
++	listen chan *net.UDPConn
++}
++
++func (p *uidLiveProxy) ListenPacketContext(context.Context, *C.Metadata) (C.PacketConn, error) {
++	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		return nil, err
++	}
++	p.listen <- c
++	return &uidTestPacketConn{UDPConn: c, chain: C.Chain{p.name}}, nil
++}
++
++type uidLivePacket struct {
++	*uidDatagram
++	reply  chan string
++	natKey string
++}
++
++func (p *uidLivePacket) SetNATKey(key string) { p.natKey = key }
++func (p *uidLivePacket) Data() []byte         { return []byte("question") }
++func (p *uidLivePacket) WriteBack(b []byte, a net.Addr) (int, error) {
++	p.reply <- string(b) + "/" + a.String()
++	return len(b), nil
++}
++
++// This is the JSON snapshot used by both GET and WebSocket /connections.
++func checkUIDSnapshot(t *testing.T, source, dst netip.AddrPort, want, payload string) {
++	t.Helper()
++	data, err := json.Marshal(statistic.DefaultManager.Snapshot())
++	if err != nil {
++		t.Fatal(err)
++	}
++	var snapshot struct {
++		Connections []struct {
++			Metadata struct {
++				UID                                                              *uint32
++				Process, ProcessPath, SourcePort, DestinationPort, DestinationIP string
++			}
++			Chains            []string
++			Rule, RulePayload string
++		}
++	}
++	if err := json.Unmarshal(data, &snapshot); err != nil {
++		t.Fatal(err)
++	}
++	var raw struct {
++		Connections []struct {
++			Metadata map[string]json.RawMessage `json:"metadata"`
++		} `json:"connections"`
++	}
++	if err := json.Unmarshal(data, &raw); err != nil {
++		t.Fatal(err)
++	}
++	for _, connection := range raw.Connections {
++		if _, leaked := connection.Metadata["PrivateUID"]; leaked {
++			t.Fatal("internal UID lookup marker leaked through /connections JSON")
++		}
++	}
++	n := 0
++	for _, c := range snapshot.Connections {
++		m := c.Metadata
++		if m.SourcePort != strconv.Itoa(int(source.Port())) || m.DestinationPort != strconv.Itoa(int(dst.Port())) || m.DestinationIP != dst.Addr().String() {
++			continue
++		}
++		n++
++		if len(c.Chains) != 1 || c.Chains[0] != want {
++			t.Errorf("route %v, want %s", c.Chains, want)
++		}
++		if m.UID == nil || *m.UID != 0 || m.Process != "" || m.ProcessPath != "" {
++			t.Error("owner-only lookup published process metadata")
++		}
++		if want == "beta" && (c.Rule != "Uid" || c.RulePayload != payload) {
++			t.Error("missing UID range decision")
++		}
++	}
++	if n != 1 {
++		t.Errorf("live destination has %d trackers, want 1 for %s", n, want)
++	}
++}
++
++func uidLiveDestinations(t *testing.T, typ C.Type, source netip.AddrPort, uid uint32, reverse bool) {
++	t.Helper()
++	logEvents := log.Subscribe()
++	defer log.UnSubscribe(logEvents)
++	listen := make(chan *net.UDPConn, 8)
++	proxies := map[string]C.Proxy{}
++	for _, name := range []string{"alpha", "beta", "fallback"} {
++		proxies[name] = &uidLiveProxy{&uidProxy{name: name}, listen}
++	}
++	UpdateProxies(proxies, nil)
++	OnRunning()
++	var dsts [2]*net.UDPConn
++	for i := range dsts {
++		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer c.Close()
++		dsts[i] = c
++	}
++	port, err := RC.NewPort(strconv.Itoa(dsts[0].LocalAddr().(*net.UDPAddr).Port), "alpha", C.DstPort)
++	if err != nil {
++		t.Fatal(err)
++	}
++	payload := fmt.Sprintf("%d-%d", uid-1, uid+1)
++	rule, err := RC.NewUid(payload, "beta")
++	if err != nil {
++		t.Fatal(err)
++	}
++	owner := RW.NewRuleWrapper(rule)
++	UpdateRules([]C.Rule{port, owner, RC.NewMatch("fallback")}, nil, nil)
++	opened := map[netip.AddrPort]string{}
++	var keys [2]string
++	var returns [2]*net.UDPConn
++	defer func() {
++		for len(listen) > 0 {
++			(<-listen).Close()
++		}
++		deadline := time.Now().Add(2 * time.Second)
++		for len(statistic.DefaultManager.Snapshot().Connections) > 0 {
++			if time.Now().After(deadline) {
++				t.Fatal("tracker did not retire")
++			}
++			time.Sleep(time.Millisecond)
++		}
++	}()
++	for _, i := range []int{0, 1, 0, 1} {
++		if reverse {
++			i = 1 - i
++		}
++		sink := dsts[i]
++		dst := sink.LocalAddr().(*net.UDPAddr).AddrPort()
++		want := []string{"alpha", "beta"}[i]
++		m := &C.Metadata{Type: typ, NetWork: C.UDP, SrcIP: source.Addr(), SrcPort: source.Port(), DstIP: dst.Addr(), DstPort: dst.Port()}
++		pkt := &uidLivePacket{uidDatagram: &uidDatagram{source: source, dropped: make(chan struct{})}, reply: make(chan string, 1)}
++		Tunnel.HandleUDPPacket(pkt, m)
++		_ = sink.SetReadDeadline(time.Now().Add(2 * time.Second))
++		var buf [64]byte
++		n, addr, err := sink.ReadFromUDP(buf[:])
++		if err != nil || string(buf[:n]) != "question" {
++			t.Fatalf("outbound delivery: %v", err)
++		}
++		if prev := opened[dst]; prev != "" && prev != addr.String() {
++			t.Error("same destination lost its session")
++		}
++		if opened[dst] == "" {
++			keys[i] = pkt.natKey
++			if keys[i] == "" {
++				t.Fatal("missing writeback NAT key")
++			}
++			returns[i], err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer returns[i].Close()
++			if !natTable.AddForLocalConn(keys[i], "reply", returns[i]) {
++				t.Fatal("writeback key not found in the sender table")
++			}
++		} else if keys[i] != pkt.natKey {
++			t.Fatal("writeback key changed")
++		}
++		opened[dst] = addr.String()
++		if _, err = sink.WriteToUDP([]byte("answer"), addr); err != nil {
++			t.Fatal(err)
++		}
++		select {
++		case got := <-pkt.reply:
++			if got != "answer/"+dst.String() {
++				t.Fatalf("wrong writeback %s", got)
++			}
++		case <-time.After(2 * time.Second):
++			t.Fatal("missing response")
++		}
++		select {
++		case <-pkt.dropped:
++		case <-time.After(time.Second):
++			t.Fatal("packet not released")
++		}
++		checkUIDSnapshot(t, source, dst, want, payload)
++	}
++	if len(listen) != 2 || owner.HitCount() != 1 {
++		t.Fatalf("%s UDP: got %d live adapters and %d UID hits, want 2 and 1", typ, len(listen), owner.HitCount())
++	}
++	if len(opened) != 2 || opened[dsts[0].LocalAddr().(*net.UDPAddr).AddrPort()] == opened[dsts[1].LocalAddr().(*net.UDPAddr).AddrPort()] {
++		t.Error("one sender carried both destinations")
++	}
++	// Retire one route independently, then the other. Check the actual NAT
++	// entries and return socket lifetimes as well as the public trackers.
++	for j := 0; j < 2; j++ {
++		i := j
++		if reverse {
++			i = 1 - i
++		}
++		if err := (<-listen).Close(); err != nil {
++			t.Fatal(err)
++		}
++		until := time.Now().Add(2 * time.Second)
++		for natTable.GetForLocalConn(keys[i], "reply") != nil {
++			if time.Now().After(until) {
++				t.Fatal("return socket not retired")
++			}
++			time.Sleep(time.Millisecond)
++		}
++		if err := returns[i].SetDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
++			t.Fatalf("orphaned return socket: %v", err)
++		}
++		if j == 0 && (natTable.GetForLocalConn(keys[1-i], "reply") != returns[1-i] || returns[1-i].SetDeadline(time.Time{}) != nil) {
++			t.Fatal("other destination's return socket lost")
++		}
++	}
++	t.Log("two independent loopback senders, four replies, one UID hit, owner-only uid=0, both NAT entries retired")
++	barrier := "uid-datagram-log-barrier"
++	log.Debugln("%s", barrier)
++	sensitive := []string{source.String(), dsts[0].LocalAddr().String(), dsts[1].LocalAddr().String()}
++	deadline := time.After(time.Second)
++	for {
++		select {
++		case event := <-logEvents:
++			if strings.Contains(event.Payload, barrier) {
++				return
++			}
++			for _, value := range sensitive {
++				if strings.Contains(event.Payload, value) {
++					t.Fatalf("per-flow endpoint escaped into Android UID routing log: %s", event.Payload)
++				}
++			}
++			if strings.Contains(event.Payload, strconv.Itoa(int(uid))) || strings.Contains(event.Payload, payload) {
++				t.Fatalf("socket owner UID escaped into log: %s", event.Payload)
++			}
++		case <-deadline:
++			t.Fatal("timed out draining routing log events")
++		}
++	}
++}
+diff --git a/tunnel/uid_linux_test.go b/tunnel/uid_linux_test.go
+index 150097207f09d5ee553b3e6b3f7ee1645a2cb815..871fa69eb385af7b62e7e7b5a864fb98ab4ad0c8 100644
+--- a/tunnel/uid_linux_test.go
++++ b/tunnel/uid_linux_test.go
+@@ -11,14 +11,20 @@ import (
+ 	"net/netip"
+ 	"os"
+ 	"os/exec"
++	"runtime"
+ 	"strconv"
+ 	"testing"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/component/process"
+ 	"github.com/metacubex/mihomo/component/resolver"
++	"github.com/metacubex/mihomo/component/resource"
+ 	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++	R "github.com/metacubex/mihomo/rules"
+ 	RC "github.com/metacubex/mihomo/rules/common"
++	RP "github.com/metacubex/mihomo/rules/provider"
++	RW "github.com/metacubex/mihomo/rules/wrapper"
+ )
+ 
+ type uidMapping struct{ resolver.Enhancer }
+@@ -91,7 +97,7 @@ func uidDispatch(t *testing.T, m *C.Metadata, calls chan uidDial, expected strin
+ 		Tunnel.HandleTCPConn(a, m)
+ 	} else {
+ 		packet := &uidDatagram{source: m.SourceAddrPort(), dropped: make(chan struct{})}
+-		handleUDPConn(C.NewPacketAdapter(packet, m))
++		handleUDPConn(newUDPPacket(packet, m))
+ 		select {
+ 		case <-packet.dropped:
+ 		case <-time.After(2 * time.Second):
+@@ -111,6 +117,118 @@ func uidDispatch(t *testing.T, m *C.Metadata, calls chan uidDial, expected strin
+ 	}
+ }
+ 
++func TestUIDDatagramIsolationPolicy(t *testing.T) {
++	uid, err := RC.NewUid("10079", "beta")
++	if err != nil {
++		t.Fatal(err)
++	}
++	rule := RW.NewRuleWrapper(uid)
++	policy := collectUIDPolicy([]C.Rule{rule}, nil, nil)
++	if !policy.active() {
++		t.Fatal("direct UID policy was not detected")
++	}
++	rule.SetDisabled(true)
++	if policy.active() {
++		t.Fatal("disabled UID rule kept policy enabled")
++	}
++	rule.SetDisabled(false)
++	if !policy.active() {
++		t.Fatal("re-enabled UID rule did not reactivate policy")
++	}
++	if collectUIDPolicy([]C.Rule{RC.NewMatch("beta")}, nil, nil).active() {
++		t.Fatal("unrelated rule enabled isolation")
++	}
++	if !collectUIDPolicy(nil, map[string][]C.Rule{"apps": {uid}}, nil).active() {
++		t.Fatal("named sub-rules were ignored")
++	}
++	if !collectUIDPolicy([]C.Rule{uid}, nil, nil).active() {
++		t.Fatal("unwrapped rule was ignored")
++	}
++	for _, test := range []struct {
++		typ, payload string
++		want         bool
++	}{
++		{"AND", "((NETWORK,udp),(UID,10079))", true},
++		{"NOT", "((UID,10079))", true},
++		{"OR", "((DOMAIN,uid.example),(DST-PORT,53))", false},
++	} {
++		r, err := R.ParseRule(test.typ, test.payload, "out", nil, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if collectUIDPolicy([]C.Rule{RW.NewRuleWrapper(r)}, nil, nil).active() != test.want {
++			t.Error(test.typ)
++		}
++	}
++	source := "127.0.0.1:12000"
++	m := &C.Metadata{Type: C.TUN, DstIP: netip.MustParseAddr("192.0.2.1"), DstPort: 53}
++	k1 := uidDatagramKey(source, m)
++	m.DstIP = netip.MustParseAddr("192.0.2.2")
++	if k1 == uidDatagramKey(source, m) {
++		t.Fatal("different IPs share the same key")
++	}
++	m.Type = C.REDIR
++	if uidDatagramKey(source, m) != source {
++		t.Fatal("unexpected REDIR key change")
++	}
++}
++
++func TestUIDDatagramClassicalPolicy(t *testing.T) {
++	set, err := RP.NewRuleSet("apps", "beta", false, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, tc := range []struct {
++		rule string
++		want bool
++	}{{"DOMAIN,uid.example", false}, {"UID,10079", true}, {"AND,((DST-PORT,53),(UID,10100))", true}} {
++		provider := RP.NewInlineProvider("apps", P.Classical, []string{tc.rule}, R.ParseRule)
++		if got := collectUIDPolicy([]C.Rule{set}, nil, map[string]P.RuleProvider{"apps": provider}).active(); got != tc.want {
++			t.Fatalf("%s: got %v", tc.rule, got)
++		}
++	}
++}
++
++func TestUIDDatagramProviderRefresh(t *testing.T) {
++	RP.SetTunnel(Tunnel)
++	p := RP.NewRuleSetProvider("apps", P.Classical, P.TextRule, 0, resource.NewFileVehicle(t.TempDir()+"/apps"), nil, nil, R.ParseRule).(*RP.RuleSetProvider)
++	defer p.Close()
++	r, err := R.ParseRule("AND", "((NETWORK,udp),(RULE-SET,apps))", "apps", nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	policy := collectUIDPolicy([]C.Rule{r}, nil, map[string]P.RuleProvider{"apps": p})
++	if policy.active() {
++		t.Fatal("empty set enabled isolation")
++	}
++	stop, done := make(chan struct{}), make(chan struct{})
++	go func() {
++		defer close(done)
++		for {
++			select {
++			case <-stop:
++				return
++			default:
++			}
++			_ = policy.active()
++			p.Match(&C.Metadata{}, C.RuleMatchHelper{FindUID: func() uint32 { return 10100 }})
++		}
++	}()
++	defer func() { close(stop); <-done }()
++	for i := 0; i < 10; i++ {
++		raw := "AND,((NETWORK,udp),(UID,10100))"
++		if i%2 != 0 {
++			raw = "DOMAIN,uid.example"
++		}
++		if _, _, err := p.SideUpdate([]byte(raw)); err != nil {
++			t.Fatal(err)
++		}
++		if policy.active() != (i%2 == 0) {
++			t.Fatal("stale UID policy after provider update")
++		}
++	}
++}
++
+ func TestAndroidUIDRouting(t *testing.T) {
+ 	// Launch only this test in its own core process. Socket selection is a
+ 	// launch option and must not be reset while a tunnel might be running.
+@@ -119,9 +237,11 @@ func TestAndroidUIDRouting(t *testing.T) {
+ 		defer cancel()
+ 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAndroidUIDRouting$", "-test.v")
+ 		cmd.Env = append(os.Environ(), "MIHOMET_TEST_UID_CHILD=1")
+-		if data, err := cmd.CombinedOutput(); err != nil {
++		data, err := cmd.CombinedOutput()
++		if err != nil {
+ 			t.Fatalf("routing: %s (%v)", data, err)
+ 		}
++		t.Logf("%s", data)
+ 		return
+ 	}
+ 	calls := uidRules(t, 10079, 110080)
+@@ -197,4 +317,85 @@ func TestAndroidUIDRouting(t *testing.T) {
+ 		c.Close()
+ 		t.Fatal("duplicate or unrelated IPC request")
+ 	}
++	for _, reverse := range []bool{false, true} {
++		done := make(chan error, 1)
++		go func() {
++			_ = ln.SetDeadline(time.Now().Add(2 * time.Second))
++			c, e := ln.Accept()
++			if e != nil {
++				done <- e
++				return
++			}
++			defer c.Close()
++			_ = c.SetDeadline(time.Now().Add(time.Second))
++			var b [40]byte
++			if _, e = io.ReadFull(c, b[:]); e != nil || b[1] != 17 || binary.BigEndian.Uint16(b[4:6]) != 1234 {
++				done <- fmt.Errorf("live UDP request: %v", e)
++				return
++			}
++			done <- binary.Write(c, binary.BigEndian, int32(110080))
++		}()
++		uidLiveDestinations(t, C.TUN, m.SourceAddrPort(), 110080, reverse)
++		if err := <-done; err != nil {
++			t.Fatal(err)
++		}
++	}
++	t.Log("IPC TUN kept both live destinations separate in both orders")
++}
++
++func TestUIDDatagramUnrelatedModes(t *testing.T) {
++	uidUnrelatedModes(t, netip.MustParseAddrPort("127.0.0.1:40242"))
++}
++
++func uidUnrelatedModes(t *testing.T, local netip.AddrPort) {
++	t.Helper()
++	defer UpdateRules(rules, subRules, ruleProviders)
++	defer SetMode(Mode())
++	defer SetFindProcessMode(FindProcessMode())
++	r, err := RC.NewUid("10100", "apps")
++	if err != nil {
++		t.Fatal(err)
++	}
++	wrapped := RW.NewRuleWrapper(r)
++	UpdateRules([]C.Rule{wrapped}, nil, nil)
++	key := func(in C.Type, special string) string {
++		m := &C.Metadata{Type: in, NetWork: C.UDP, SrcIP: local.Addr(), SrcPort: local.Port(), DstIP: netip.MustParseAddr("198.18.0.9"), DstPort: 443, SpecialProxy: special}
++		return newUDPPacket(&uidDatagram{source: local}, m).Key()
++	}
++	for _, typ := range []C.Type{C.REDIR, C.INNER, C.SOCKS5} {
++		if key(typ, "") != local.String() {
++			t.Error("unexpected isolation", typ)
++		}
++	}
++	for _, typ := range []C.Type{C.TUN, C.TPROXY} {
++		SetMode(Rule)
++		SetFindProcessMode(process.FindProcessStrict)
++		if (key(typ, "") != local.String()) != (runtime.GOOS == "android") {
++			t.Fatal("platform key", typ)
++		}
++		if key(typ, "forced") != local.String() {
++			t.Fatal("forced proxy isolated")
++		}
++		wrapped.SetDisabled(true)
++		if key(typ, "") != local.String() {
++			t.Fatal("disabled UID rule isolated")
++		}
++		wrapped.SetDisabled(false)
++		SetFindProcessMode(process.FindProcessOff)
++		if key(typ, "") != local.String() {
++			t.Fatal("off isolated")
++		}
++		SetFindProcessMode(process.FindProcessStrict)
++		for _, mode := range []TunnelMode{Direct, Global} {
++			SetMode(mode)
++			if key(typ, "") != local.String() {
++				t.Fatal(mode, "isolated")
++			}
++		}
++	}
++	SetMode(Rule)
++	UpdateRules([]C.Rule{RC.NewMatch("alpha")}, nil, nil)
++	if key(C.TUN, "") != local.String() || key(C.TPROXY, "") != local.String() {
++		t.Fatal("policy without UID changed key")
++	}
+ }

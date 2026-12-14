@@ -33,13 +33,9 @@ internal DNS handler does not enter the outbound rule path.
 | Root, TProxy or redirect | No argument | Kernel socket owner, independently of the package database and access to the owning process. |
 
 `listener/sing_tun` uses `C.TUN`, `listener/tproxy` uses `C.TPROXY`, and
-`listener/redir` uses `C.REDIR`. `listener/sing` copies the source and
-destination into the flow metadata. In `tunnel`, TCP captures the original
-endpoint before `preHandleMetadata` can clear a fake IP. UDP keeps the original
-packet metadata through sniffing and mapping of the clone. `rules/common.Uid`
-asks for the owner once per rule evaluation, including misses. IPC-enabled TUN
-UDP sessions include the original destination in the NAT key. An existing
-session retains its route. New policy or ownership may require a new flow.
+`listener/redir` uses `C.REDIR`. The tunnel saves the original destination
+before sniffing or reverse DNS can replace a fake IP. The socket lookup uses
+this tuple even when routing subsequently sees a domain name.
 
 Previously Android's `FindProcessName` could return the correct UID together
 with an error resolving the name. The tunnel discarded both on error. The
@@ -51,6 +47,47 @@ with different owners yield unknown. Zero inodes, foreign peers and port-only
 TCP guesses cannot establish ownership. IPv4-mapped IPv6 sockets are considered.
 Kernel and SELinux restrictions can still prevent lookup. In particular, a
 modern non-root VPN should supply the private channel.
+
+## What `/connections` reports
+
+A UID rule can match while `metadata.uid` is **0**. The socket owner returned
+by `FindUID` stays inside one rule evaluation. The result, including a miss,
+is reused by later UID predicates in that evaluation. It does not populate
+`metadata.uid`, `process` or `processPath`. Those fields retain their existing
+semantics. For example, a separate successful process lookup can set them.
+A zero in an owner-only snapshot gives no evidence that the socket belongs to
+root or that lookup failed.
+
+Both HTTP and WebSocket `/connections` serialize the tracker snapshot.
+`rulePayload` describes the configured predicate, which can be a range such
+as `110079-110081`. Neither that string nor a process name proves which UID
+owned a socket. Verify routing against the socket owner and the receiving
+endpoint. The internal privacy marker is excluded from JSON. For protected
+flows the tunnel suppresses endpoint and rule diagnostics even if an earlier
+port rule wins. Sniffer diagnostics and TProxy return socket open, error and
+close logs also omit the flow addresses. This does not remove the controller's
+existing flow addresses or configured rule payloads.
+
+## UDP route lifetime
+
+The first packet creates a sender and selects its outbound. A source-only
+key previously let a subsequent packet to another destination reuse that
+outbound without evaluating rules. Native Android TUN and TProxy now use
+separate key prefixes followed by the source IP and port and the original
+destination IP and port. Changing either destination field selects a separate
+sender. Repeating the same tuple reuses its live sender. TProxy stores the key
+on the packet for replies and closes only that sender's return sockets, even
+if the reply address differs or the policy has changed.
+
+For native lookup this applies in rule mode with lookup enabled, no forced
+proxy and an enabled UID predicate. Detection covers parsed logical rules,
+named lists (also selectable by inbounds), wrapper switches and updated
+classical rule providers. No UID predicate, disabled-only UID rules, `off`,
+`direct`, `global` and forced outbounds retain source-only keys. So do other
+inbound types and non-Android native routing. TUN with the private IPC option
+keeps its previous destination separation independently of these switches.
+An existing sender for the same key retains its decision until it closes.
+Changing a rule or reassigning the same tuple does not force a new lookup.
 
 ## Private channel v1
 
@@ -83,13 +120,12 @@ application identity nor the flow tuple. Only synthetic data belongs in tests.
 
 ## Reproduction and results
 
-The canonical patch on Mihomo `0455d0d28c4526937380505153e65a843d8612e8`
-has SHA-256 `5a0a85857df6e4a726938a93b645e34eec4dfddd8bf0f179f08d3e273fc4024b`.
-Its first 688,137 bytes are the accepted scoped-subjects patch, unchanged.
-All 1,149 files in the clean apply matched the tested tree. The changes touch
-15 upstream paths, including the Go regression tests. Check whitespace on
-the applied Go diff. The leading single spaces of unified-diff context lines
-are required by the outer patch format.
+The 782,864-byte canonical patch on `0455d0d28c4526937380505153e65a843d8612e8`
+has SHA-256 `7159aaf03e2dc1ad418b7ed3d8264a78d0e7dc089fcd89f5e26774f523602685`.
+The first 728,040 bytes are unchanged from `c5c7cc0`. Run `git apply --check`
+and `git apply` on a clean upstream tree. All 1,152 resulting files matched
+the Android test and host race inputs. Check whitespace on the applied Go
+diff because unified diff context lines require their leading space.
 
 Run the following in the patched tree with Go 1.26.12. Use an absolute path
 for `CHECKS` pointing at this repository's `core-build/uid-check` directory,
@@ -99,12 +135,11 @@ the project's two-CPU, 3 GiB, zero-swap limits.
 
 ```sh
 export GOMAXPROCS=2 GOMEMLIMIT=2GiB
-pattern='^Test(Android|SocketUID|CoreCapabilities|CapabilitiesVersion|CapabilitiesAuthenticatedConfig)'
-go test -mod=readonly -p 2 -tags with_gvisor -count=1 -v -run "$pattern" ./component/process ./tunnel ./constant ./hub/route
-go test -mod=readonly -p 2 -tags with_gvisor -race -count=3 -v -run "$pattern" ./component/process ./tunnel ./constant ./hub/route
-go vet -mod=readonly -p 2 -tags with_gvisor ./component/process ./tunnel ./constant ./hub/route ./rules/common .
-go build -mod=readonly -p 2 -tags with_gvisor -o "$OUT/mihomo" .
-python3 -B "$CHECKS/check_cli.py" "$OUT/mihomo" "$OUT/cases"
+pattern='^Test(AndroidUID|AndroidOwner|SocketUID|UIDDatagram|Dispatcher|DomainStrategyDumpMrs)'
+go test -mod=readonly -p 2 -tags with_gvisor -count=1 -v -run "$pattern" ./tunnel ./listener/tproxy ./component/process ./constant ./component/sniffer ./rules/provider
+go test -mod=readonly -p 2 -tags with_gvisor -race -count=3 -v -run '^Test(AndroidUIDRouting|UIDDatagram.*)$' ./tunnel ./listener/tproxy
+go test -mod=readonly -p 2 -tags with_gvisor -race -count=3 -v -run '^Test(AndroidUID|AndroidOwner|SocketUID|Dispatcher|DomainStrategyDumpMrs)' ./component/process ./constant ./component/sniffer ./rules/provider
+go vet -mod=readonly -p 2 -tags with_gvisor ./tunnel ./listener/tproxy ./component/process ./constant ./rules/common ./rules/logic ./rules/provider ./component/sniffer
 GOOS=android GOARCH=amd64 CGO_ENABLED=1 CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android26-clang" \
   go test -mod=readonly -p 2 -tags with_gvisor -trimpath -buildvcs=false -ldflags '-w -s -buildid=' -c -o "$OUT/libuidtest.so" ./tunnel
 python3 -B "$CHECKS/build_fixture.py" "$OUT/libuidtest.so" "$OUT/apks"
@@ -123,20 +158,37 @@ unconnected UDP socket while the other executes the installed Go test. The
 runner checks that test image's digest and repeats the owner tests as UID 0
 on the same enforcing guest. It does not change the ADB daemon or SELinux.
 
-| Check | Result |
-| --- | --- |
-| Host ordinary and race | 12 top-level tests, 45 passes including subtests, 135 passes across three race repetitions, zero skips or races |
-| Host executable | All 11 cases passed, including old profiles, the new requirement with and without the flag, bad flags, duplicate requirements and future revision. Authenticated `/version` and rejected reload are also covered by Go tests. |
-| API 26 | Owner 10077, caller 10078 and separate UID 0. TCP and UDP matched the second UID rule for Tun, TProxy and Redir. |
-| API 28 | Owner 10067, caller 10068 and separate UID 0. Same six combinations passed for each caller. |
-| Android test transport | Both guests passed `TestAndroidUIDRouting` with actual abstract Unix sockets and synthetic owner replies, fake-IP preprocessing and adapter invocation. |
+On the parent with only the reproducer added, both API levels failed all
+four live UDP cases (TUN and TProxy, port-first and UID-first). The second
+destination had no tracker and received packets from the first sender.
+IPC TUN already separated the two destinations.
 
-Both guests passed the foreign TCP destination control and normal cleanup.
-The installed test executable exercises the real tunnel rule lookup from the
-same source as the candidate builds. The tests supply flow metadata directly,
-so they do not certify packet interception, kernel TProxy rules or a live
-API 29+ `VpnService` integration. Different kernel or OEM policies can affect
-socket-table access. ARM64 was cross-built only.
+| Check | Result after the fix |
+| --- | --- |
+| Host | 15 top-level passes across six packages, 45 passes under `-race -count=3`, no skips or races. `go vet` passed for eight packages. Includes concurrent classical provider updates and TProxy `WriteBack` using real cached UDP sockets. |
+| API 26 | Socket owner 10077, caller 10078 and a separate UID 0 run. All seven native UDP subtests passed for each caller. |
+| API 28 | Socket owner 10067, caller 10068 and a separate UID 0 run. The same seven native UDP subtests passed for each caller. |
+| IPC TUN | On each guest a real abstract Unix socket with synthetic replies passed original tuple, miss, lookup-off, unrelated inbound and both live routing orders. |
+
+For both TUN and TProxy the test checks two live senders, four replies,
+one UID rule hit, the owner-only JSON contract and independent retirement.
+Another case keeps the allowed sender alive, changes just the port and then
+just the IP. Both changes reached the deny adapter and neither receiver got a
+packet. The original endpoint continued to use the same sender. Other modes
+kept their previous key. TCP owner and foreign-peer controls also passed.
+
+The fixture supplies the tuple of a live socket owned by a second APK.
+It drives the sing TUN packet handler for the denial test and the tunnel
+boundary for TProxy. It uses real loopback sends and replies. Coverage stops
+short of OS packet capture, iptables interception, a live `VpnService`
+lookup on API 29+, physical devices and ARM execution. The Android executable
+is `tunnel.test`, SHA-256 `f5f619c4202ca4a9453bd998e7ed3997ec3554a4f85baafa3856ad7f34636bf1`.
+
+## Historical client test binaries at `c5c7cc0`
+
+These binaries predate the UDP fix. Revision 1 describes the lookup contract
+and alone cannot distinguish the two builds. Verify the patched source and
+binary digest when testing destination isolation.
 
 The local client test artifacts are `v1.19.34-local-uid-5a0a8585`, compiled
 with CGO, `with_gvisor` and NDK r29 targeting API 26. Both are 64-bit PIE
