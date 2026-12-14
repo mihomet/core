@@ -21670,3 +21670,581 @@ index 150097207f09d5ee553b3e6b3f7ee1645a2cb815..871fa69eb385af7b62e7e7b5a864fb98
 +		t.Fatal("policy without UID changed key")
 +	}
  }
+diff --git a/component/resolver/resolver.go b/component/resolver/resolver.go
+index e87a910357c938b2cfb36ebaa7254038587a6087..123424e1fe29d9214e7c0c606904fea678f93c94 100644
+--- a/component/resolver/resolver.go
++++ b/component/resolver/resolver.go
+@@ -230,11 +230,12 @@ func ResolveECH(ctx context.Context, host string) ([]byte, error) {
+ 	return ResolveECHWithResolver(ctx, host, DefaultResolver)
+ }
+ 
++// ClearCache returns only after both resolver trees have retired their old queries.
+ func ClearCache() {
++	SystemResolver.ClearCache()
+ 	if DefaultResolver != nil {
+-		go DefaultResolver.ClearCache()
++		DefaultResolver.ClearCache()
+ 	}
+-	go SystemResolver.ClearCache() // SystemResolver unneeded check nil
+ }
+ 
+ func ResetConnection() {
+diff --git a/dns/flush_test.go b/dns/flush_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa6b28ae980daa9b30db0f641bbb5f33fe1734a5
+--- /dev/null
++++ b/dns/flush_test.go
+@@ -0,0 +1,280 @@
++//go:build go1.25
++
++package dns
++
++import (
++	"context"
++	"errors"
++	"net"
++	"os"
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	D "github.com/miekg/dns"
++)
++
++// Each upstream attempt waits for its own reply. Zero models a transport error.
++type flushClient chan chan byte
++
++func (c flushClient) Address() string { return "controlled" }
++
++func (c flushClient) ResetConnection() {}
++
++func (c flushClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
++	reply := make(chan byte, 1)
++	select {
++	case c <- reply:
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++	select {
++	case n := <-reply:
++		if n == 0 {
++			return nil, errors.New("controlled failure")
++		}
++		return flushAnswer(m, n), nil
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++}
++
++func flushAnswer(m *D.Msg, n byte) *D.Msg {
++	msg := new(D.Msg).SetReply(m)
++	msg.Answer = []D.RR{&D.A{Hdr: D.RR_Header{Name: m.Question[0].Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, n)}}
++	return msg
++}
++
++func flushQuery() *D.Msg { return new(D.Msg).SetQuestion("flush.invalid.", D.TypeA) }
++
++func flushStart(ctx context.Context, r *Resolver) <-chan result {
++	ch := make(chan result, 1)
++	go func() { m, err := r.ExchangeContext(ctx, flushQuery()); ch <- result{m, err} }()
++	return ch
++}
++
++func flushExpect(t *testing.T, ch <-chan result, n byte) *D.Msg {
++	t.Helper()
++	got := <-ch
++	if got.Error != nil || got.Msg == nil || len(got.Msg.Answer) != 1 || !got.Msg.Answer[0].(*D.A).A.Equal(net.IPv4(192, 0, 2, n)) {
++		t.Fatalf("want .%d, got %v / %v", n, got.Msg, got.Error)
++	}
++	return got.Msg
++}
++
++func flushForCaches(t *testing.T, run func(*testing.T, *Resolver, flushClient)) {
++	for _, algorithm := range []string{"lru", "arc"} {
++		t.Run(algorithm, func(t *testing.T) {
++			// The module still defaults to Go 1.22 asynchronous timers.
++			t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",asynctimerchan=0")
++			synctest.Test(t, func(t *testing.T) {
++				client := make(flushClient, 16)
++				r := NewResolver(Config{CacheAlgorithm: algorithm}).Resolver
++				r.main = []dnsClient{client}
++				// Let pending callers finish before the test context is canceled.
++				defer synctest.Wait()
++				run(t, r, client)
++			})
++		})
++	}
++}
++
++func TestDNSFlushSeparateFlights(t *testing.T) {
++	flushForCaches(t, func(t *testing.T, r *Resolver, c flushClient) {
++		old := flushStart(t.Context(), r)
++		first := <-c
++		r.ClearCache()
++		next := flushStart(t.Context(), r)
++		shared := flushStart(t.Context(), r)
++		synctest.Wait()
++		if len(c) != 1 {
++			first <- 1
++			t.Fatalf("post-flush callers started %d fresh upstream requests, want one", len(c))
++		}
++		second := <-c
++		second <- 2
++		a := flushExpect(t, next, 2)
++		a.Answer[0].Header().Ttl = 0
++		if b := flushExpect(t, shared, 2); b.Answer[0].Header().Ttl != 60 {
++			t.Fatal("shared response mutated")
++		}
++		first <- 1
++		flushExpect(t, old, 1)
++		hit := flushExpect(t, flushStart(t.Context(), r), 2)
++		if hit.Answer[0].Header().Ttl != 60 || len(c) != 0 {
++			t.Fatal("fresh cache lost")
++		}
++	})
++}
++
++func TestDNSFlushLateWrite(t *testing.T) {
++	flushForCaches(t, func(t *testing.T, r *Resolver, c flushClient) {
++		old := flushStart(t.Context(), r)
++		reply := <-c
++		r.ClearCache()
++		reply <- 1
++		flushExpect(t, old, 1)
++		if _, _, hit := getMsgFromCache(r.cache, flushQuery().Question[0]); hit {
++			t.Fatal("late pre-flush answer repopulated empty cache")
++		}
++	})
++}
++
++func TestDNSFlushBootstrap(t *testing.T) {
++	rs := NewResolver(Config{})
++	d := rs.defaultResolver
++	putMsgToCache(d.cache, flushQuery().Question[0], flushAnswer(flushQuery(), 1))
++	rs.ClearCache()
++	if _, _, hit := getMsgFromCache(d.cache, flushQuery().Question[0]); hit {
++		t.Fatal("default-nameserver cache survived flush")
++	}
++}
++
++func TestDNSFlushRetry(t *testing.T) {
++	flushForCaches(t, func(t *testing.T, r *Resolver, c flushClient) {
++		old := flushStart(t.Context(), r)
++		first := <-c
++		first <- 0
++		if (<-old).Error == nil {
++			t.Fatal("missing transport error")
++		}
++		retry := <-c
++		r.ClearCache()
++		next := flushStart(t.Context(), r)
++		synctest.Wait()
++		if len(c) != 1 {
++			retry <- 1
++			t.Fatal("fresh query joined old retry")
++		}
++		second := <-c
++		second <- 2
++		flushExpect(t, next, 2)
++		retry <- 1
++		synctest.Wait()
++		flushExpect(t, flushStart(t.Context(), r), 2)
++	})
++}
++
++func TestDNSFlushCancellationAndStale(t *testing.T) {
++	flushForCaches(t, func(t *testing.T, r *Resolver, c flushClient) {
++		ctx, cancel := context.WithCancel(t.Context())
++		pending := flushStart(ctx, r)
++		first := <-c
++		cancel()
++		if !errors.Is((<-pending).Error, context.Canceled) {
++			t.Fatal("cancellation lost")
++		}
++		synctest.Wait()
++		if len(c) != 0 {
++			t.Fatal("canceled waiter duplicated pending work")
++		}
++		first <- 1
++		synctest.Wait()
++		time.Sleep(5 * time.Second)
++		if m := flushExpect(t, flushStart(t.Context(), r), 1); m.Answer[0].Header().Ttl != 55 {
++			t.Fatalf("ttl %d", m.Answer[0].Header().Ttl)
++		}
++		time.Sleep(56 * time.Second)
++		if m := flushExpect(t, flushStart(t.Context(), r), 1); m.Answer[0].Header().Ttl != 1 {
++			t.Fatal("stale ttl")
++		}
++		refresh := <-c
++		r.ClearCache()
++		refresh <- 1
++		synctest.Wait()
++		if _, _, hit := getMsgFromCache(r.cache, flushQuery().Question[0]); hit {
++			t.Fatal("stale refresh crossed flush")
++		}
++	})
++}
++
++func TestDNSFlushConcurrent(t *testing.T) {
++	flushForCaches(t, func(t *testing.T, r *Resolver, c flushClient) {
++		var wg sync.WaitGroup
++		for range 6 {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				for range 20 {
++					r.ClearCache()
++				}
++			}()
++		}
++		old := flushStart(t.Context(), r)
++		first := <-c
++		wg.Wait()
++		r.ClearCache()
++		fresh := flushStart(t.Context(), r)
++		synctest.Wait()
++		if len(c) != 1 {
++			first <- 1
++			t.Fatal("concurrent clears retained old flight")
++		}
++		second := <-c
++		first <- 1
++		flushExpect(t, old, 1)
++		duplicate := flushStart(t.Context(), r)
++		synctest.Wait()
++		if len(c) != 0 {
++			t.Fatal("old completion displaced current flight")
++		}
++		second <- 2
++		flushExpect(t, fresh, 2)
++		flushExpect(t, duplicate, 2)
++	})
++}
++
++// A pre-flush failure may schedule its retry after the reset.
++func TestDNSFlushFailureAfterReset(t *testing.T) {
++	flushForCaches(t, func(t *testing.T, r *Resolver, c flushClient) {
++		old := flushStart(t.Context(), r)
++		first := <-c
++		r.ClearCache()
++		first <- 0
++		if (<-old).Error == nil {
++			t.Fatal("missing error")
++		}
++		synctest.Wait()
++		if len(c) != 1 {
++			t.Fatal("missing background retry")
++		}
++		retry := <-c
++		retry <- 1
++		synctest.Wait()
++		if _, _, hit := getMsgFromCache(r.cache, flushQuery().Question[0]); hit {
++			t.Fatal("retry of failed old query repopulated cache")
++		}
++	})
++}
++
++// Cancellation schedules a deferred refresh. It must retain the generation of
++// the canceled caller even if the goroutine starts after ClearCache returns.
++func TestDNSFlushCancelAfterReset(t *testing.T) {
++	flushForCaches(t, func(t *testing.T, r *Resolver, c flushClient) {
++		ctx, cancel := context.WithCancel(t.Context())
++		old := flushStart(ctx, r)
++		first := <-c
++		r.ClearCache()
++		cancel()
++		if !errors.Is((<-old).Error, context.Canceled) {
++			t.Fatal("missing cancellation")
++		}
++		synctest.Wait()
++		if len(c) != 0 {
++			t.Fatal("old refresh started an extra request")
++		}
++		fresh := flushStart(t.Context(), r)
++		synctest.Wait()
++		if len(c) != 1 {
++			first <- 1
++			t.Fatal("new request joined canceled flight")
++		}
++		second := <-c
++		second <- 2
++		flushExpect(t, fresh, 2)
++		first <- 1
++		synctest.Wait()
++		flushExpect(t, flushStart(t.Context(), r), 2)
++	})
++}
+diff --git a/dns/resolver.go b/dns/resolver.go
+index b8742f244cb8bde878eaaf18260ee58568eac222..8fc640a28dbe277ca507623a9c7a0acc12696ce2 100644
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"net/netip"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/arc"
+@@ -44,7 +45,8 @@ type Resolver struct {
+ 	fallbackDomainFilters []C.DomainMatcher
+ 	fallbackIPFilters     []C.IpMatcher
+ 	fallbackLazyQuery     bool
+-	group                 singleflight.Group[*D.Msg]
++	cacheMu               sync.Mutex
++	group                 *singleflight.Group[*D.Msg]
+ 	cache                 dnsCache
+ 	policy                []dnsPolicy
+ 	defaultResolver       *Resolver
+@@ -153,13 +155,21 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
+ 	if len(m.Question) == 0 {
+ 		return nil, errors.New("should have one question at least")
+ 	}
++	// The group identifies the cache generation, including deferred refreshes and retries.
++	r.cacheMu.Lock()
++	if r.group == nil {
++		r.group = new(singleflight.Group[*D.Msg])
++	}
++	group := r.group
++	r.cacheMu.Unlock()
++
+ 	continueFetch := false
+ 	defer func() {
+ 		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+ 			go func() {
+ 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+ 				defer cancel()
+-				_, _ = r.exchangeWithoutCache(ctx, m) // ignore result, just for putMsgToCache
++				_, _ = r.exchangeWithoutCache(ctx, m, group) // ignore result, just for putMsgToCache
+ 			}()
+ 		}
+ 	}()
+@@ -179,11 +189,11 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
+ 		}
+ 		return
+ 	}
+-	return r.exchangeWithoutCache(ctx, m)
++	return r.exchangeWithoutCache(ctx, m, group)
+ }
+ 
+ // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
+-func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
++func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, group *singleflight.Group[*D.Msg]) (msg *D.Msg, err error) {
+ 	q := m.Question[0]
+ 
+ 	retryNum := 0
+@@ -202,7 +212,11 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 			}
+ 
+ 			if cache {
+-				putMsgToCache(r.cache, q, result)
++				r.cacheMu.Lock()
++				if r.group == group {
++					putMsgToCache(r.cache, q, result)
++				}
++				r.cacheMu.Unlock()
+ 			}
+ 		}()
+ 
+@@ -220,7 +234,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 		return
+ 	}
+ 
+-	ch := r.group.DoChan(q.String(), fn)
++	ch := group.DoChan(q.String(), fn)
+ 
+ 	var result singleflight.Result[*D.Msg]
+ 
+@@ -236,7 +250,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 				result := <-ch
+ 				ret, err, shared := result.Val, result.Err, result.Shared
+ 				if err != nil && !shared && ret.Opcode < retryMax { // retry
+-					r.group.DoChan(q.String(), fn)
++					group.DoChan(q.String(), fn)
+ 				}
+ 			}()
+ 			return nil, ctx.Err()
+@@ -245,7 +259,7 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
+ 
+ 	ret, err, shared := result.Val, result.Err, result.Shared
+ 	if err != nil && !shared && ret.Opcode < retryMax { // retry
+-		r.group.DoChan(q.String(), fn)
++		group.DoChan(q.String(), fn)
+ 	}
+ 
+ 	if err == nil {
+@@ -391,7 +405,17 @@ func (r *Resolver) Invalid() bool {
+ }
+ 
+ func (r *Resolver) ClearCache() {
+-	if r != nil && r.cache != nil {
++	if r == nil {
++		return
++	}
++	// Clear bootstrap answers before upstream queries can enter the new group.
++	if r.defaultResolver != nil {
++		r.defaultResolver.ClearCache()
++	}
++	r.cacheMu.Lock()
++	defer r.cacheMu.Unlock()
++	r.group = nil
++	if r.cache != nil {
+ 		r.cache.Clear()
+ 	}
+ }
+diff --git a/hub/route/dns_flush_test.go b/hub/route/dns_flush_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2bc6cad7c4d9c7ce12a53e0a9fbc319124d09a5
+--- /dev/null
++++ b/hub/route/dns_flush_test.go
+@@ -0,0 +1,149 @@
++//go:build go1.25
++
++package route
++
++import (
++	"context"
++	"net"
++	"os"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++	"github.com/metacubex/mihomo/component/resolver"
++	"github.com/metacubex/mihomo/dns"
++	D "github.com/miekg/dns"
++)
++
++func postDNSFlush(h http.Handler, token string) int {
++	req := httptest.NewRequest(http.MethodPost, "/cache/dns/flush", nil)
++	req.Header.Set("Authorization", "Bearer "+token)
++	w := httptest.NewRecorder()
++	h.ServeHTTP(w, req)
++	return w.Code
++}
++
++type heldFlush struct {
++	resolver.Resolver
++	release chan struct{}
++}
++
++func (h heldFlush) ClearCache() { <-h.release }
++
++func TestDNSFlushWaitsForBothResolvers(t *testing.T) {
++	old, sys := resolver.DefaultResolver, resolver.SystemResolver
++	defer func() { resolver.DefaultResolver, resolver.SystemResolver = old, sys }()
++	h := router(false, "dns-test", "", Cors{})
++	// The module still defaults to Go 1.22 asynchronous timers.
++	t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",asynctimerchan=0")
++	for _, role := range []string{"default", "system", "system-only"} {
++		t.Run(role, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				held, open := make(chan struct{}), make(chan struct{})
++				close(open)
++				resolver.DefaultResolver, resolver.SystemResolver = heldFlush{release: open}, heldFlush{release: held}
++				if role == "default" {
++					resolver.DefaultResolver, resolver.SystemResolver = resolver.SystemResolver, resolver.DefaultResolver
++				}
++				if role == "system-only" {
++					resolver.DefaultResolver = nil
++				}
++				done := make(chan int, 1)
++				go func() { done <- postDNSFlush(h, "dns-test") }()
++				synctest.Wait()
++				if len(done) != 0 {
++					t.Error("flush returned before held resolver cleared")
++				}
++				close(held)
++				if status := <-done; status != 204 {
++					t.Fatal(status)
++				}
++			})
++		})
++	}
++}
++
++func TestDNSFlushControllerLoopback(t *testing.T) {
++	sock, err := net.ListenPacket("udp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer sock.Close()
++	ns := []dns.NameServer{{Addr: sock.LocalAddr().String()}}
++	rs := dns.NewResolver(dns.Config{Main: ns, ProxyServer: ns, DirectServer: ns})
++	sys := dns.NewResolver(dns.Config{Main: ns})
++	old, oldSys := resolver.DefaultResolver, resolver.SystemResolver
++	defer func() { resolver.DefaultResolver, resolver.SystemResolver = old, oldSys }()
++	resolver.DefaultResolver, resolver.SystemResolver = rs, sys
++	h := router(false, "dns-test", "", Cors{})
++	for i, r := range []resolver.Resolver{rs, rs.ProxyResolver, rs.DirectResolver, sys} {
++		t.Run([]string{"main", "proxy", "direct", "system"}[i], func(t *testing.T) {
++			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
++			defer cancel()
++			start := func() <-chan string {
++				done := make(chan string, 1)
++				go func() {
++					ips, err := r.LookupIPv4(ctx, "controlled.invalid")
++					if err != nil {
++						done <- err.Error()
++					} else {
++						done <- ips[0].String()
++					}
++				}()
++				return done
++			}
++			receive := func(onTimeout func()) func(byte) {
++				buf := make([]byte, 1500)
++				sock.SetReadDeadline(time.Now().Add(2 * time.Second))
++				n, addr, err := sock.ReadFrom(buf)
++				if err != nil {
++					if onTimeout != nil {
++						onTimeout()
++					}
++					t.Fatalf("UDP receive (second=%t): %v", onTimeout != nil, err)
++				}
++				var q D.Msg
++				if err = q.Unpack(buf[:n]); err != nil {
++					t.Fatal(err)
++				}
++				return func(last byte) {
++					ans := new(D.Msg).SetReply(&q)
++					ans.Answer = []D.RR{&D.A{Hdr: D.RR_Header{Name: q.Question[0].Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, last)}}
++					data, err := ans.Pack()
++					if err != nil {
++						t.Fatal(err)
++					}
++					if _, err = sock.WriteTo(data, addr); err != nil {
++						t.Fatal(err)
++					}
++				}
++			}
++			before := start()
++			sendOld := receive(nil)
++			if status := postDNSFlush(h, "dns-test"); status != 204 {
++				t.Fatal(status)
++			}
++			after := start()
++			sendNew := receive(func() {
++				sendOld(1)
++				t.Logf("after releasing old reply: before=%s after=%s", <-before, <-after)
++			})
++			sendNew(2)
++			if got := <-after; got != "192.0.2.2" {
++				t.Fatal(got)
++			}
++			sendOld(1)
++			if got := <-before; got != "192.0.2.1" {
++				t.Fatal(got)
++			}
++			if status := postDNSFlush(h, "wrong"); status != 401 {
++				t.Fatal(status)
++			}
++			if got := <-start(); got != "192.0.2.2" {
++				t.Fatal("current cache", got)
++			}
++		})
++	}
++}
