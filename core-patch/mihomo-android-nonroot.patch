@@ -25635,3 +25635,100 @@ diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
  	if errors.Is(err, resolver.ErrIPNotFound) {
  		return true
  	}
+diff --git a/config/android_json_test.go b/config/android_json_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..331d4bf0e64efc9698d63a32c7bdd9874b3d9bb9
+--- /dev/null
++++ b/config/android_json_test.go
+@@ -0,0 +1,42 @@
++package config
++
++import (
++	"bytes"
++	"encoding/json"
++	"strings"
++	"testing"
++)
++
++func TestAndroidJSONStringEscapes(t *testing.T) {
++	// JSONObject on Android escapes the slashes in URLs even in ordinary JSON.
++	raw := []byte(` {"mixed-port":7890,"external-ui-url":"https:\/\/example.test\/ui","proxy-providers":{"p":{"type":"http","url":"https:\/\/unit.test\/profiles?a=b\/c"}},"global-ua":"a\\/b\\\/c\/\"quoted\""}`)
++	saved := bytes.Clone(raw)
++	var values map[string]any
++	if err := json.Unmarshal(raw, &values); err != nil {
++		t.Fatal(err)
++	}
++	cfg, err := UnmarshalRawConfig(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !bytes.Equal(raw, saved) || cfg.GlobalUA != values["global-ua"] || cfg.ExternalUIURL != "https://example.test/ui" || cfg.ProxyProvider["p"]["url"] != "https://unit.test/profiles?a=b/c" || cfg.MixedPort != 7890 {
++		t.Fatal("input, decoded text or port changed")
++	}
++}
++
++func TestAndroidJSONPreservesYAMLPolicy(t *testing.T) {
++	for _, tc := range []struct{ data, reason string }{
++		{`{"global-ua":"a\/b","global-ua":"c"}`, "already defined"},
++		{`{"global-ua":"a\/b","required-capabilities":[{"id":"unknown.example","revision":1}]}`, "capabilit"},
++		{`{"global-ua":"a\/b","mixed-port":"invalid"}`, "cannot unmarshal"},
++		{`global-ua: "a\/b"`, "unknown escape"},
++	} {
++		if _, err := UnmarshalRawConfig([]byte(tc.data)); err == nil || !strings.Contains(err.Error(), tc.reason) {
++			t.Errorf("expected %q, got %v", tc.reason, err)
++		}
++	}
++	cfg, err := UnmarshalRawConfig([]byte(`global-ua: 'literal\/text'`))
++	if err != nil || cfg.GlobalUA != `literal\/text` {
++		t.Fatalf("literal YAML changed, error %v", err)
++	}
++}
+diff --git a/config/config.go b/config/config.go
+index ffa6ba3e296c4f3e3be6f162fa23e36846014441..3eec42b4808413b4521197d87282607ef38a3ea9 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -1,6 +1,8 @@
+ package config
+ 
+ import (
++	"bytes"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"net"
+@@ -610,6 +612,26 @@ func DefaultRawConfig() *RawConfig {
+ 	}
+ }
+ 
++// Android JSONObject escapes '/' in URLs. The YAML decoder rejects that JSON
++// escape. Keep the same decoder for duplicate keys, defaults and capability nodes.
++func normalizeJSONSlashes(buf []byte) []byte {
++	if !bytes.Contains(buf, []byte(`\/`)) || !json.Valid(buf) {
++		return buf
++	}
++	out := make([]byte, 0, len(buf))
++	for i := 0; i < len(buf); i++ {
++		if buf[i] == '\\' {
++			// Consume the pair together so an escaped backslash stays literal.
++			i++
++			if buf[i] != '/' {
++				out = append(out, '\\')
++			}
++		}
++		out = append(out, buf[i])
++	}
++	return out
++}
++
+ func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
+ 	// config with default value
+ 	rawCfg := DefaultRawConfig()
+@@ -620,7 +642,7 @@ func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
+ 		return nil, fmt.Errorf("decrypt config error: %w", err)
+ 	}
+ 
+-	if err := yaml.Unmarshal(buf, rawCfg); err != nil {
++	if err := yaml.Unmarshal(normalizeJSONSlashes(buf), rawCfg); err != nil {
+ 		return nil, err
+ 	}
+ 
