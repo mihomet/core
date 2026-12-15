@@ -32,6 +32,21 @@ cache while another resolver is still being cleared. No globally empty instant
 is promised. Serialize configuration replacement with this operation. If a
 reload is required, finish it before flushing the published resolver tree.
 
+## Transport resets
+
+Mihomo 1.19.35 can reset connections on startup, before any DNS lookup, or
+immediately after a flush. A transport reset detaches in-flight work both
+before and after resetting the clients. It also blocks cache insertion for
+the duration of all overlapping resets. A request can still finish while a
+transport is resetting. Its caller gets the reply, but the next generation
+cannot reuse it. Already cached answers keep their original expiry. Use the
+explicit DNS flush to invalidate those answers.
+
+Each reset snapshots the published default resolver under the same lock as
+configuration changes. Transport I/O runs outside both the publication lock
+and the per-resolver cache lock. The upstream asynchronous reset API does
+not provide a completion acknowledgement.
+
 ## Changing the physical network
 
 For a network change, send exactly one `X-Mihomet-Network-Change: 1` header
@@ -67,9 +82,14 @@ that spans a network change.
 
 From the patched Mihomo tree, use Go 1.25+ for `testing/synctest` (verified
 with Go 1.26.12). The controller tests call the actual router with in-memory
-HTTP requests and a controlled UDP server on loopback.
+HTTP requests and a controlled UDP server on loopback. CI also runs
+`python3 core-build/check-startup.py /path/to/mihomo` from the fork repository
+against a Linux `with_gvisor` build. A private Unix socket lets the fixture
+confirm the active DNS mode after startup and two reloads. Configuration
+validation alone skips the transport reset at the end of `ApplyConfig`.
 
 ```sh
+go test -mod=readonly -p 2 -race -count=5 -run '^TestReset(Handoff|Publication)' ./dns ./component/resolver
 go test -mod=readonly -p 2 -race -count=5 -run 'NetworkChange' ./adapter/provider ./hub/route
 go test -mod=readonly -p 2 -count=1 -run '^TestDNSFlush' ./dns ./hub/route
 go test -mod=readonly -p 2 -tags with_gvisor -count=1 -run '^TestDNSFlush' ./dns ./hub/route

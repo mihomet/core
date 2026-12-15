@@ -91,7 +91,12 @@ jobs:
             -v mihomet-core-v2ray-interop:/tmp/mihomo-vmess-interop \
             -e GOMODCACHE=/gomodcache -e GOCACHE=/gocache -e GOTOOLCHAIN=local \
             -e GOMAXPROCS=2 -e GOMEMLIMIT=2GiB -e GOFLAGS=-p=2 -w /src golang:1.26 \
-            go test -mod=readonly -tags with_gvisor -p 2 -timeout=20m ./...
+            sh -ec '
+              go test -mod=readonly -tags with_gvisor -p 2 -timeout=20m ./...
+              go build -mod=readonly -tags with_gvisor -p 2 -buildvcs=false -o /src/mihomo-startup .
+            '
+      - name: Start the core and reload with DNS enabled and disabled
+        run: python3 core-build/check-startup.py interop-mihomo/mihomo-startup
       - name: REALITY handshake with separately built Xray and Mihomo
         env:
           MIHOMO_COMMIT: ${{ needs.resolve.outputs.commit }}

@@ -23748,3 +23748,560 @@ diff --git a/tunnel/provider_lifecycle_test.go b/tunnel/provider_lifecycle_test.
  }
  
  func TestProviderReloadClosesRetiredKeepsRetainedAndPublishesBeforeJoin(t *testing.T) {
+diff --git a/adapter/outbound/base.go b/adapter/outbound/base.go
+--- a/adapter/outbound/base.go
++++ b/adapter/outbound/base.go
+@@ -177,7 +177,7 @@
+ 
+ func (b *Base) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
+ 	if !metadata.Resolved() {
+-		ip, err := resolveIPWithResolver(ctx, metadata.Host, b.prefer, resolver.DefaultResolver)
++		ip, err := resolveIPWithResolver(ctx, metadata.Host, b.prefer, resolver.CurrentDefaultResolver())
+ 		if err != nil {
+ 			return fmt.Errorf("can't resolve ip: %w", err)
+ 		}
+diff --git a/adapter/outbound/direct.go b/adapter/outbound/direct.go
+--- a/adapter/outbound/direct.go
++++ b/adapter/outbound/direct.go
+@@ -67,7 +67,7 @@
+ }
+ 
+ func (d *Direct) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
+-	if (!metadata.Resolved() || resolver.DirectHostResolver != resolver.DefaultResolver) && metadata.Host != "" {
++	if (!metadata.Resolved() || resolver.DirectHostResolver != resolver.CurrentDefaultResolver()) && metadata.Host != "" {
+ 		ip, err := resolveIPWithResolver(ctx, metadata.Host, d.prefer, resolver.DirectHostResolver)
+ 		if err != nil {
+ 			return fmt.Errorf("can't resolve ip: %w", err)
+diff --git a/adapter/outbound/masque.go b/adapter/outbound/masque.go
+--- a/adapter/outbound/masque.go
++++ b/adapter/outbound/masque.go
+@@ -441,7 +441,7 @@
+ func (w *Masque) dialContextL4(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
+ 	var conn net.Conn
+ 	if !metadata.Resolved() || w.resolver != nil {
+-		r := resolver.DefaultResolver
++		r := resolver.CurrentDefaultResolver()
+ 		if w.resolver != nil {
+ 			r = w.resolver
+ 		}
+@@ -470,7 +470,7 @@
+ 		return nil, err
+ 	}
+ 	if !metadata.Resolved() || w.resolver != nil {
+-		r := resolver.DefaultResolver
++		r := resolver.CurrentDefaultResolver()
+ 		if w.resolver != nil {
+ 			r = w.resolver
+ 		}
+@@ -514,7 +514,7 @@
+ 
+ func (w *Masque) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
+ 	if (!metadata.Resolved() || w.resolver != nil) && metadata.Host != "" {
+-		r := resolver.DefaultResolver
++		r := resolver.CurrentDefaultResolver()
+ 		if w.resolver != nil {
+ 			r = w.resolver
+ 		}
+diff --git a/adapter/outbound/openvpn.go b/adapter/outbound/openvpn.go
+--- a/adapter/outbound/openvpn.go
++++ b/adapter/outbound/openvpn.go
+@@ -163,7 +163,7 @@
+ 	var conn net.Conn
+ 	if !metadata.Resolved() || r != nil {
+ 		if r == nil {
+-			r = resolver.DefaultResolver
++			r = resolver.CurrentDefaultResolver()
+ 		}
+ 		options := o.DialOptions()
+ 		options = append(options, dialer.WithResolver(r))
+@@ -212,7 +212,7 @@
+ func (o *OpenVPN) resolveUDP(ctx context.Context, metadata *C.Metadata, r resolver.Resolver) error {
+ 	if (!metadata.Resolved() || r != nil) && metadata.Host != "" {
+ 		if r == nil {
+-			r = resolver.DefaultResolver
++			r = resolver.CurrentDefaultResolver()
+ 		}
+ 		ip, err := resolveIPWithResolver(ctx, metadata.Host, o.prefer, r)
+ 		if err != nil {
+diff --git a/adapter/outbound/wireguard.go b/adapter/outbound/wireguard.go
+--- a/adapter/outbound/wireguard.go
++++ b/adapter/outbound/wireguard.go
+@@ -820,7 +820,7 @@
+ 		return nil, err
+ 	}
+ 	if !metadata.Resolved() || w.resolver != nil {
+-		r := resolver.DefaultResolver
++		r := resolver.CurrentDefaultResolver()
+ 		if w.resolver != nil {
+ 			r = w.resolver
+ 		}
+@@ -861,7 +861,7 @@
+ 
+ func (w *WireGuard) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
+ 	if (!metadata.Resolved() || w.resolver != nil) && metadata.Host != "" {
+-		r := resolver.DefaultResolver
++		r := resolver.CurrentDefaultResolver()
+ 		if w.resolver != nil {
+ 			r = w.resolver
+ 		}
+diff --git a/adapter/outbound/zerotier.go b/adapter/outbound/zerotier.go
+--- a/adapter/outbound/zerotier.go
++++ b/adapter/outbound/zerotier.go
+@@ -1259,7 +1259,7 @@
+ 	z.stateMu.RUnlock()
+ 	var conn net.Conn
+ 	if !metadata.Resolved() || remoteResolver != nil {
+-		r := resolver.DefaultResolver
++		r := resolver.CurrentDefaultResolver()
+ 		if remoteResolver != nil {
+ 			r = remoteResolver
+ 		}
+@@ -1315,7 +1315,7 @@
+ 	remoteResolver := z.resolver
+ 	z.stateMu.RUnlock()
+ 	if (!metadata.Resolved() || remoteResolver != nil) && metadata.Host != "" {
+-		r := resolver.DefaultResolver
++		r := resolver.CurrentDefaultResolver()
+ 		if remoteResolver != nil {
+ 			r = remoteResolver
+ 		}
+diff --git a/component/resolver/reset_publication_test.go b/component/resolver/reset_publication_test.go
+new file mode 100644
+--- /dev/null
++++ b/component/resolver/reset_publication_test.go
+@@ -0,0 +1,60 @@
++package resolver
++
++import (
++	"sync"
++	"testing"
++	"time"
++)
++
++type resetSink struct {
++	Resolver
++	calls chan struct{}
++}
++
++func (s *resetSink) ResetConnection() { s.calls <- struct{}{} }
++
++func TestResetPublication(t *testing.T) {
++	const n = 128
++	previousSystem, previousDefault := SystemResolver, DefaultResolver
++	defer func() {
++		SystemResolver = previousSystem
++		SetDefaultResolver(previousDefault)
++	}()
++	system := &resetSink{calls: make(chan struct{}, n+1)}
++	owners := make(chan struct{}, n)
++	first, second := &resetSink{calls: owners}, &resetSink{calls: owners}
++	SystemResolver = system
++	SetDefaultResolver(first)
++	start := make(chan struct{})
++	var wg sync.WaitGroup
++	wg.Add(2)
++	go func() {
++		defer wg.Done()
++		<-start
++		for range n {
++			SetDefaultResolver(second)
++			SetDefaultResolver(first)
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		<-start
++		for range n {
++			ResetConnection()
++		}
++	}()
++	close(start)
++	wg.Wait()
++	SetDefaultResolver(nil)
++	ResetConnection()
++	deadline := time.After(3 * time.Second)
++	for ch, expected := range map[chan struct{}]int{system.calls: n + 1, owners: n} {
++		for range expected {
++			select {
++			case <-ch:
++			case <-deadline:
++				t.Fatal("missing reset callback")
++			}
++		}
++	}
++}
+diff --git a/component/resolver/resolver.go b/component/resolver/resolver.go
+--- a/component/resolver/resolver.go
++++ b/component/resolver/resolver.go
+@@ -84,7 +84,7 @@
+ 
+ // LookupIPv4 with a host, return ipv4 list
+ func LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
+-	return LookupIPv4WithResolver(ctx, host, DefaultResolver)
++	return LookupIPv4WithResolver(ctx, host, CurrentDefaultResolver())
+ }
+ 
+ // ResolveIPv4WithResolver same as ResolveIPv4, but with a resolver
+@@ -100,7 +100,7 @@
+ 
+ // ResolveIPv4 with a host, return ipv4
+ func ResolveIPv4(ctx context.Context, host string) (netip.Addr, error) {
+-	return ResolveIPv4WithResolver(ctx, host, DefaultResolver)
++	return ResolveIPv4WithResolver(ctx, host, CurrentDefaultResolver())
+ }
+ 
+ // LookupIPv6WithResolver same as LookupIPv6, but with a resolver
+@@ -134,7 +134,7 @@
+ 
+ // LookupIPv6 with a host, return ipv6 list
+ func LookupIPv6(ctx context.Context, host string) ([]netip.Addr, error) {
+-	return LookupIPv6WithResolver(ctx, host, DefaultResolver)
++	return LookupIPv6WithResolver(ctx, host, CurrentDefaultResolver())
+ }
+ 
+ // ResolveIPv6WithResolver same as ResolveIPv6, but with a resolver
+@@ -149,7 +149,7 @@
+ }
+ 
+ func ResolveIPv6(ctx context.Context, host string) (netip.Addr, error) {
+-	return ResolveIPv6WithResolver(ctx, host, DefaultResolver)
++	return ResolveIPv6WithResolver(ctx, host, CurrentDefaultResolver())
+ }
+ 
+ // LookupIPWithResolver same as LookupIP, but with a resolver
+@@ -177,7 +177,7 @@
+ 
+ // LookupIP with a host, return ip
+ func LookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
+-	return LookupIPWithResolver(ctx, host, DefaultResolver)
++	return LookupIPWithResolver(ctx, host, CurrentDefaultResolver())
+ }
+ 
+ // ResolveIPWithResolver same as ResolveIP, but with a resolver
+@@ -197,7 +197,7 @@
+ 
+ // ResolveIP with a host, return ip and priority return TypeA
+ func ResolveIP(ctx context.Context, host string) (netip.Addr, error) {
+-	return ResolveIPWithResolver(ctx, host, DefaultResolver)
++	return ResolveIPWithResolver(ctx, host, CurrentDefaultResolver())
+ }
+ 
+ // ResolveIPPrefer6WithResolver same as ResolveIP, but with a resolver
+@@ -217,7 +217,7 @@
+ 
+ // ResolveIPPrefer6 with a host, return ip and priority return TypeAAAA
+ func ResolveIPPrefer6(ctx context.Context, host string) (netip.Addr, error) {
+-	return ResolveIPPrefer6WithResolver(ctx, host, DefaultResolver)
++	return ResolveIPPrefer6WithResolver(ctx, host, CurrentDefaultResolver())
+ }
+ 
+ func ResolveECHWithResolver(ctx context.Context, host string, r Resolver) ([]byte, error) {
+@@ -228,11 +228,18 @@
+ }
+ 
+ func ResolveECH(ctx context.Context, host string) ([]byte, error) {
+-	return ResolveECHWithResolver(ctx, host, DefaultResolver)
+-}
+-
+-// Pair cache flush with executor reload without holding the config lock across I/O.
+-var defaultResolverMu sync.Mutex
++	return ResolveECHWithResolver(ctx, host, CurrentDefaultResolver())
++}
++
++// Pair publication with snapshots without holding the lock across DNS I/O.
++var defaultResolverMu sync.RWMutex
++
++// CurrentDefaultResolver returns the configured resolver at the start of an operation.
++func CurrentDefaultResolver() Resolver {
++	defaultResolverMu.RLock()
++	defer defaultResolverMu.RUnlock()
++	return DefaultResolver
++}
+ 
+ func SetDefaultResolver(r Resolver) {
+ 	defaultResolverMu.Lock()
+@@ -243,17 +250,14 @@
+ // ClearCache returns only after both resolver trees have retired their old queries.
+ func ClearCache() {
+ 	SystemResolver.ClearCache()
+-	defaultResolverMu.Lock()
+-	current := DefaultResolver
+-	defaultResolverMu.Unlock()
+-	if current != nil {
++	if current := CurrentDefaultResolver(); current != nil {
+ 		current.ClearCache()
+ 	}
+ }
+ 
+ func ResetConnection() {
+-	if DefaultResolver != nil {
+-		go DefaultResolver.ResetConnection()
++	if current := CurrentDefaultResolver(); current != nil {
++		go current.ResetConnection()
+ 	}
+ 	go SystemResolver.ResetConnection() // SystemResolver unneeded check nil
+ }
+diff --git a/dns/reset_handoff_test.go b/dns/reset_handoff_test.go
+new file mode 100644
+--- /dev/null
++++ b/dns/reset_handoff_test.go
+@@ -0,0 +1,179 @@
++//go:build go1.25
++
++package dns
++
++import (
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++)
++
++func TestResetHandoffCold(t *testing.T) {
++	NewResolver(Config{}).ResetConnection()
++}
++
++func TestResetHandoffAfterClear(t *testing.T) {
++	flushForCaches(t, func(t *testing.T, r *Resolver, c flushClient) {
++		first := flushStart(t.Context(), r)
++		(<-c) <- 1
++		flushExpect(t, first, 1)
++		r.ClearCache()
++		r.ResetConnection()
++	})
++}
++
++type blockingResetClient struct {
++	flushClient
++	entered, release chan struct{}
++}
++
++func (c blockingResetClient) ResetConnection() {
++	close(c.entered)
++	<-c.release
++}
++
++// A request started while a transport is resetting must not join the old
++// flight. Neither flight may overwrite the answer obtained after reset.
++func TestResetHandoffFlights(t *testing.T) {
++	flushForCaches(t, func(t *testing.T, r *Resolver, c flushClient) {
++		client := blockingResetClient{c, make(chan struct{}), make(chan struct{})}
++		r.main = []dnsClient{client}
++		r.defaultResolver = nil // isolate the main resolver from cold bootstrap
++		old := flushStart(t.Context(), r)
++		first := <-c
++		done := make(chan struct{})
++		go func() { r.ResetConnection(); close(done) }()
++		<-client.entered
++		middle := flushStart(t.Context(), r)
++		synctest.Wait()
++		close(client.release)
++		<-done
++		if len(c) != 1 {
++			first <- 1
++			t.Fatal("request during reset did not start a separate lookup")
++		}
++		second := <-c
++		fresh := flushStart(t.Context(), r)
++		shared := flushStart(t.Context(), r)
++		synctest.Wait()
++		if len(c) != 1 {
++			first <- 1
++			second <- 2
++			t.Fatal("expected exactly one fresh lookup after reset")
++		}
++		(<-c) <- 3
++		flushExpect(t, fresh, 3)
++		flushExpect(t, shared, 3)
++		second <- 2
++		flushExpect(t, middle, 2)
++		first <- 1
++		flushExpect(t, old, 1)
++		flushExpect(t, flushStart(t.Context(), r), 3)
++	})
++}
++
++func TestResetHandoffRetry(t *testing.T) {
++	flushForCaches(t, func(t *testing.T, r *Resolver, c flushClient) {
++		r.defaultResolver = nil
++		old := flushStart(t.Context(), r)
++		first := <-c
++		r.ResetConnection()
++		first <- 0
++		if (<-old).Error == nil {
++			t.Fatal("expected transport error")
++		}
++		retry := <-c
++		fresh := flushStart(t.Context(), r)
++		synctest.Wait()
++		if len(c) != 1 {
++			retry <- 1
++			t.Fatal("post-reset request joined pre-reset retry")
++		}
++		(<-c) <- 2
++		flushExpect(t, fresh, 2)
++		retry <- 1
++		synctest.Wait()
++		flushExpect(t, flushStart(t.Context(), r), 2)
++	})
++}
++
++func TestResetHandoffCachedTTL(t *testing.T) {
++	flushForCaches(t, func(t *testing.T, r *Resolver, c flushClient) {
++		first := flushStart(t.Context(), r)
++		(<-c) <- 1
++		flushExpect(t, first, 1)
++		time.Sleep(5 * time.Second)
++		r.ResetConnection()
++		if m := flushExpect(t, flushStart(t.Context(), r), 1); m.Answer[0].Header().Ttl != 55 || len(c) != 0 {
++			t.Fatal("connection reset must preserve cached TTL")
++		}
++	})
++}
++
++func TestResetHandoffConcurrent(t *testing.T) {
++	flushForCaches(t, func(t *testing.T, r *Resolver, c flushClient) {
++		old := flushStart(t.Context(), r)
++		first := <-c
++		var wg sync.WaitGroup
++		for _, reset := range []func(){r.ClearCache, r.ResetConnection, r.ResetConnection} {
++			wg.Add(1)
++			go func(reset func()) {
++				defer wg.Done()
++				for range 20 {
++					reset()
++				}
++			}(reset)
++		}
++		wg.Wait()
++		fresh := flushStart(t.Context(), r)
++		second := <-c
++		first <- 1
++		flushExpect(t, old, 1)
++		second <- 2
++		flushExpect(t, fresh, 2)
++		flushExpect(t, flushStart(t.Context(), r), 2)
++	})
++}
++
++// Even a successful reply received before a blocked transport has finished
++// resetting might still be from the previous network. Cover overlapping resets
++// so that the first one to finish cannot reopen cache writes for the second.
++type overlappingResetClient struct {
++	flushClient
++	gates chan chan struct{}
++}
++
++func (c overlappingResetClient) ResetConnection() {
++	release := make(chan struct{})
++	c.gates <- release
++	<-release
++}
++
++func TestResetHandoffReplyDuringReset(t *testing.T) {
++	flushForCaches(t, func(t *testing.T, r *Resolver, c flushClient) {
++		client := overlappingResetClient{c, make(chan chan struct{})}
++		r.main = []dnsClient{client}
++		done := make(chan struct{}, 2)
++		for range 2 {
++			go func() { r.ResetConnection(); done <- struct{}{} }()
++		}
++		first, second := <-client.gates, <-client.gates
++		close(first)
++		<-done
++		middle := flushStart(t.Context(), r)
++		(<-c) <- 1
++		synctest.Wait()
++		close(second)
++		<-done
++		flushExpect(t, middle, 1)
++		fresh := flushStart(t.Context(), r)
++		synctest.Wait()
++		if len(c) != 1 {
++			t.Fatal("reply received during reset populated the cache")
++		}
++		(<-c) <- 2
++		flushExpect(t, fresh, 2)
++		flushExpect(t, flushStart(t.Context(), r), 2)
++	})
++}
+diff --git a/dns/resolver.go b/dns/resolver.go
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -47,6 +47,7 @@
+ 	fallbackLazyQuery     bool
+ 	cacheMu               sync.Mutex
+ 	group                 *singleflight.Group[*D.Msg]
++	resetting             int // overlapping transport resets, guarded by cacheMu
+ 	cache                 dnsCache
+ 	policy                []dnsPolicy
+ 	defaultResolver       *Resolver
+@@ -213,7 +214,7 @@
+ 
+ 			if cache {
+ 				r.cacheMu.Lock()
+-				if r.group == group {
++				if r.group == group && r.resetting == 0 {
+ 					putMsgToCache(r.cache, q, result)
+ 				}
+ 				r.cacheMu.Unlock()
+@@ -425,7 +426,12 @@
+ 		// The network changed: lookups still in flight went out on the old network and may never be
+ 		// answered. Forget them before resetting the clients, which can block (DoH waits for clientMu),
+ 		// so new requests start a fresh lookup right away instead of joining the old ones.
+-		r.group.Reset()
++		// Retire the whole group, including its right to publish answers. It may
++		// still be nil before the first lookup or immediately after ClearCache.
++		r.cacheMu.Lock()
++		r.group = nil
++		r.resetting++
++		r.cacheMu.Unlock()
+ 		for _, c := range r.main {
+ 			c.ResetConnection()
+ 		}
+@@ -437,7 +443,10 @@
+ 		}
+ 		// Forget them again after: a lookup that started while the clients were being reset may be using
+ 		// a connection from before the change, and requests made after ResetConnection must not join it.
+-		r.group.Reset()
++		r.cacheMu.Lock()
++		r.group = nil
++		r.resetting--
++		r.cacheMu.Unlock()
+ 	}
+ }
+ 
+diff --git a/hub/route/dns.go b/hub/route/dns.go
+--- a/hub/route/dns.go
++++ b/hub/route/dns.go
+@@ -20,7 +20,8 @@
+ }
+ 
+ func queryDNS(w http.ResponseWriter, r *http.Request) {
+-	if resolver.DefaultResolver == nil {
++	current := resolver.CurrentDefaultResolver()
++	if current == nil {
+ 		render.Status(r, http.StatusInternalServerError)
+ 		render.JSON(w, r, newError("DNS section is disabled"))
+ 		return
+@@ -41,7 +42,7 @@
+ 
+ 	msg := dns.Msg{}
+ 	msg.SetQuestion(dns.Fqdn(name), qType)
+-	resp, err := resolver.DefaultResolver.ExchangeContext(ctx, &msg)
++	resp, err := current.ExchangeContext(ctx, &msg)
+ 	if err != nil {
+ 		render.Status(r, http.StatusInternalServerError)
+ 		render.JSON(w, r, newError(err.Error()))
+diff --git a/hub/route/doh.go b/hub/route/doh.go
+--- a/hub/route/doh.go
++++ b/hub/route/doh.go
+@@ -16,7 +16,7 @@
+ }
+ 
+ func dohHandler(w http.ResponseWriter, r *http.Request) {
+-	if resolver.DefaultResolver == nil {
++	if resolver.CurrentDefaultResolver() == nil {
+ 		render.Status(r, http.StatusInternalServerError)
+ 		render.PlainText(w, r, "DNS section is disabled")
+ 		return
