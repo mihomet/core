@@ -28,17 +28,18 @@
 set -euo pipefail
 
 UPSTREAM_REPO="https://github.com/MetaCubeX/mihomo.git"
-UPSTREAM_VERSION="${UPSTREAM_VERSION:-v1.19.35}"                # upstream tag to build from
-# Version stamp baked into constant.Version; overridable via env. The stamp
-# must match the GitHub release tag the built artifacts are published under.
-CORE_VERSION="${CORE_VERSION:-v1.19.35-mihomet.2}"
-GO_IMAGE="${GO_IMAGE:-golang:1.26}"
-RELEASE_TAG="${CORE_RELEASE_TAG:-core-$CORE_VERSION}"
-ANDROID_API="${ANDROID_API:-26}"           # minSdk of the app: binaries must run on Android 8+
-NDK_HOST_TAG="linux-x86_64"
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
+# Shared default for local and manually dispatched candidate builds.
+CANDIDATE="$(<"$SCRIPT_DIR/candidate-version.txt")"
+UPSTREAM_VERSION="${UPSTREAM_VERSION:-${CANDIDATE%-mihomet.*}}"
+if [ "$UPSTREAM_VERSION" != "${CANDIDATE%-mihomet.*}" ]; then CANDIDATE="$UPSTREAM_VERSION-mihomet.1"; fi
+CORE_VERSION="${CORE_VERSION:-$CANDIDATE}"
+GO_IMAGE="${GO_IMAGE:-golang:1.26.12@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f}"
+RELEASE_TAG="${CORE_RELEASE_TAG:-core-$CORE_VERSION}"
+ANDROID_API="${ANDROID_API:-26}"
+NDK_HOST_TAG="linux-x86_64"
+
 PATCH_FILE="$REPO_ROOT/core-patch/mihomo-android-nonroot.patch"
 OUT_DIR="$SCRIPT_DIR/dist"
 WORK_DIR="$(mktemp -d /tmp/mihomet-core-build.XXXXXX)"
@@ -67,7 +68,7 @@ NDK_TOOLCHAIN="/ndk/toolchains/llvm/prebuilt/$NDK_HOST_TAG"
 [ -x "$NDK_HOME/toolchains/llvm/prebuilt/$NDK_HOST_TAG/bin/clang" ] \
   || die "invalid NDK layout: $NDK_HOME/toolchains/llvm/prebuilt/$NDK_HOST_TAG"
 [[ "$UPSTREAM_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "upstream must be a stable vX.Y.Z tag"
-[[ "$CORE_VERSION" =~ ^${UPSTREAM_VERSION//./\\.}-mihomet\.[0-9]+$ ]] || die "invalid core version: $CORE_VERSION"
+[[ "$CORE_VERSION" =~ ^${UPSTREAM_VERSION//./\\.}-mihomet\.[1-9][0-9]*$ ]] || die "invalid core version: $CORE_VERSION"
 [ "$RELEASE_TAG" = "core-$CORE_VERSION" ] || die "release tag and binary version disagree"
 [ "$ANDROID_API" = "26" ] || die "Android API must stay 26 (Mihomet minSdk)"
 log "Using NDK: $NDK_HOME (API $ANDROID_API)"
@@ -107,7 +108,7 @@ build_abi() {
   local goarm_env=()
   [ -n "$goarm" ] && goarm_env=(-e "GOARM=$goarm")
   log "Building $abi (GOARCH=$goarch${goarm:+ GOARM=$goarm}) with $cc_target -> $out"
-  docker run --rm \
+  docker run --rm --init --cpus=2 --memory=2688m --memory-swap=2688m \
     -v "$WORK_DIR:/work" \
     -v "$NDK_HOME:/ndk:ro" \
     -v mihomet-core-gomodcache:/gomodcache \
@@ -115,6 +116,7 @@ build_abi() {
     -e GOMODCACHE=/gomodcache \
     -e GOCACHE=/gocache \
     -e GOTOOLCHAIN=local \
+    -e GOMAXPROCS=2 -e GOMEMLIMIT=2GiB -e GOFLAGS=-p=2 \
     -e CGO_ENABLED=1 \
     -e GOOS=android \
     -e GOARCH="$goarch" \
@@ -123,7 +125,7 @@ build_abi() {
     -e HOME=/tmp \
     -w /work/mihomo \
     "$GO_IMAGE" \
-    go build -tags with_gvisor -trimpath -buildvcs=false \
+    go build -mod=readonly -p 2 -tags with_gvisor -trimpath -buildvcs=false \
       -ldflags "-X \"github.com/metacubex/mihomo/constant.Version=$CORE_VERSION\" \
         -X \"github.com/metacubex/mihomo/constant.BuildTime=$BUILDTIME\" \
         -w -s -buildid=" \
@@ -181,6 +183,7 @@ else
   log "WARNING: CORE_MANIFEST_KEY not set — manifest.json is UNSIGNED. Sign it with"
   log "         the mihomet app repo script scripts/sign-core-manifest.sh before release!"
 fi
+python3 "$SCRIPT_DIR/upstream.py" verify "$OUT_DIR" "$RELEASE_TAG"
 cat manifest.json | sed 's/^/[mihomet-core]   /'
 
 log "Done. Artifacts in $OUT_DIR (upload these to the GitHub release $CORE_VERSION:"

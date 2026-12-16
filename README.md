@@ -142,9 +142,13 @@ the existing patch with `git apply --check`, and builds all three Android ABIs a
 API 26. A patch conflict fails the run; the workflow never edits or weakens the
 patch to force it through.
 
-Before publication it checks exact binary hashes, sizes and ELF architectures,
-then builds two isolated Mihomet clients from the fixed `mihomet/mihomet`
-repository:
+The production build uses NDK r29 and the pinned Go 1.26.12 image, matching the
+qualified local toolchain. Before publication it checks exact binary hashes,
+sizes, Android ELF architecture, Android API 26, the Android linker, and PT_LOAD
+alignment (16 KiB for ARM64/x86_64 and 4 KiB for ARMv7). SHA256SUMS must match all
+three binaries. The publisher also binds the signed source fields to the
+resolved upstream, publishing commit and current canonical patch. The workflow
+builds two isolated Mihomet clients from the fixed `mihomet/mihomet` repository:
 
 - **Current stable:** `/releases/latest` must identify a non-draft, non-prerelease
   `vX.Y.Z` release. As in the app's `release.yml`, its tag must be annotated and
@@ -263,9 +267,14 @@ upstream version. The app's production `mihomo-core.properties`
 pin is unchanged: users obtain a published candidate through the existing signed
 core-update flow; bundling it in an APK remains a separate verified version bump.
 
-For a dry run, dispatch Build core with `upstream_tag=vX.Y.Z` and `publish=false`
-(the default). To publish a tested candidate manually, set `publish=true` or push
-a matching `core-vX.Y.Z-mihomet.N` tag. Schedule activation requires this workflow
+Dispatch Build core with `upstream_tag=v1.19.35`, `core_revision=2` and
+`publish=false` for a dry run of `core-v1.19.35-mihomet.2`. An empty revision
+uses [the local candidate version](core-build/candidate-version.txt) when the
+upstream matches, or revision 1 for another upstream. Scheduled checks only
+request revision 1 of a new upstream. A dry run may rebuild an existing version.
+To publish, use the same inputs and commit with `publish=true` or push the
+matching `core-vX.Y.Z-mihomet.N` tag. The workflow rebuilds and retests the
+candidate before signing. Schedule activation requires this workflow
 to be present on the default branch. No signing key is available to pull-request
 or build/smoke jobs.
 

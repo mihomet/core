@@ -9,6 +9,10 @@ on:
         description: 'Stable upstream tag (empty = latest stable release)'
         type: string
         default: ''
+      core_revision:
+        description: 'Positive fork revision (empty = checked-in candidate for this upstream, otherwise 1)'
+        type: string
+        default: ''
       publish:
         description: 'Publish only after all ABI and Android smoke checks pass'
         type: boolean
@@ -46,6 +50,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           INPUT_UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          INPUT_CORE_REVISION: ${{ inputs.core_revision }}
           INPUT_PUBLISH: ${{ inputs.publish }}
         run: python3 core-build/upstream.py resolve
       - name: Resolve current verified stable client and retain regression pin
@@ -78,19 +83,19 @@ jobs:
         run: |
           git -C interop-mihomo apply --check "$PWD/core-patch/mihomo-android-nonroot.patch"
           git -C interop-mihomo apply "$PWD/core-patch/mihomo-android-nonroot.patch"
-          docker run --rm --init --cpus=2 --memory=3g \
+          docker run --rm --init --cpus=2 --memory=2688m --memory-swap=2688m \
             -v "$PWD/interop-mihomo:/src" \
             -v mihomet-core-gomodcache:/gomodcache -v mihomet-core-gocache:/gocache \
             -v mihomet-core-v2ray-interop:/tmp/mihomo-vmess-interop \
             -e GOMODCACHE=/gomodcache -e GOCACHE=/gocache -e GOTOOLCHAIN=local \
-            -e GOMAXPROCS=2 -e GOMEMLIMIT=2GiB -e GOFLAGS=-p=2 -w /src golang:1.26 \
+            -e GOMAXPROCS=2 -e GOMEMLIMIT=2GiB -e GOFLAGS=-p=2 -w /src golang:1.26.12@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f \
             go test -mod=readonly -p 2 -timeout=20m ./...
-          docker run --rm --init --cpus=2 --memory=3g \
+          docker run --rm --init --cpus=2 --memory=2688m --memory-swap=2688m \
             -v "$PWD/interop-mihomo:/src" \
             -v mihomet-core-gomodcache:/gomodcache -v mihomet-core-gocache:/gocache \
             -v mihomet-core-v2ray-interop:/tmp/mihomo-vmess-interop \
             -e GOMODCACHE=/gomodcache -e GOCACHE=/gocache -e GOTOOLCHAIN=local \
-            -e GOMAXPROCS=2 -e GOMEMLIMIT=2GiB -e GOFLAGS=-p=2 -w /src golang:1.26 \
+            -e GOMAXPROCS=2 -e GOMEMLIMIT=2GiB -e GOFLAGS=-p=2 -w /src golang:1.26.12@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f \
             sh -ec '
               go test -mod=readonly -tags with_gvisor -p 2 -timeout=20m ./...
               go build -mod=readonly -tags with_gvisor -p 2 -buildvcs=false -o /src/mihomo-startup .
@@ -119,7 +124,7 @@ jobs:
         id: ndk
         uses: nttld/setup-ndk@2817442ee7c3346c1eb7d2ec60263c93206ba14f # v1
         with:
-          ndk-version: r27c
+          ndk-version: r29
           add-to-path: false
       - name: Build patched cores
         env:
@@ -226,6 +231,8 @@ jobs:
       contents: write
     env:
       CORE_RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      UPSTREAM_VERSION: ${{ needs.resolve.outputs.upstream }}
+      UPSTREAM_COMMIT: ${{ needs.resolve.outputs.commit }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

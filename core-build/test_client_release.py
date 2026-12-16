@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from upstream import ABIS
+from test_upstream import android_elf, provenance
 
 from client_release import (REGRESSION_CLIENT, MIN_APP_VERSION, LEGACY_STABLE_CLIENT,
                             LEGACY_PUBLIC_KEY_SHA256, check_checkout, core_update_trust,
@@ -267,12 +268,10 @@ class PrepareSmokeTest(unittest.TestCase):
         self.target.parent.mkdir(parents=True)
         self.target.write_bytes(b"previous core")
         self.manifest = {"schema": 1, "version": "core-v1.19.34-mihomet.1", "minAppVersion": MIN_APP_VERSION,
-                         "source": {"testClients": clients(), "coreUpdateTrust": core_update_trust(clients())},
+                         "source": {**provenance(), "testClients": clients(), "coreUpdateTrust": core_update_trust(clients())},
                          "artifacts": {}}
         for abi, (elf_class, machine) in ABIS.items():
-            binary = bytearray(64)
-            binary[:6] = b"\x7fELF" + bytes([elf_class, 1])
-            binary[18:20] = machine.to_bytes(2, "little")
+            binary = android_elf(abi)
             filename = f"libmihomo-{abi}.so"
             (self.dist / filename).write_bytes(binary)
             self.manifest["artifacts"][abi] = {"file": filename, "sha256": hashlib.sha256(binary).hexdigest(),
@@ -286,6 +285,8 @@ class PrepareSmokeTest(unittest.TestCase):
 
     def write_manifest(self):
         (self.dist / "manifest.json").write_text(json.dumps(self.manifest))
+        (self.dist / "SHA256SUMS").write_text("".join(
+            f"{a['sha256']}  {a['file']}\n" for a in self.manifest["artifacts"].values()))
 
     def assert_untouched(self, constants):
         self.assertEqual(constants, self.constants.read_bytes())
