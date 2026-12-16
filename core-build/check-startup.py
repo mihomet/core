@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Exercise the running core across cold starts, DNS flushes and config reloads."""
+import http.client
+import json
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+class Controller(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__('localhost', timeout=5)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+    def call(self, method, path, expected, payload=None):
+        try:
+            self.request(method, path, payload, {'Content-Type': 'application/json'})
+            response = self.getresponse()
+            data = response.read()
+            if response.status != expected:
+                raise RuntimeError(f'{method} {path}: HTTP {response.status}, expected {expected}')
+            return json.loads(data) if data else None
+        finally:
+            self.close()
+
+
+def profile(enabled):
+    return json.dumps({
+        'external-controller-unix': 'controller.sock',
+        'allow-lan': False,
+        'dns': {'enable': enabled, 'nameserver': ['rcode://name_error'],
+                'default-nameserver': ['127.0.0.1']},
+        'rules': ['MATCH,REJECT'],
+    })
+
+
+def check(binary, enabled):
+    with tempfile.TemporaryDirectory() as home:
+        api = Controller(str(Path(home) / 'controller.sock'))
+        with subprocess.Popen([binary, '-d', home, '-f', '-'], stdin=subprocess.PIPE) as core:
+            try:
+                core.stdin.write(profile(enabled).encode())
+                core.stdin.close()
+                deadline = time.monotonic() + 10
+                while True:
+                    if core.poll() is not None:
+                        raise RuntimeError(f'Core exited during startup: {core.returncode}')
+                    try:
+                        api.call('GET', '/version', 200)
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError('Core did not start its controller')
+                        time.sleep(0.05)
+                for step, active in enumerate((enabled, not enabled, enabled)):
+                    if step:
+                        api.call('PUT', '/configs', 204, json.dumps({'payload': profile(active)}))
+                    api.call('POST', '/cache/dns/flush', 204)
+                    result = api.call('GET', '/dns/query?name=startup.invalid&type=A', 200 if active else 500)
+                    if active and result['Status'] != 3:
+                        raise RuntimeError('Local nameserver did not return NXDOMAIN')
+                    if not active and result['message'] != 'DNS section is disabled':
+                        raise RuntimeError('Unexpected response with DNS disabled')
+            finally:
+                core.terminate()
+                try:
+                    core.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    core.kill()
+                    core.wait()
+                    raise
+            if core.returncode != 0:
+                raise RuntimeError(f'Abnormal shutdown: {core.returncode}')
+        print(f'Cold start DNS={enabled}, two reloads and clean shutdown passed')
+
+
+if __name__ == '__main__':
+    for mode in (False, True):
+        check(Path(sys.argv[1]).resolve(), mode)

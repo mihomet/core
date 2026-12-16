@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "case": "arbitrary-original-and-remarks",
+      "input": "arbitrary-original-and-remarks.input.json",
+      "output": "arbitrary-original-and-remarks.output.yaml",
+      "expected": "arbitrary-original-and-remarks.expected.json"
+    },
+    {
+      "case": "equal-endpoint-observer-only-aliases",
+      "input": "equal-endpoint-observer-only-aliases.input.json",
+      "output": "equal-endpoint-observer-only-aliases.output.yaml",
+      "expected": "equal-endpoint-observer-only-aliases.expected.json"
+    },
+    {
+      "case": "distinct-direct-reject",
+      "input": "distinct-direct-reject.input.json",
+      "output": "distinct-direct-reject.output.yaml",
+      "expected": "distinct-direct-reject.expected.json"
+    },
+    {
+      "case": "same-tag-distinct-scopes",
+      "input": "same-tag-distinct-scopes.input.json",
+      "output": "same-tag-distinct-scopes.output.yaml",
+      "expected": "same-tag-distinct-scopes.expected.json"
+    },
+    {
+      "case": "expanded-logical-outbound-rejected",
+      "input": "expanded-logical-outbound-rejected.input.json",
+      "output": "expanded-logical-outbound-rejected.output.yaml",
+      "expected": "expanded-logical-outbound-rejected.expected.json"
+    },
+    {
+      "case": "ambiguous-runtime-alias-rejected",
+      "input": "ambiguous-runtime-alias-rejected.input.json",
+      "output": "ambiguous-runtime-alias-rejected.output.yaml",
+      "expected": "ambiguous-runtime-alias-rejected.expected.json"
+    }
+  ]
+}

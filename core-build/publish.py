@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """Publish only new, completely verified and signed artifacts; never overwrite a release."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-from upstream import api, verify
+from upstream import api, core_version, verify, verify_source
 from compatibility import validate_compatibility
 from client_release import MIN_APP_VERSION
 
 if __name__ == "__main__":
     tag = sys.argv[1]
-    if not re.fullmatch(r"core-v[0-9]+\.[0-9]+\.[0-9]+-mihomet\.[0-9]+", tag):
-        raise ValueError("Invalid release tag")
+    core_version(tag)
     os.environ["REQUIRE_SIGNATURE"] = "true"
     dist = Path("core-build/dist")
     verify(dist, tag)
@@ -21,9 +21,14 @@ if __name__ == "__main__":
     source = manifest["source"]
     clients = validate_compatibility(manifest)
     stable, regression = clients["stable"], clients["regression"]
+    sha = os.environ["GITHUB_SHA"]
+    patch_file = Path(__file__).resolve().parents[1] / "core-patch/mihomo-android-nonroot.patch"
+    verify_source(source, tag, sha, hashlib.sha256(patch_file.read_bytes()).hexdigest())
+    if (source["upstreamCommit"] != os.environ["UPSTREAM_COMMIT"] or
+            source["upstreamTag"] != os.environ["UPSTREAM_VERSION"]):
+        raise ValueError("Manifest upstream differs from the resolved candidate")
     if api(f"repos/mihomet/core/releases/tags/{tag}", missing_ok=True):
         raise ValueError("Release already exists; refusing to replace signed artifacts")
-    sha = os.environ["GITHUB_SHA"]
     ref = api(f"repos/mihomet/core/git/ref/tags/{tag}", missing_ok=True)
     if ref:
         obj = ref["object"]

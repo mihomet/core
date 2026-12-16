@@ -1,20 +1,21 @@
 # mihomet core
 
-Patched [mihomo](https://github.com/MetaCubeX/mihomo) builds for
-[Mihomet](https://github.com/mihomet/mihomet) — the Android client in this
-organization.
+Mihomet maintains a downstream fork of [mihomo](https://github.com/MetaCubeX/mihomo)
+for the [Android client](https://github.com/mihomet/mihomet). The build applies
+one versioned patch to a pinned upstream checkout. See the [compatibility
+plan](docs/xray-runtime-compatibility-plan.md) for the local feature set and
+which revisions have been tested.
 
 ## Why this exists
 
 Stock mihomo Android binaries fail to start their TUN listener without root:
 the sing-tun Android integration reads `/data/system/packages.xml`, which is
 unreadable to non-root apps ("Start TUN listening error: build android rules:
-read packages list: ... permission denied"). Mihomet handles per-app routing
-at the Android `VpnService.Builder` layer instead, so this repository ships
-cores with a narrow TUN patch: when no `include-package`/`exclude-package` filters
-are configured and the package list cannot be read, TUN setup proceeds without
-the android rules. With root (or when filters ARE configured) the stock
-behavior is preserved.
+read packages list: ... permission denied"). Mihomet uses
+`VpnService.Builder` to select which apps enter the VPN. When the package
+list is unreadable and both `include-package` and `exclude-package` are
+empty, the fork can start TUN without the package rules. Explicit package
+filters retain the upstream behavior.
 
 The patch also starts the controller only after the initial configuration has
 been applied, including its proxy map, listeners and providers. Older Mihomet
@@ -25,12 +26,42 @@ initialization can therefore delay initial controller availability; logs remain
 available through the core process output. API-driven config reloads retain
 the upstream execution path.
 
+Within the tunnel, [UID rules](docs/android-uid-routing.md) can route apps to
+different exits. The fork also supports native `least-load` with finite
+[Xray observatories](docs/xray-observer-compatibility.md). [Scoped subjects](docs/core-scoped-subjects.md)
+keep costs and selectors tied to original outbound tags when the client
+renames servers for display. Clients should check [executable capabilities](docs/core-capabilities.md)
+before using these features.
+
+The candidate patch also adds optional Xray-compatible REALITY ML-DSA-65 server
+verification through `reality-opts.mldsa65-verify`. When configured, the
+signature in the first certificate extension is checked against the authenticated
+ClientHello/ServerHello transcript. A missing or invalid signature cannot mark
+the connection as authenticated, and the option requires the existing X25519
+`public-key`. Omitting the option preserves current behavior. For profiles that require
+verification, check support on the exact bundled or root-updated executable
+that will run them.
+
+The core's own URI converter also preserves `pqv` and XHTTP download
+`realitySettings.mldsa65Verify`. Invalid XHTTP `extra` JSON, malformed
+verification types, missing REALITY keys and inconsistent download security
+are rejected. Download settings accept Xray's `password`
+public-key alias and preserve `serverName` and `fingerprint`. Extended VMess
+JSON carrying REALITY verification is rejected: use a REALITY URI or native
+YAML instead; empty optional fields preserve legacy compatibility. WebSocket with a required ML-DSA key is rejected because that
+transport's TLS path cannot enforce REALITY. Existing configurations without
+an ML-DSA key retain their current behavior; with a key, the parser enables the
+hybrid ClientHello share required by modern Xray automatically.
+
 Patch idea credited to [Tropa](https://github.com/nvsbunny/tropa)
 (`tools/mihomo-android-nonroot.patch` @ v0.2.5), adapted for mihomo v1.19.33 (the TUN change). Controller startup ordering is a Mihomet fix.
 
 ## Layout
 
-- `core-patch/mihomo-android-nonroot.patch` — non-root TUN and controller readiness patches (GPL-3.0)
+- `core-patch/mihomo-android-nonroot.patch` — downstream source changes and Go regression tests (GPL-3.0)
+- `core-build/reality-interop/` and `test-reality-interop.sh` — loopback handshake tests with independently built Mihomo/Go 1.26 and Xray/Go 1.27 processes
+- `docs/xray-runtime-compatibility-plan.md` — compatibility roadmap and current verification checkpoint
+- `docs/least-load-compatibility-plan.md` — balancer semantics, measurements and lifecycle tests
 - `core-build/build-core.sh` — reproducible build: clones mihomo at the pinned
   tag, applies the patch, cross-compiles for arm64-v8a / armeabi-v7a / x86_64
   via the Android NDK (targeting android-26 — Mihomet's minSdk), prints sha256
@@ -38,13 +69,64 @@ Patch idea credited to [Tropa](https://github.com/nvsbunny/tropa)
 ## Reproduce
 
 ```sh
-# Defaults: upstream v1.19.34, core-v1.19.34-mihomet.1, Android API 26.
+# Defaults: upstream v1.19.35, core-v1.19.35-mihomet.2, Android API 26.
 ANDROID_NDK_HOME=/path/to/ndk ./core-build/build-core.sh
 # artifacts + SHA256SUMS in core-build/dist/
 ```
 
+The default stamp names a local candidate. The published `.1` build for
+this upstream tag predates these fork changes. A build becomes eligible for
+updates only after the client checks and manifest signature described below.
+
+The model, observer, runtime and REALITY runners use the current patch.
+`test-core-capabilities.sh` and `test-xray-observer.sh` reproduce the two- and
+three-capability contracts on 1.19.34. Run them from a Git clone containing
+`82de8e3` and `4c0cb30`. They verify the complete historical patch and its
+accepted prefix. The current five-ID implementation is exercised by the Go
+suites and the client integration tests.
+
 Requires Docker (golang:1.26) and the Android NDK. The GitHub Actions
-workflow builds the same artifacts on tag push (`core-*`).
+workflow builds the same artifacts on tag push (`core-*`). The ML-DSA patch
+uses Cloudflare CIRCL v1.6.3 (pinned through the upstream patch's `go.mod` and
+`go.sum`) and raises the module's Go directive to 1.22.0; the production build
+image remains Go 1.26.
+
+## REALITY interoperability check
+
+Use Git checkouts containing Mihomo commit
+`af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0` (v1.19.35) and Xray commit
+`a4a3dff5b20c2faae567b742c172c7b95e75c083` (v26.10.31):
+
+```sh
+./core-build/test-reality-interop.sh /path/to/mihomo /path/to/Xray-core
+# Optional: use an already installed Go 1.27 for the reference server.
+REALITY_SERVER_GO=/path/to/go1.27/bin/go \
+  ./core-build/test-reality-interop.sh /path/to/mihomo /path/to/Xray-core
+```
+
+The runner exports clean copies of those commits, applies this repository's
+patch and builds a client with `golang:1.26` in Mihomo's module. The reference
+server test builds separately in Xray's module using Go 1.27 (or
+`golang:1.27`). Each keeps its own dependency graph and `-mod=readonly`;
+production Mihomo does not acquire Xray's newer dependencies. Checkouts and
+user files are not modified. A resolved `MIHOMO_COMMIT` can select another
+full upstream commit for CI patch checks; the Xray reference stays pinned.
+
+All network traffic is loopback after build dependencies have been obtained.
+Each subprocess and socket has a deadline. Positive cases require
+bidirectional authenticated application bytes. Negative cases require failure
+at the handshake stage with the expected cause and a matching server outcome;
+an unrelated parse, dial, timeout or application EOF cannot pass them. Cases
+include legacy clients, wrong/missing ML-DSA signatures, modern hybrid-share
+selection, ordinary trusted TLS and server-side fallback with a wrong short ID.
+The script never uses ADB or a physical device.
+
+The Build core workflow requires the upstream Go suites (ordinary and
+`with_gvisor`) and this handshake fixture before Android artifact builds.
+The existing signed-manifest and four Android emulator gates remain required.
+This transport test does not replace Android VPN or root/TProxy validation.
+The [candidate verification record](docs/reality-mldsa65-verification.md) lists
+the tested patch, cache scope, Android build evidence and remaining gates.
 
 ## License
 
@@ -60,9 +142,13 @@ the existing patch with `git apply --check`, and builds all three Android ABIs a
 API 26. A patch conflict fails the run; the workflow never edits or weakens the
 patch to force it through.
 
-Before publication it checks exact binary hashes, sizes and ELF architectures,
-then builds two isolated Mihomet clients from the fixed `mihomet/mihomet`
-repository:
+The production build uses NDK r29 and the pinned Go 1.26.12 image, matching the
+qualified local toolchain. Before publication it checks exact binary hashes,
+sizes, Android ELF architecture, Android API 26, the Android linker, and PT_LOAD
+alignment (16 KiB for ARM64/x86_64 and 4 KiB for ARMv7). SHA256SUMS must match all
+three binaries. The publisher also binds the signed source fields to the
+resolved upstream, publishing commit and current canonical patch. The workflow
+builds two isolated Mihomet clients from the fixed `mihomet/mihomet` repository:
 
 - **Current stable:** `/releases/latest` must identify a non-draft, non-prerelease
   `vX.Y.Z` release. As in the app's `release.yml`, its tag must be annotated and
@@ -181,9 +267,14 @@ upstream version. The app's production `mihomo-core.properties`
 pin is unchanged: users obtain a published candidate through the existing signed
 core-update flow; bundling it in an APK remains a separate verified version bump.
 
-For a dry run, dispatch Build core with `upstream_tag=vX.Y.Z` and `publish=false`
-(the default). To publish a tested candidate manually, set `publish=true` or push
-a matching `core-vX.Y.Z-mihomet.N` tag. Schedule activation requires this workflow
+Dispatch Build core with `upstream_tag=v1.19.35`, `core_revision=2` and
+`publish=false` for a dry run of `core-v1.19.35-mihomet.2`. An empty revision
+uses [the local candidate version](core-build/candidate-version.txt) when the
+upstream matches, or revision 1 for another upstream. Scheduled checks only
+request revision 1 of a new upstream. A dry run may rebuild an existing version.
+To publish, use the same inputs and commit with `publish=true` or push the
+matching `core-vX.Y.Z-mihomet.N` tag. The workflow rebuilds and retests the
+candidate before signing. Schedule activation requires this workflow
 to be present on the default branch. No signing key is available to pull-request
 or build/smoke jobs.
 

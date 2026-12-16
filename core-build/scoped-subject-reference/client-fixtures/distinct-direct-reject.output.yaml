@@ -1,0 +1,75 @@
+{
+  "required-capabilities": [
+    {
+      "id": "mihomet.least-load.scoped-subjects",
+      "revision": 1
+    }
+  ],
+  "profile": {
+    "store-selected": false,
+    "store-fake-ip": false
+  },
+  "dns": {
+    "enable": false
+  },
+  "proxies": [
+    {
+      "type": "direct",
+      "name": "named direct A"
+    },
+    {
+      "type": "direct",
+      "name": "named direct B"
+    },
+    {
+      "type": "reject",
+      "name": "named reject"
+    }
+  ],
+  "xray-observatories": {
+    "named": {
+      "mode": "basic",
+      "probe-url": "http://127.0.0.1:1/check",
+      "probe-interval": "1h",
+      "subject-selector": [
+        "original/"
+      ],
+      "max-nodes": 3,
+      "subject-map": {
+        "scope": "named/targets",
+        "entries": [
+          {
+            "tag": "original/direct-A",
+            "proxy": "named direct A"
+          },
+          {
+            "tag": "original/direct-B",
+            "proxy": "named direct B"
+          },
+          {
+            "tag": "original/reject",
+            "proxy": "named reject"
+          }
+        ]
+      }
+    }
+  },
+  "proxy-groups": [
+    {
+      "name": "native",
+      "type": "load-balance",
+      "strategy": "least-load",
+      "fallback": "DIRECT",
+      "least-load": {
+        "observatory": "named",
+        "selector": [
+          "original/"
+        ],
+        "expected": 1
+      }
+    }
+  ],
+  "rules": [
+    "MATCH,DIRECT"
+  ]
+}

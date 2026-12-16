@@ -3,13 +3,42 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from sign_manifest import sign_manifest
-from upstream import ABIS, ASSETS, plan, stable_version, verify
+from upstream import ABIS, ASSETS, inspect_android_elf, plan, resolve, stable_version, verify, verify_source
+
+
+def android_elf(abi, version="v1.19.34-mihomet.1", alignment=None, api=26):
+    elf_class, machine = ABIS[abi]
+    data = bytearray(4096)
+    data[:7] = b"\x7fELF" + bytes([elf_class, 1, 1])
+    if elf_class == 1:
+        struct.pack_into("<HHIIIIIHHHHHH", data, 16, 3, machine, 1, 0, 52, 0, 0x5000200, 52, 32, 3, 0, 0, 0)
+        headers = [(1, 0, 0, 0, len(data), len(data), 5, alignment or 4096),
+                   (3, 256, 256, 256, 19, 19, 4, 1), (4, 320, 320, 320, 24, 24, 4, 4)]
+        for i, header in enumerate(headers):
+            struct.pack_into("<8I", data, 52 + i * 32, *header)
+        data[256:275] = b"/system/bin/linker\0"
+    else:
+        struct.pack_into("<HHIQQQIHHHHHH", data, 16, 3, machine, 1, 0, 64, 0, 0, 64, 56, 3, 0, 0, 0)
+        headers = [(1, 5, 0, 0, 0, len(data), len(data), alignment or 16384),
+                   (3, 4, 256, 256, 256, 21, 21, 1), (4, 4, 320, 320, 320, 24, 24, 4)]
+        for i, header in enumerate(headers):
+            struct.pack_into("<IIQQQQQQ", data, 64 + i * 56, *header)
+        data[256:277] = b"/system/bin/linker64\0"
+    struct.pack_into("<III8sI", data, 320, 8, 4, 1, b"Android\0", api)
+    data[512:512 + len(version)] = version.encode()
+    return data
+
+
+def provenance():
+    return {"upstreamTag": "v1.19.34", "upstreamCommit": "a" * 40, "buildCommit": "c" * 40,
+            "patchSha256": "b" * 64, "androidApi": 26}
 
 
 class ReleasePlanTest(unittest.TestCase):
@@ -42,16 +71,70 @@ class ReleasePlanTest(unittest.TestCase):
             plan(self.upstream, None, "core-v1.19.33-mihomet.3")
 
 
+class ReleaseResolutionTest(unittest.TestCase):
+    upstream = "v1.19.35"
+    first = "core-v1.19.35-mihomet.1"
+    second = "core-v1.19.35-mihomet.2"
+
+    def resolve(self, event="workflow_dispatch", revision="", publish=False, latest=first, ref="", version=upstream):
+        def api(path, **kwargs):
+            if path.startswith("repos/MetaCubeX/mihomo/releases/"):
+                return {"tag_name": version}
+            if path == f"repos/MetaCubeX/mihomo/git/ref/tags/{version}":
+                return {"object": {"type": "commit", "sha": "a" * 40}}
+            if path == "repos/mihomet/core/releases/latest":
+                return {"tag_name": latest}
+            if path.startswith("repos/mihomet/core/releases/tags/"):
+                if path.rsplit("/", 1)[-1] in {self.first, latest}:
+                    return {"assets": [{"name": name, "state": "uploaded"} for name in ASSETS]}
+                return None
+            self.fail(path)
+
+        with tempfile.TemporaryDirectory() as work:
+            output = Path(work) / "output"
+            env = {"GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": str(output), "GITHUB_REF": ref,
+                   "INPUT_UPSTREAM_TAG": version if event == "workflow_dispatch" else "",
+                   "INPUT_CORE_REVISION": revision, "INPUT_PUBLISH": str(publish).lower()}
+            with patch.dict(os.environ, env, clear=True), patch("upstream.api", side_effect=api), patch("builtins.print"):
+                resolve()
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+    def test_same_candidate_for_manual_test_and_publish_with_revision_one_already_released(self):
+        for publish in (False, True):
+            for revision in ("", "2"):
+                result = self.resolve(revision=revision, publish=publish)
+                self.assertEqual((self.second, self.second[5:], "true", str(publish).lower()),
+                                 tuple(result[k] for k in ("tag", "version", "build", "publish")))
+        self.assertEqual("false", self.resolve(publish=True, latest=self.second)["build"])
+        self.assertEqual("true", self.resolve(latest=self.second)["build"])
+        self.assertEqual("false", self.resolve(revision="1", publish=True)["build"])
+
+    def test_schedule_only_builds_new_upstreams_and_cannot_increment_fork_revisions(self):
+        self.assertEqual("false", self.resolve("schedule")["build"])
+        self.assertEqual("false", self.resolve("schedule", latest=self.second)["build"])
+        self.assertEqual("false", self.resolve("schedule", version="v1.19.33")["build"])
+        new = self.resolve("schedule", version="v1.19.36")
+        self.assertEqual(("true", "core-v1.19.36-mihomet.1"), (new["build"], new["tag"]))
+
+    def test_invalid_revisions_and_old_manual_publications_are_refused(self):
+        for value in ("0", "01", "-2", "2.0", "2\nnext=true", "+2", "２"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.resolve(revision=value)
+        with self.assertRaises(ValueError):
+            self.resolve(revision="2", publish=True, latest="core-v1.19.35-mihomet.10")
+        with self.assertRaises(ValueError):
+            self.resolve("push", ref="refs/tags/core-v1.19.35-mihomet.0")
+        self.assertEqual(self.second, self.resolve("push", ref="refs/tags/" + self.second)["tag"])
+
+
 class ArtifactVerifierTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.dist = Path(self.temp.name)
-        self.manifest = {"schema": 1, "version": "core-v1.19.34-mihomet.1", "artifacts": {}}
+        self.manifest = {"schema": 1, "version": "core-v1.19.34-mihomet.1", "source": provenance(), "artifacts": {}}
         for abi, (elf_class, machine) in ABIS.items():
-            data = bytearray(64)
-            data[:6] = b"\x7fELF" + bytes([elf_class, 1])
-            data[18:20] = machine.to_bytes(2, "little")
+            data = android_elf(abi)
             filename = f"libmihomo-{abi}.so"
             (self.dist / filename).write_bytes(data)
             self.manifest["artifacts"][abi] = {"file": filename, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
@@ -59,6 +142,8 @@ class ArtifactVerifierTest(unittest.TestCase):
 
     def write_manifest(self):
         (self.dist / "manifest.json").write_text(json.dumps(self.manifest))
+        (self.dist / "SHA256SUMS").write_text("".join(
+            f"{a['sha256']}  {a['file']}\n" for a in self.manifest["artifacts"].values()))
 
     def test_complete_unsigned_candidate_is_allowed_only_for_smoke(self):
         with patch.dict(os.environ, {"REQUIRE_SIGNATURE": "false"}), patch("builtins.print") as output:
@@ -92,6 +177,36 @@ class ArtifactVerifierTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 verify(self.dist, self.manifest["version"])
             self.assertIn("-verify", openssl.call_args[0][0])
+
+    def test_android_elf_rejects_wrong_api_and_page_alignment_on_all_abis(self):
+        for abi in ABIS:
+            self.assertEqual(26, inspect_android_elf(android_elf(abi), abi)["androidApi"])
+            for data in (android_elf(abi, api=27), android_elf(abi, alignment=2048),
+                         android_elf(abi)[:330], bytearray(64)):
+                with self.subTest(abi=abi), self.assertRaises(ValueError):
+                    inspect_android_elf(data, abi)
+        for abi in ("arm64-v8a", "x86_64"):
+            with self.assertRaisesRegex(ValueError, "alignment"):
+                inspect_android_elf(android_elf(abi, alignment=4096), abi)
+
+    def test_checksums_file_cannot_be_missing_stale_or_duplicate(self):
+        sums = self.dist / "SHA256SUMS"
+        good = sums.read_text()
+        for data in ("", good + good.splitlines()[0] + "\n", good.replace(good[:64], "0" * 64)):
+            sums.write_text(data)
+            with self.assertRaisesRegex(ValueError, "SHA256SUMS"):
+                verify(self.dist, self.manifest["version"])
+
+    def test_source_must_match_the_tag_and_actual_build(self):
+        verify_source(provenance(), self.manifest["version"], "c" * 40, "b" * 64)
+        for change in ({"androidApi": 35}, {"androidApi": True}, {"upstreamTag": "v1.19.33"},
+                       {"buildCommit": "bad"}, {"upstreamCommit": None}):
+            with self.assertRaises(ValueError):
+                verify_source(dict(provenance(), **change), self.manifest["version"])
+        with self.assertRaisesRegex(ValueError, "build commit"):
+            verify_source(provenance(), self.manifest["version"], "d" * 40, "b" * 64)
+        with self.assertRaisesRegex(ValueError, "patch"):
+            verify_source(provenance(), self.manifest["version"], "c" * 40, "d" * 64)
 
 
 class ManifestSignerTest(unittest.TestCase):

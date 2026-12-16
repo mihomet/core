@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,7 +27,8 @@ class PublishProvenanceTest(unittest.TestCase):
         self.manifest = {
             "version": TAG, "minAppVersion": MIN_APP_VERSION,
             "source": {"upstreamTag": "v1.19.34", "upstreamCommit": "a" * 40,
-                       "patchSha256": "b" * 64, "testClients": clients(),
+                       "patchSha256": hashlib.sha256((PUBLISH.parents[1] / "core-patch/mihomo-android-nonroot.patch").read_bytes()).hexdigest(),
+                       "buildCommit": "c" * 40, "androidApi": 26, "testClients": clients(),
                        "coreUpdateTrust": core_update_trust(clients())},
             "artifacts": {abi: {} for abi in ("arm64-v8a", "armeabi-v7a", "x86_64")},
         }
@@ -46,7 +48,8 @@ class PublishProvenanceTest(unittest.TestCase):
         previous = Path.cwd()
         os.chdir(self.root)
         self.addCleanup(os.chdir, previous)
-        environment = patch.dict(os.environ, {"GITHUB_SHA": "c" * 40, "RUNNER_TEMP": str(self.root)})
+        environment = patch.dict(os.environ, {"GITHUB_SHA": "c" * 40, "RUNNER_TEMP": str(self.root),
+                                               "UPSTREAM_VERSION": "v1.19.34", "UPSTREAM_COMMIT": "a" * 40})
         environment.start()
         self.addCleanup(environment.stop)
 
@@ -152,6 +155,16 @@ class PublishProvenanceTest(unittest.TestCase):
             manifest = copy.deepcopy(self.manifest)
             change(manifest["compatibility"]["android"][-1]["tests"])
             with self.subTest(change=change):
+                self.assert_rejected_before_github(manifest)
+
+    def test_rebound_signed_reports_cannot_disguise_a_different_build_source(self):
+        for field, value in (("buildCommit", "d" * 40), ("upstreamCommit", "e" * 40),
+                             ("patchSha256", "f" * 64), ("androidApi", 35)):
+            manifest = copy.deepcopy(self.manifest)
+            manifest["source"][field] = value
+            for report in manifest["compatibility"]["android"]:
+                report["candidateManifestSha256"] = smoke.candidate_digest(manifest)
+            with self.subTest(field=field):
                 self.assert_rejected_before_github(manifest)
 
     def test_existing_release_still_cannot_be_overwritten(self):

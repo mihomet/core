@@ -1,0 +1,88 @@
+{
+  "required-capabilities": [
+    {
+      "id": "mihomet.least-load.scoped-subjects",
+      "revision": 1
+    }
+  ],
+  "profile": {
+    "store-selected": false,
+    "store-fake-ip": false
+  },
+  "dns": {
+    "enable": false
+  },
+  "proxies": [
+    {
+      "type": "socks5",
+      "server": "127.0.0.1",
+      "port": 9,
+      "username": "same",
+      "password": "same",
+      "name": "endpoint alias A"
+    },
+    {
+      "type": "socks5",
+      "server": "127.0.0.1",
+      "port": 9,
+      "username": "same",
+      "password": "same",
+      "name": "endpoint alias B"
+    }
+  ],
+  "xray-observatories": {
+    "named": {
+      "mode": "basic",
+      "probe-url": "http://127.0.0.1:1/check",
+      "probe-interval": "1h",
+      "subject-selector": [
+        "original/",
+        "observer/"
+      ],
+      "max-nodes": 2,
+      "subject-map": {
+        "scope": "source/δ",
+        "entries": [
+          {
+            "tag": "original/A",
+            "proxy": "endpoint alias A"
+          },
+          {
+            "tag": "observer/only",
+            "proxy": "endpoint alias B"
+          }
+        ]
+      }
+    }
+  },
+  "proxy-groups": [
+    {
+      "name": "native",
+      "type": "load-balance",
+      "strategy": "least-load",
+      "fallback": "DIRECT",
+      "least-load": {
+        "observatory": "named",
+        "selector": [
+          "original/"
+        ],
+        "expected": 1
+      }
+    },
+    {
+      "name": "alias-consumer",
+      "type": "load-balance",
+      "strategy": "least-load",
+      "fallback": "DIRECT",
+      "least-load": {
+        "observatory": "named",
+        "selector": [
+          "original/"
+        ]
+      }
+    }
+  ],
+  "rules": [
+    "MATCH,DIRECT"
+  ]
+}

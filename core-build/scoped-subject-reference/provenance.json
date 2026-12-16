@@ -1,0 +1,14 @@
+{
+  "xrayCommit": "a4a3dff5b20c2faae567b742c172c7b95e75c083",
+  "algorithmFilesUnchanged": {
+    "app/router/strategy_leastload.go": "0d32b6e2dda0a3ac6b20e39c0eba33afd02e6d021cac6f1d109913eb9beb13ba",
+    "app/router/weight.go": "eb49ab006305b352ebabd33d5d2e19ed4c0a9f0f77d6ccfdc3a48207c1709ab8",
+    "infra/conf/router_strategy.go": "e9354d6a2ad7d7d1d548009c8d50a286fdbdb462fd6979a673897ddcb632decc",
+    "app/proxyman/outbound/outbound.go": "dea17216b8c93544f8136047c11a77ceb7c684ecf0837117131c50eb956f0eea",
+    "app/observatory/burst/healthping_result.go": "b4cc61a8cf136de895dc9e041e94bd133c3bf30c25f5d8456dc416d064db5450",
+    "go.mod": "ad8701ad59ba44b28c4c8adf924271e0df9c8b0a854662cfda9a61996a42d882",
+    "go.sum": "4ead70b9e65f181080638e3e40d850336b85b40bb51cdb2115b814489219c4e3"
+  },
+  "seams": "Existing leastload-reference/router_bridge.go exposes private pickOutbounds and supplies immutable observation statuses; reference_test uses actual config Build/WeightManager/Manager.Select; no pinned algorithm edits.",
+  "network": "none"
+}

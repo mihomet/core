@@ -1,0 +1,13 @@
+{
+  "scope": "ambiguous",
+  "outbounds": [
+    {
+      "tag": "original/A",
+      "runtimeName": "one-endpoint"
+    },
+    {
+      "tag": "original/B",
+      "runtimeName": "one-endpoint"
+    }
+  ]
+}

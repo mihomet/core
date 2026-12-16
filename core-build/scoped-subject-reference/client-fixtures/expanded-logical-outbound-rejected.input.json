@@ -1,0 +1,16 @@
+{
+  "scope": "expanded",
+  "outbounds": [
+    {
+      "tag": "original/expanded",
+      "endpoints": [
+        "one-endpoint",
+        "second-endpoint"
+      ],
+      "users": [
+        "one",
+        "two"
+      ]
+    }
+  ]
+}

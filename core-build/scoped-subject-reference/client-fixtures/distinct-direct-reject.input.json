@@ -1,0 +1,27 @@
+{
+  "scope": "named/targets",
+  "outbounds": [
+    {
+      "tag": "original/direct-A",
+      "runtimeName": "named direct A",
+      "proxy": {
+        "type": "direct"
+      }
+    },
+    {
+      "tag": "original/direct-B",
+      "runtimeName": "named direct B",
+      "proxy": {
+        "type": "direct"
+      }
+    },
+    {
+      "tag": "original/reject",
+      "runtimeName": "named reject",
+      "proxy": {
+        "type": "reject"
+      }
+    }
+  ],
+  "generatedBuiltinAliasesPermitted": false
+}

@@ -1,0 +1,15 @@
+{
+  "xrayCommit": "a4a3dff5b20c2faae567b742c172c7b95e75c083",
+  "sources": {
+    "app/observatory/observer.go": "13695e0edc373d198afe7b423b83ae7f19b9cad666856be4d3cf647040a2f434",
+    "app/observatory/burst/healthping.go": "440933b356ea45dba157095445a16ae388261f3effd61a6ee5acc2fa3211ea37",
+    "app/observatory/burst/ping.go": "8aefb9c40da083588cdb26563450dd6acdfaa81eef8f7338d06846db0511cc55",
+    "app/observatory/burst/healthping_result.go": "b4cc61a8cf136de895dc9e041e94bd133c3bf30c25f5d8456dc416d064db5450",
+    "app/observatory/burst/burstobserver.go": "a1506b48653b3a1f6cf454039849d6c18ddc2ddd352f539063d29cf16a822612",
+    "common/utils/browser.go": "e7c8146627718c8b80f2bd353b1389f460b77810675f132bdbe933fbc665bc1c",
+    "app/proxyman/outbound/outbound.go": "dea17216b8c93544f8136047c11a77ceb7c684ecf0837117131c50eb956f0eea",
+    "transport/internet/tagged/taggedimpl/impl.go": "73402ef38bd628fc65a273b00360a4403289358458b13444df203f1c3313ecfd"
+  },
+  "instrumentation": "Private bridges invoke unchanged real HTTP methods; deterministic clock/RNG/probe and round-completion seams exercise original background/doCheck algorithms. See instrument.py and leastload-observer-reference/instrument.py.",
+  "network": "controlled loopback relays and HTTP(S) endpoints only; final runner uses network=none"
+}

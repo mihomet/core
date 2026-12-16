@@ -1,0 +1,6 @@
+{
+  "clientAdmission": "reject",
+  "coreAdmission": false,
+  "members": {},
+  "reason": "One original outbound expands to several targets; no supported logical selection policy. Client must reject before emission; group mapping also rejects in core."
+}
