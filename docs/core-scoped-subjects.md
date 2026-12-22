@@ -168,3 +168,29 @@ actual pinned Xray, model nodes, returned actual adapters and controlled TCP/UDP
 [Stage7 verification](core-semantic-identity-verification.md) binds actual commands,
 source/canonical hashes, failures, final executable and delivery. HTTP and cadence
 retain the [finite observatory contract](xray-observer-compatibility.md).
+
+### Rule-only DNS alongside a scoped burst pool
+
+Run `python3 core-build/check-startup.py /path/to/mihomo` on Linux. The
+[loopback regression](../core-build/scoped_dns.py) checks parser admission,
+probe identities, actual traffic and controller chains. Overlapping prefixes
+select each original tag once. With both probes held, `pool` uses `freedom`;
+releasing East and then West yields East and then West. Reversing the ordered
+regexp costs (1 and 1000000000) on the same observations selects East.
+`DST-PORT,53,dns-out` reaches only `type: dns` over TCP and UDP both before
+and after warm-up. No external resolver or privileged listening port is used.
+
+Keep a rule-only DNS service **out of `subject-map`**, even outside the
+prefixes: leaf validation precedes filtering. If the source observer would
+select DNS, omitting it would change membership; refuse that conversion.
+The explicit fallback must not be a selected candidate. For burst JSON,
+trim `httpMethod` as in pinned Xray, emit `HEAD` for an empty result, and
+accept only case-sensitive `HEAD` or `GET`. Do not uppercase other methods.
+
+This checks routing, not lossless DNS policy conversion. Xray's default DNS
+outbound resolves A/AAAA internally and returns empty NOERROR for other types.
+Even `blockTypes: []` activates the legacy policy (default REFUSED for TXT).
+Mihomo's `type: dns` uses the enabled core resolver; the fixture changes the
+local resolver and observes different TXT responses with the same route.
+Do not silently discard Xray rules, rewrites or legacy settings, or infer
+equivalence of the two resolvers from matching A/AAAA answers.

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Exercise the running core across cold starts, DNS flushes and config reloads."""
+"""Exercise cold starts, DNS flushes, reloads and scoped DNS routing."""
+from contextlib import contextmanager
 import http.client
 import json
 from pathlib import Path
@@ -8,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+from scoped_dns import check_scoped_dns
 
 
 class Controller(http.client.HTTPConnection):
@@ -42,12 +45,13 @@ def profile(enabled):
     })
 
 
-def check(binary, enabled):
+@contextmanager
+def running_core(binary, config):
     with tempfile.TemporaryDirectory() as home:
         api = Controller(str(Path(home) / 'controller.sock'))
         with subprocess.Popen([binary, '-d', home, '-f', '-'], stdin=subprocess.PIPE) as core:
             try:
-                core.stdin.write(profile(enabled).encode())
+                core.stdin.write(config.encode())
                 core.stdin.close()
                 deadline = time.monotonic() + 10
                 while True:
@@ -60,15 +64,7 @@ def check(binary, enabled):
                         if time.monotonic() >= deadline:
                             raise TimeoutError('Core did not start its controller')
                         time.sleep(0.05)
-                for step, active in enumerate((enabled, not enabled, enabled)):
-                    if step:
-                        api.call('PUT', '/configs', 204, json.dumps({'payload': profile(active)}))
-                    api.call('POST', '/cache/dns/flush', 204)
-                    result = api.call('GET', '/dns/query?name=startup.invalid&type=A', 200 if active else 500)
-                    if active and result['Status'] != 3:
-                        raise RuntimeError('Local nameserver did not return NXDOMAIN')
-                    if not active and result['message'] != 'DNS section is disabled':
-                        raise RuntimeError('Unexpected response with DNS disabled')
+                yield api
             finally:
                 core.terminate()
                 try:
@@ -79,9 +75,24 @@ def check(binary, enabled):
                     raise
             if core.returncode != 0:
                 raise RuntimeError(f'Abnormal shutdown: {core.returncode}')
-        print(f'Cold start DNS={enabled}, two reloads and clean shutdown passed')
+
+
+def check(binary, enabled):
+    with running_core(binary, profile(enabled)) as api:
+        for step, active in enumerate((enabled, not enabled, enabled)):
+            if step:
+                api.call('PUT', '/configs', 204, json.dumps({'payload': profile(active)}))
+            api.call('POST', '/cache/dns/flush', 204)
+            result = api.call('GET', '/dns/query?name=startup.invalid&type=A', 200 if active else 500)
+            if active and result['Status'] != 3:
+                raise RuntimeError('Local nameserver did not return NXDOMAIN')
+            if not active and result['message'] != 'DNS section is disabled':
+                raise RuntimeError('Unexpected response with DNS disabled')
+    print(f'Cold start DNS={enabled}, two reloads and clean shutdown passed')
 
 
 if __name__ == '__main__':
+    binary = Path(sys.argv[1]).resolve()
     for mode in (False, True):
-        check(Path(sys.argv[1]).resolve(), mode)
+        check(binary, mode)
+    check_scoped_dns(binary, running_core)
