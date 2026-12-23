@@ -5,6 +5,7 @@ import errno
 import http.client
 import http.server
 import json
+import select
 import socket
 import struct
 import subprocess
@@ -17,6 +18,7 @@ HOST = '127.0.0.1'
 # Deliberately unrelated runtime names; selectors and costs use the original tags.
 SUBJECTS = {'edge/eu/1': 'West', 'edge/us/2': 'East'}
 PREFIXES = ['edge/', 'edge/eu/']
+DNS_POLICY = {'id': 'mihomet.dns.xray-non-ip-query', 'revision': 1}
 
 
 class Endpoint(http.server.BaseHTTPRequestHandler):
@@ -169,33 +171,39 @@ def expect_route(api, port, group_name, expected, previous=None):
 
 
 def check_dns(api, port, txt_rcode):
-    # Only the tunnel's destination is :53. A/AAAA use hosts; TXT exercises the
-    # configured local resolver, not an implicit Xray non-IP policy.
+    # Only the tunnel's destination is :53. Put TXT between two successful
+    # lookups so silently closing a dropped TCP stream cannot pass the test.
     with socket.create_connection((HOST, port), timeout=3) as tcp, tcp.makefile('rb') as stream, \
             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
         udp.settimeout(3)
         udp.connect((HOST, port))
         for qtype, rcode, data in [(1, 0, socket.inet_aton('192.0.2.42')),
-                                   (28, 0, socket.inet_pton(socket.AF_INET6, '2001:db8::42')),
-                                   (16, txt_rcode, b'')]:
+                                   (16, txt_rcode, b''),
+                                   (28, 0, socket.inet_pton(socket.AF_INET6, '2001:db8::42'))]:
             question = b'\x06scoped\x07invalid\0' + struct.pack('!HH', qtype, 1)
             query = struct.pack('!6H', qtype, 0x0100, 1, 0, 0, 0) + question
             tcp.sendall(struct.pack('!H', len(query)) + query)
+            udp.send(query)
+            if rcode is None:
+                if select.select([tcp, udp], [], [], 0.25)[0]:
+                    raise RuntimeError('Expected silent TXT drop without a TCP disconnect')
+                continue
             size, = struct.unpack('!H', stream.read(2))
             tcp_reply = stream.read(size)
             if len(tcp_reply) != size:
                 raise RuntimeError('Incomplete DNS response over TCP')
-            udp.send(query)
             for reply in (tcp_reply, udp.recv(512)):
-                ident, flags, questions, answers, _, _ = struct.unpack('!6H', reply[:12])
+                ident, flags, questions, answers, authority, extra = struct.unpack('!6H', reply[:12])
                 if ((ident, flags & 0x800f, questions, answers) != (qtype, 0x8000 | rcode, 1, int(bool(data)))
+                        or (not data and (authority or extra or len(reply) != len(query)))
                         or reply[12:len(query)] != question or not reply.endswith(data)):
                     raise RuntimeError(f'Unexpected DNS response for type {qtype}: {reply.hex()}')
         for sock, network in [(tcp, 'tcp'), (udp, 'udp')]:
             item = connection(api, sock, network)
             if (item['rule'], item['rulePayload'], item['chains']) != ('DstPort', '53', ['dns-out']):
                 raise RuntimeError(f'Wrong DNS route: {item}')
-    print(f'DST-PORT 53 -> dns-out: TCP and UDP returned local A/AAAA and TXT rcode={txt_rcode}')
+    txt = 'dropped' if txt_rcode is None else f'rcode={txt_rcode}'
+    print(f'DST-PORT 53 -> dns-out: TCP and UDP returned local A/AAAA and TXT {txt}')
 
 
 def reserve_ports(stack):
@@ -217,12 +225,19 @@ def reserve_ports(stack):
     raise RuntimeError('No free loopback port for both TCP and UDP')
 
 
-def check_scoped_dns(binary, running_core):
+def check_scoped_dns(binary, running_core, require_dns_policy=False):
     for method, resolver, txt_rcode in [(None, 'name_error', 3), (' GET ', 'success', 0)]:
         check_profile(binary, running_core, method, resolver, txt_rcode)
+    if require_dns_policy:
+        report = json.loads(subprocess.check_output([binary, '-capabilities'], timeout=5))
+        if report['capabilities'].count(DNS_POLICY) != 1:
+            raise RuntimeError('Missing or duplicate Xray DNS policy capability')
+        # Every explicit answer must differ from the underlying NXDOMAIN.
+        for policy, code in [('empty', 0), ('reject', 5), ('drop', None)]:
+            check_profile(binary, running_core, 'HEAD', 'name_error', code, policy)
 
 
-def check_profile(binary, running_core, method, resolver, txt_rcode):
+def check_profile(binary, running_core, method, resolver, txt_rcode, policy=None):
     # A fresh endpoint keeps even late jittered probes isolated between runs.
     with http.server.ThreadingHTTPServer((HOST, 0), Endpoint) as server, ExitStack() as stack:
         server.target = f'{HOST}:{server.server_port}'
@@ -238,6 +253,11 @@ def check_profile(binary, running_core, method, resolver, txt_rcode):
         with ExitStack() as reserved:
             ports = reserve_ports(reserved)
             config = profile(server, ports, method, resolver)
+            if policy:
+                config['required-capabilities'].append(DNS_POLICY)
+                service = next(p for p in config['proxies'] if p['type'] == 'dns')
+                service['xray-non-ip-query'] = policy
+                print(f'Checking explicit DNS policy: {policy}')
             if method is not None:
                 # Valid named leaves may also be mapped outside the prefixes.
                 config['xray-observatories']['burst']['subject-map']['entries'].extend(

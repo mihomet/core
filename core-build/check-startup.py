@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Exercise cold starts, DNS flushes, reloads and scoped DNS routing."""
+import argparse
 from contextlib import contextmanager
 import http.client
 import json
 from pathlib import Path
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 
@@ -92,7 +92,12 @@ def check(binary, enabled):
 
 
 if __name__ == '__main__':
-    binary = Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('binary', type=Path)
+    parser.add_argument('--require-dns-policy', action='store_true',
+                        help='also require Xray DNS non-IP policy revision 1 and test all three modes')
+    args = parser.parse_args()
+    binary = args.binary.resolve()
     for mode in (False, True):
         check(binary, mode)
-    check_scoped_dns(binary, running_core)
+    check_scoped_dns(binary, running_core, args.require_dns_policy)
