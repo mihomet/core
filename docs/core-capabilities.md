@@ -1,8 +1,8 @@
 # Executable capability contract, schema 1
 
 For the [current integration](xray-runtime-compatibility-plan.md), Android and
-Linux report five revision-1 IDs. The initial two, finite observatories,
-scoped subjects and Android UID matching are documented in order below.
+Linux builds from this source report six revision-1 IDs: the initial two,
+finite observatories, scoped subjects, Android UID matching and DNS non-IP queries.
 The example reports and test matrices are specific to their named stages.
 
 Stage 4 introduced discovery for the executable selected by the client.
@@ -412,3 +412,50 @@ on all supported Android versions, including launches without that flag.
 The standalone Linux build exposes the same transport for integration tests.
 [Android routing and protocol](android-uid-routing.md) describes the mode
 selection, wire format and device-dependent limits.
+
+## DNS non-IP queries
+
+`mihomet.dns.xray-non-ip-query` revision **1** applies to a static proxy
+in `proxies`, not to global DNS settings. For example:
+
+```yaml
+required-capabilities:
+  - {id: mihomet.dns.xray-non-ip-query, revision: 1}
+proxies:
+  - {name: dns-out, type: dns, xray-non-ip-query: empty}
+rules:
+  - DST-PORT,53,dns-out
+  - MATCH,REJECT
+```
+
+Check the selected executable before using the field. An older parser may
+ignore unknown keys. Requiring the capability checks availability; it does
+not enable a policy. Only the proxy field selects behavior, independently
+for each outbound. Values are exact, case-sensitive strings.
+
+| Field | Single-question DNS QUERY other than A or AAAA | Xray `a4a3dff5` control |
+| --- | --- | --- |
+| omitted | Use the existing Mihomo DNS service | No equivalence implied |
+| `empty` | Empty NOERROR (0) | DNS outbound with `{}` settings |
+| `reject` | Empty REFUSED (5) | Legacy `nonIPQuery: reject` |
+| `drop` | No UDP datagram or TCP reply frame. Continue reading the same TCP stream. | Legacy `nonIPQuery: drop` |
+
+`empty` names Xray's default **behavior**, not an Xray configuration
+literal or an empty YAML string. The two replies preserve the ID and
+question, set QR/AA/RD/RA and contain no resource records. The explicit
+policies handle non-address questions before calling Mihomo's DNS service.
+A and AAAA still use the service. Ambiguous multi-question requests are
+not forwarded in these modes. Existing framing and UDP size limits apply.
+
+When any static proxy opts in, UDP senders are separated by the proxy-map
+generation, inbound, source and destination, including the explicit proxy
+and rule selection. Otherwise Mihomo can reuse the first outbound for a
+different destination on the same socket. This affects UDP session reuse
+for the whole opted-in profile. Existing TCP connections keep their selected
+outbound. This is not per-message re-evaluation of mutable selectors.
+
+The field is not supported on other proxy types, groups, providers or
+overrides. Do not combine it with a remote server, dialer, multiplexing or
+Xray DNS options. The contract does not implement `skip`, DNS `rules`,
+`blockTypes`, rewrite, TUN DNS hijacking or Xray's resolver. No Android
+runtime qualification or client support follows from this source change.

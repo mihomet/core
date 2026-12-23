@@ -25732,3 +25732,820 @@ index ffa6ba3e296c4f3e3be6f162fa23e36846014441..3eec42b4808413b4521197d87282607e
  		return nil, err
  	}
  
+diff --git a/adapter/outbound/dns.go b/adapter/outbound/dns.go
+index 2a2d07ebe40b680684b35ead0cd19166f2fb15be..1be1672e6a49e746234c15ed4eab7de956cab4c3 100644
+--- a/adapter/outbound/dns.go
++++ b/adapter/outbound/dns.go
+@@ -15,17 +15,25 @@ import (
+ 
+ type Dns struct {
+ 	*Base
++	nonIPQuery resolver.NonIPQuery
+ }
+ 
+ type DnsOption struct {
+ 	BasicOption
+-	Name string `proxy:"name"`
++	Name       string              `proxy:"name"`
++	NonIPQuery resolver.NonIPQuery `proxy:"-"` // validated before weak decoding
++}
++
++func (d *Dns) ProxyInfo() C.ProxyInfo {
++	info := d.Base.ProxyInfo()
++	info.DNSNonIPQuery = d.nonIPQuery != ""
++	return info
+ }
+ 
+ // DialContext implements C.ProxyAdapter
+ func (d *Dns) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+ 	left, right := N.Pipe()
+-	go resolver.RelayDnsConn(context.Background(), right, 0)
++	go d.nonIPQuery.RelayDnsConn(context.Background(), right, 0)
+ 	return NewConn(left, d), nil
+ }
+ 
+@@ -39,9 +47,10 @@ func (d *Dns) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 
+ 	return NewPacketConn(&dnsPacketConn{
+-		response: make(chan dnsPacket, 1),
+-		ctx:      ctx,
+-		cancel:   cancel,
++		nonIPQuery: d.nonIPQuery,
++		response:   make(chan dnsPacket, 1),
++		ctx:        ctx,
++		cancel:     cancel,
+ 	}, d), nil
+ }
+ 
+@@ -60,9 +69,10 @@ type dnsPacket struct {
+ 
+ // dnsPacketConn implements net.PacketConn
+ type dnsPacketConn struct {
+-	response chan dnsPacket
+-	ctx      context.Context
+-	cancel   context.CancelFunc
++	nonIPQuery resolver.NonIPQuery
++	response   chan dnsPacket
++	ctx        context.Context
++	cancel     context.CancelFunc
+ }
+ 
+ func (d *dnsPacketConn) WaitReadFrom() (data []byte, put func(), addr net.Addr, err error) {
+@@ -107,8 +117,8 @@ func (d *dnsPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+ 		ctx, cancel := context.WithTimeout(d.ctx, resolver.DefaultDnsRelayTimeout)
+ 		defer cancel()
+ 
+-		buf, err := resolver.RelayDnsPacket(ctx, buf[:len(p)], buf)
+-		if err != nil {
++		buf, err := d.nonIPQuery.RelayDnsPacket(ctx, buf[:len(p)], buf)
++		if err != nil || buf == nil {
+ 			put()
+ 			return
+ 		}
+@@ -155,6 +165,7 @@ func (*dnsPacketConn) SetWriteDeadline(t time.Time) error {
+ 
+ func NewDnsWithOption(option DnsOption) *Dns {
+ 	return &Dns{
++		nonIPQuery: option.NonIPQuery,
+ 		Base: NewBase(BaseOption{
+ 			Name:         option.Name,
+ 			Type:         C.Dns,
+diff --git a/adapter/outboundgroup/parser.go b/adapter/outboundgroup/parser.go
+index 3883f581f0209aa9a14b581efcbdb9a7791e6894..0e1a3a94347b3263cf9d6a3ac32b7ac9b31c20e2 100644
+--- a/adapter/outboundgroup/parser.go
++++ b/adapter/outboundgroup/parser.go
+@@ -46,6 +46,9 @@ type GroupCommonOption struct {
+ }
+ 
+ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, providersMap map[string]P.ProxyProvider, AllProxies []string, AllProviders []string, budgets ...*LeastLoadBudget) (result ProxyGroup, resultErr error) {
++	if _, present := config["xray-non-ip-query"]; present {
++		return nil, fmt.Errorf("xray-non-ip-query belongs on a type: dns proxy, not a group")
++	}
+ 	native, err := parseLeastLoadConfig(config)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/adapter/parser.go b/adapter/parser.go
+index 065bcc2749ef388734e0da784e9371d3d74a73fb..f75d6b86940f878d0461189747fbe513f007a995 100644
+--- a/adapter/parser.go
++++ b/adapter/parser.go
+@@ -2,18 +2,63 @@ package adapter
+ 
+ import (
+ 	"fmt"
++	"strings"
+ 
+ 	"github.com/metacubex/mihomo/adapter/outbound"
+ 	"github.com/metacubex/mihomo/common/structure"
++	"github.com/metacubex/mihomo/component/resolver"
+ 	C "github.com/metacubex/mihomo/constant"
+ )
+ 
++const nonIPKey = "xray-non-ip-query"
++
++// Match the decoder's case and underscore aliases, but never silently accept
++// an ambiguous spelling or let weak decoding coerce the opt-in value.
++func parseNonIPQuery(mapping map[string]any, proxyType string) (resolver.NonIPQuery, error) {
++	for key := range mapping {
++		if key != nonIPKey && strings.EqualFold(structure.DefaultKeyReplacer.Replace(key), nonIPKey) {
++			return "", fmt.Errorf("use the exact key xray-non-ip-query")
++		}
++	}
++	raw, present := mapping[nonIPKey]
++	if !present {
++		return "", nil
++	}
++	if proxyType != "dns" {
++		return "", fmt.Errorf("xray-non-ip-query requires type: dns")
++	}
++	s, ok := raw.(string)
++	policy := resolver.NonIPQuery(s)
++	if !ok || (policy != resolver.NonIPEmpty && policy != resolver.NonIPReject && policy != resolver.NonIPDrop) {
++		return "", fmt.Errorf("xray-non-ip-query must be a string: empty, reject or drop")
++	}
++	// This local outbound does not dial a server, multiplex a transport or
++	// implement Xray rule/rewrite options. Do not ignore conflicting settings.
++	for key := range mapping {
++		switch strings.ToLower(structure.DefaultKeyReplacer.Replace(key)) {
++		case "name", "type", nonIPKey, "tfo", "mptcp", "interface-name", "routing-mark", "ip-version":
++		case "udp":
++			// The DNS adapter always supports UDP; it cannot disable it.
++			if mapping[key] != true {
++				return "", fmt.Errorf("xray-non-ip-query requires UDP support")
++			}
++		default:
++			return "", fmt.Errorf("incompatible proxy option with xray-non-ip-query")
++		}
++	}
++	return policy, nil
++}
++
+ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error) {
+ 	decoder := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
+ 	proxyType, existType := mapping["type"].(string)
+ 	if !existType {
+ 		return nil, fmt.Errorf("missing type")
+ 	}
++	nonIPQuery, policyErr := parseNonIPQuery(mapping, proxyType)
++	if policyErr != nil {
++		return nil, policyErr
++	}
+ 
+ 	opt := applyProxyOptions(options...)
+ 	basicOption := outbound.BasicOption{
+@@ -133,7 +178,7 @@ func ParseProxy(mapping map[string]any, options ...ProxyOption) (C.Proxy, error)
+ 		}
+ 		proxy = outbound.NewDirectWithOption(*directOption)
+ 	case "dns":
+-		dnsOptions := &outbound.DnsOption{BasicOption: basicOption}
++		dnsOptions := &outbound.DnsOption{BasicOption: basicOption, NonIPQuery: nonIPQuery}
+ 		err = decoder.Decode(mapping, dnsOptions)
+ 		if err != nil {
+ 			break
+diff --git a/adapter/provider/parser.go b/adapter/provider/parser.go
+index 7e4bb2c0cb2560051a71c3674e3542a1bf437c20..8c1cc60d1c9009a10eb2e831ba2dd4e1879f1801 100644
+--- a/adapter/provider/parser.go
++++ b/adapter/provider/parser.go
+@@ -45,6 +45,12 @@ type proxyProviderSchema struct {
+ }
+ 
+ func ParseProxyProvider(name string, mapping map[string]any, tunnel C.Tunnel) (P.ProxyProvider, error) {
++	override, _ := mapping["override"].(map[string]any)
++	_, onProvider := mapping["xray-non-ip-query"]
++	_, onOverride := override["xray-non-ip-query"]
++	if onProvider || onOverride {
++		return nil, fmt.Errorf("xray-non-ip-query belongs on a type: dns proxy, not a provider or override")
++	}
+ 	decoder := structure.NewDecoder(structure.Option{TagName: "provider", WeaklyTypedInput: true})
+ 
+ 	schema := &proxyProviderSchema{
+diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
+index 33fecc4cf2f8689f5f1655ef741046174ee7a7e1..9ae4bd0bb234d17d909d192991811ba4428d4aa4 100644
+--- a/adapter/provider/provider.go
++++ b/adapter/provider/provider.go
+@@ -575,6 +575,11 @@ func newProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
+ 				if err != nil {
+ 					return nil, fmt.Errorf("proxy %d override error: %w", idx, err)
+ 				}
++				// Dynamic providers can change outside a routing generation. Only
++				// static proxies can opt into per-destination DNS isolation.
++				if _, ok := mapping["xray-non-ip-query"]; ok {
++					return nil, fmt.Errorf("proxy %d: xray-non-ip-query requires a static DNS proxy", idx)
++				}
+ 
+ 				if key != "" && (uriVerification(mapping) != key || mapping["type"] != originalType) {
+ 					skipped = append(skipped, RejectedURI{name, originalType})
+diff --git a/component/resolver/non_ip_test.go b/component/resolver/non_ip_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a088a2b5432c4d45bfbb855fb2a2fad09bc1def
+--- /dev/null
++++ b/component/resolver/non_ip_test.go
+@@ -0,0 +1,142 @@
++package resolver
++
++import (
++	"context"
++	"encoding/binary"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	D "github.com/miekg/dns"
++)
++
++type countingDNS struct{ calls int }
++
++func (s *countingDNS) ServeMsg(_ context.Context, q *D.Msg) (*D.Msg, error) {
++	s.calls++
++	return new(D.Msg).SetRcode(q, D.RcodeNameError), nil
++}
++
++func TestDNSNonIPQueryPackets(t *testing.T) {
++	old := DefaultService
++	defer func() { DefaultService = old }()
++	for _, policy := range []NonIPQuery{"", NonIPEmpty, NonIPReject, NonIPDrop} {
++		t.Run(string(policy), func(t *testing.T) {
++			for _, typ := range []uint16{D.TypeA, D.TypeAAAA, D.TypeTXT, D.TypeMX, D.TypeHTTPS, D.TypeSVCB, D.TypeANY, 65400} {
++				s := &countingDNS{}
++				DefaultService = s
++				q := new(D.Msg).SetQuestion("MiXeD.invalid.", typ)
++				q.RecursionDesired = false
++				q.SetEdns0(1232, true)
++				wire, err := q.Pack()
++				if err != nil {
++					t.Fatal(err)
++				}
++				got, err := policy.RelayDnsPacket(context.Background(), wire, wire)
++				if err != nil {
++					t.Fatal(err)
++				}
++				forward := policy == "" || typ == D.TypeA || typ == D.TypeAAAA
++				if (forward && s.calls != 1) || (!forward && s.calls != 0) {
++					t.Fatalf("type %d: service calls = %d", typ, s.calls)
++				}
++				if !forward && policy == NonIPDrop {
++					if got != nil {
++						t.Fatalf("drop sent %x", got)
++					}
++					continue
++				}
++				var r D.Msg
++				if err := r.Unpack(got); err != nil {
++					t.Fatal(err)
++				}
++				code := D.RcodeNameError
++				if !forward {
++					code = D.RcodeSuccess
++					if policy == NonIPReject {
++						code = D.RcodeRefused
++					}
++					if !r.Authoritative || !r.RecursionDesired || !r.RecursionAvailable || r.Truncated || len(r.Answer)+len(r.Ns)+len(r.Extra) != 0 {
++						t.Fatalf("unexpected synthetic reply: %v", &r)
++					}
++				}
++				if !r.Response || r.Id != q.Id || r.Rcode != code || len(r.Question) != 1 || r.Question[0] != q.Question[0] {
++					t.Fatalf("type %d: wrong response: %v", typ, &r)
++				}
++			}
++		})
++	}
++}
++
++func TestDNSNonIPQueryAmbiguous(t *testing.T) {
++	old := DefaultService
++	defer func() { DefaultService = old }()
++	s := &countingDNS{}
++	DefaultService = s
++	q := new(D.Msg).SetQuestion("a.invalid.", D.TypeA)
++	q.Question = append(q.Question, D.Question{Name: "txt.invalid.", Qtype: D.TypeTXT, Qclass: D.ClassINET})
++	both, err := q.Pack()
++	if err != nil {
++		t.Fatal(err)
++	}
++	q.Question = q.Question[:1]
++	badCount, err := q.Pack()
++	if err != nil {
++		t.Fatal(err)
++	}
++	binary.BigEndian.PutUint16(badCount[4:6], 2)
++	for _, b := range [][]byte{both, badCount, both[:3], make([]byte, 12)} {
++		for _, policy := range []NonIPQuery{NonIPEmpty, NonIPReject, NonIPDrop} {
++			if got, _ := policy.RelayDnsPacket(context.Background(), b, nil); got != nil || s.calls != 0 {
++				t.Fatalf("ambiguous query answered or forwarded: %x", b)
++			}
++		}
++	}
++}
++
++func TestDNSNonIPQueryDropTCPFrame(t *testing.T) {
++	old := DefaultService
++	defer func() { DefaultService = old }()
++	s := &countingDNS{}
++	DefaultService = s
++	client, server := net.Pipe()
++	defer client.Close()
++	done := make(chan error, 1)
++	go func() { done <- NonIPDrop.RelayDnsConn(context.Background(), server, 3*time.Second) }()
++	if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	// Pipelined frames: a zero-length response, an echoed TXT or a close
++	// would all break the following A response on the same stream.
++	var frames []byte
++	for _, typ := range []uint16{D.TypeTXT, D.TypeMX, D.TypeA} {
++		q := new(D.Msg).SetQuestion("dns.invalid.", typ)
++		q.Id = typ
++		wire, err := q.Pack()
++		if err != nil {
++			t.Fatal(err)
++		}
++		frames = binary.BigEndian.AppendUint16(frames, uint16(len(wire)))
++		frames = append(frames, wire...)
++	}
++	if _, err := client.Write(frames); err != nil {
++		t.Fatal(err)
++	}
++	var n uint16
++	if err := binary.Read(client, binary.BigEndian, &n); err != nil {
++		t.Fatal(err)
++	}
++	wire := make([]byte, n)
++	if _, err := io.ReadFull(client, wire); err != nil {
++		t.Fatal(err)
++	}
++	var reply D.Msg
++	if err := reply.Unpack(wire); err != nil || reply.Id != D.TypeA || reply.Rcode != D.RcodeNameError {
++		t.Fatalf("unexpected next TCP frame %x (%v)", wire, err)
++	}
++	client.Close()
++	if err := <-done; err != nil || s.calls != 1 {
++		t.Fatalf("relay: %v, service calls: %d", err, s.calls)
++	}
++}
+diff --git a/component/resolver/relay.go b/component/resolver/relay.go
+index aef6046ceb3c09652dea7c3f7ecebc32c900227a..72107504a1607fdc87487183181abd7430887d98 100644
+--- a/component/resolver/relay.go
++++ b/component/resolver/relay.go
+@@ -27,6 +27,10 @@ func RequestUDPSize(msg *D.Msg) int {
+ }
+ 
+ func RelayDnsConn(ctx context.Context, conn net.Conn, readTimeout time.Duration) error {
++	return NonIPQuery("").RelayDnsConn(ctx, conn, readTimeout)
++}
++
++func (policy NonIPQuery) RelayDnsConn(ctx context.Context, conn net.Conn, readTimeout time.Duration) error {
+ 	buff := pool.Get(pool.UDPBufferSize)
+ 	defer func() {
+ 		_ = pool.Put(buff)
+@@ -56,8 +60,8 @@ func RelayDnsConn(ctx context.Context, conn net.Conn, readTimeout time.Duration)
+ 			defer cancel()
+ 			inData := buff[:n]
+ 			outBuff := buff[2:]
+-			msg, err := relayDnsPacket(ctx, inData, outBuff, 0)
+-			if err != nil {
++			msg, err := policy.relayDnsPacket(ctx, inData, outBuff, 0)
++			if err != nil || msg == nil { // drop consumes just this frame
+ 				return err
+ 			}
+ 
+@@ -85,12 +89,46 @@ func RelayDnsConn(ctx context.Context, conn net.Conn, readTimeout time.Duration)
+ 	return nil
+ }
+ 
+-func relayDnsPacket(ctx context.Context, payload []byte, target []byte, maxSize int) ([]byte, error) {
++// NonIPQuery belongs to one DNS outbound. The zero value preserves the
++// original resolver path, including for TUN hijack and the DoH controller.
++type NonIPQuery string
++
++const (
++	NonIPEmpty  NonIPQuery = "empty"
++	NonIPReject NonIPQuery = "reject"
++	NonIPDrop   NonIPQuery = "drop"
++)
++
++func (policy NonIPQuery) relayDnsPacket(ctx context.Context, payload []byte, target []byte, maxSize int) ([]byte, error) {
+ 	msg := &D.Msg{}
+ 	if err := msg.Unpack(payload); err != nil {
+ 		return nil, err
+ 	}
+ 
++	if policy != "" {
++		// Never send an ambiguous packet (e.g. A followed by TXT) to the
++		// service based on its first question. Unpack can repair bad counts.
++		if msg.Response || msg.Opcode != D.OpcodeQuery || binary.BigEndian.Uint16(payload[4:6]) != 1 || len(msg.Question) != 1 {
++			return nil, nil
++		}
++		if typ := msg.Question[0].Qtype; typ != D.TypeA && typ != D.TypeAAAA {
++			// Xray's default and legacy reject synthesize one question and
++			// no records, without consulting hosts, cache or any nameserver.
++			var code int
++			switch policy {
++			case NonIPEmpty:
++				code = D.RcodeSuccess
++			case NonIPReject:
++				code = D.RcodeRefused
++			default: // drop, or an invalid programmatically supplied policy
++				return nil, nil
++			}
++			r := D.Msg{MsgHdr: D.MsgHdr{Id: msg.Id, Response: true, Authoritative: true,
++				RecursionDesired: true, RecursionAvailable: true, Rcode: code}, Question: msg.Question}
++			return r.PackBuffer(target)
++		}
++	}
++
+ 	r, err := ServeMsg(ctx, msg)
+ 	if err != nil {
+ 		m := new(D.Msg)
+@@ -121,5 +159,10 @@ func relayDnsPacket(ctx context.Context, payload []byte, target []byte, maxSize
+ 
+ // RelayDnsPacket will truncate udp message up to SafeDnsPacketSize
+ func RelayDnsPacket(ctx context.Context, payload []byte, target []byte) ([]byte, error) {
+-	return relayDnsPacket(ctx, payload, target, SafeDnsPacketSize)
++	return NonIPQuery("").RelayDnsPacket(ctx, payload, target)
++}
++
++// RelayDnsPacket returns (nil, nil) when the datagram was intentionally dropped.
++func (policy NonIPQuery) RelayDnsPacket(ctx context.Context, payload []byte, target []byte) ([]byte, error) {
++	return policy.relayDnsPacket(ctx, payload, target, SafeDnsPacketSize)
+ }
+diff --git a/config/config.go b/config/config.go
+index 3eec42b4808413b4521197d87282607ef38a3ea9..504b0d8433381f080c07256bee9d8f698590cf1d 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -223,6 +223,7 @@ type RawCors struct {
+ }
+ 
+ type RawDNS struct {
++	MisplacedNonIPQuery          yamlv3.Node                         `yaml:"xray-non-ip-query" json:"-"`
+ 	Enable                       bool                                `yaml:"enable" json:"enable"`
+ 	PreferH3                     bool                                `yaml:"prefer-h3" json:"prefer-h3"`
+ 	IPv6                         bool                                `yaml:"ipv6" json:"ipv6"`
+@@ -406,7 +407,36 @@ type RawTLS struct {
+ 	CustomTrustCert []string `yaml:"custom-certifactes" json:"custom-certifactes"`
+ }
+ 
++type rawProxies []map[string]any
++
++func (out *rawProxies) UnmarshalYAML(node *yamlv3.Node) error {
++	var proxies []map[string]any
++	if err := node.Decode(&proxies); err != nil {
++		return err
++	}
++	// A Go string alone is not proof of a YAML string: !!binary and
++	// application tags can also decode to string. Inspect the effective
++	// field (including YAML merges and aliases) only on opted-in proxies.
++	for i, proxy := range proxies {
++		if _, present := proxy["xray-non-ip-query"]; !present {
++			continue
++		}
++		var fields struct {
++			Policy yamlv3.Node `yaml:"xray-non-ip-query"`
++		}
++		if err := node.Content[i].Decode(&fields); err != nil {
++			return err
++		}
++		if fields.Policy.ShortTag() != "!!str" {
++			return fmt.Errorf("proxy %d: xray-non-ip-query must be a string", i)
++		}
++	}
++	*out = proxies
++	return nil
++}
++
+ type RawConfig struct {
++	MisplacedNonIPQuery           yamlv3.Node             `yaml:"xray-non-ip-query" json:"-"`
+ 	XrayObservatories             yamlv3.Node             `yaml:"xray-observatories" json:"-"`
+ 	RequiredCapabilities          yamlv3.Node             `yaml:"required-capabilities" json:"-"`
+ 	Port                          int                     `yaml:"port" json:"port"`
+@@ -458,7 +488,7 @@ type RawConfig struct {
+ 
+ 	ProxyProvider map[string]map[string]any `yaml:"proxy-providers" json:"proxy-providers"`
+ 	RuleProvider  map[string]map[string]any `yaml:"rule-providers" json:"rule-providers"`
+-	Proxy         []map[string]any          `yaml:"proxies" json:"proxies"`
++	Proxy         rawProxies                `yaml:"proxies" json:"proxies"`
+ 	ProxyGroup    []map[string]any          `yaml:"proxy-groups" json:"proxy-groups"`
+ 	Rule          []string                  `yaml:"rules" json:"rule"`
+ 	SubRules      map[string][]string       `yaml:"sub-rules" json:"sub-rules"`
+@@ -918,6 +948,9 @@ func parseTLS(cfg *RawConfig) (*TLS, error) {
+ }
+ 
+ func parseProxies(cfg *RawConfig, budgets ...*outboundgroup.LeastLoadBudget) (proxies map[string]C.Proxy, providersMap map[string]P.ProxyProvider, err error) {
++	if !cfg.MisplacedNonIPQuery.IsZero() || !cfg.DNS.MisplacedNonIPQuery.IsZero() {
++		return nil, nil, fmt.Errorf("xray-non-ip-query belongs on a type: dns proxy, not in global settings")
++	}
+ 	proxies = make(map[string]C.Proxy)
+ 	providersMap = make(map[string]P.ProxyProvider)
+ 	// Keep the owned maps even when an explicit error return sets named results nil.
+diff --git a/config/dns_non_ip_test.go b/config/dns_non_ip_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d995e8ba529cbf9b7027c443a148dd7ea764c06b
+--- /dev/null
++++ b/config/dns_non_ip_test.go
+@@ -0,0 +1,58 @@
++package config
++
++import (
++	"fmt"
++	"strings"
++	"testing"
++)
++
++func TestDNSNonIPQueryYAML(t *testing.T) {
++	const marker = "required-capabilities: [{id: mihomet.dns.xray-non-ip-query, revision: 1}]\n"
++	const proxy = "proxies: [{name: dns-out, type: dns, xray-non-ip-query: %s}]\n"
++	check := func(t *testing.T, text string, valid bool) {
++		t.Helper()
++		cfg, err := Parse([]byte(text))
++		if err == nil {
++			closeProxyResources(cfg.Proxies, cfg.Providers)
++		}
++		if (err == nil) != valid || (err != nil && strings.Contains(err.Error(), "PRIVATE-CANARY")) {
++			t.Fatalf("valid=%v, err=%v", valid, err)
++		}
++	}
++	for _, mode := range []string{"empty", "'reject'", `"drop"`} {
++		t.Run(mode, func(t *testing.T) {
++			check(t, fmt.Sprintf(proxy, mode), true)
++			check(t, marker+fmt.Sprintf(proxy, mode)+"rules: ['DST-PORT,53,dns-out', 'MATCH,REJECT']\n", true)
++		})
++	}
++	check(t, "proxies: [{name: d, type: dns}]", true)
++	check(t, marker+"proxies: [{name: d, type: dns}]", true)
++	check(t, fmt.Sprintf(proxy, "!!str drop, udp: true"), true)
++	check(t, "mode-name: &mode reject\n"+fmt.Sprintf(proxy, "*mode"), true)
++	for _, tc := range []struct {
++		value string
++		valid bool
++	}{{"empty", true}, {"!!binary ZHJvcA==", false}, {"!int drop", false}} {
++		check(t, "base: &base {type: dns, xray-non-ip-query: "+tc.value+"}\nproxies: [{name: d, <<: *base}]", tc.valid)
++	}
++	check(t, strings.Replace(marker, "revision: 1", "revision: 2", 1)+fmt.Sprintf(proxy, "reject"), false)
++	for _, value := range []string{"", "null", "~", "true", "1", "2.5", "{}", "[empty]", "''", "skip", "pass", "REFUSED", "Reject", "' drop'", "'empty '", "PRIVATE-CANARY", "drop, xray-non-ip-query: reject", "!!binary ZHJvcA==", "!int drop"} {
++		t.Run("invalid/"+value, func(t *testing.T) { check(t, marker+fmt.Sprintf(proxy, value), false) })
++	}
++	for _, extra := range []string{"server: 127.0.0.1", "port: 53", "dialer-proxy: DIRECT", "smux: {enabled: true}", "rules: []", "blockTypes: [16]", "rewriteAddress: 127.0.0.1", "nonIPQuery: skip", "xray_non_ip_query: empty", "udp: false", "udp: 'true'"} {
++		t.Run("conflict/"+extra, func(t *testing.T) { check(t, fmt.Sprintf(proxy, "drop, "+extra), false) })
++	}
++	for _, bad := range []string{
++		"xray-non-ip-query: empty", "dns: {enable: false, xray-non-ip-query: null}",
++		"proxies: [{name: d, type: direct, xray-non-ip-query: drop}]",
++		"proxies: [{name: d, type: reject, xray-non-ip-query: null}]",
++		"proxies: [{name: d, type: dns, XRAY-NON-IP-QUERY: reject}]",
++		"proxies: [{name: d, type: dns, xray_non_ip_query: drop}]",
++		"proxy-providers: {p: {type: inline, payload: [{name: d, type: dns, xray-non-ip-query: drop}]}}",
++		"proxy-groups: [{name: g, type: select, proxies: [DIRECT], xray-non-ip-query: reject}]",
++		"proxy-providers: {p: {type: inline, payload: [{name: d, type: direct}], xray-non-ip-query: empty}}",
++		"proxy-providers: {p: {type: inline, payload: [{name: d, type: direct}], override: {xray-non-ip-query: drop}}}",
++	} {
++		t.Run("misplaced/"+bad, func(t *testing.T) { check(t, marker+bad, false) })
++	}
++}
+diff --git a/constant/adapters.go b/constant/adapters.go
+index 88bfaf03f0666699234ad5034c0eb3f5882cd2e9..0ce06b14d348856ffc176ff42af12b22126a10b4 100644
+--- a/constant/adapters.go
++++ b/constant/adapters.go
+@@ -116,14 +116,15 @@ type Dialer interface {
+ }
+ 
+ type ProxyInfo struct {
+-	XUDP         bool
+-	TFO          bool
+-	MPTCP        bool
+-	SMUX         bool
+-	Interface    string
+-	RoutingMark  int
+-	ProviderName string
+-	DialerProxy  string
++	DNSNonIPQuery bool
++	XUDP          bool
++	TFO           bool
++	MPTCP         bool
++	SMUX          bool
++	Interface     string
++	RoutingMark   int
++	ProviderName  string
++	DialerProxy   string
+ }
+ 
+ type ProxyAdapter interface {
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index 4da59f9e1f541e298a8baee93b83a1508eb681bb..29eca64828a4264919466a1a1b79d12909b70969 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -9,6 +9,7 @@ const (
+ 	// Linux also implements the same local transport for standalone clients/tests.
+ 	SupportsAndroidUIDSocket        = runtime.GOOS == "android" || runtime.GOOS == "linux"
+ 	CapabilityAndroidUID            = "mihomet.android.connection-owner-uid"
++	CapabilityXrayDNSNonIPQuery     = "mihomet.dns.xray-non-ip-query"
+ 	CapabilityXrayScopedSubjects    = "mihomet.least-load.scoped-subjects"
+ 	CapabilityXrayObservatoryFinite = "mihomet.least-load.xray-observatory-finite"
+ 	CapabilityNativeLeastLoad       = "mihomet.least-load.native-bounded-burst"
+@@ -43,6 +44,7 @@ func CoreCapabilities() CapabilityReport {
+ 	if SupportsAndroidUIDSocket {
+ 		report.Capabilities = append(report.Capabilities, Capability{CapabilityAndroidUID, 1})
+ 	}
++	report.Capabilities = append(report.Capabilities, Capability{CapabilityXrayDNSNonIPQuery, 1})
+ 	return report
+ }
+ 
+diff --git a/constant/capabilities_test.go b/constant/capabilities_test.go
+index 1db8978c3534c6a09b94a3823e82efbf0bb61074..d6970f126bb55dec144d9da3c250af02f27c66a8 100644
+--- a/constant/capabilities_test.go
++++ b/constant/capabilities_test.go
+@@ -107,3 +107,28 @@ func TestAndroidUIDCapability(t *testing.T) {
+ 		t.Fatal("unknown UID protocol revision was accepted")
+ 	}
+ }
++
++func TestDNSNonIPQueryRegistry(t *testing.T) {
++	want := map[string]uint32{
++		"mihomet.least-load.native-bounded-burst":    1,
++		"mihomet.reality.mldsa65-verify":             1,
++		"mihomet.least-load.xray-observatory-finite": 1,
++		"mihomet.least-load.scoped-subjects":         1,
++		"mihomet.dns.xray-non-ip-query":              1,
++	}
++	if SupportsAndroidUIDSocket {
++		want["mihomet.android.connection-owner-uid"] = 1
++	}
++	for _, entry := range CoreCapabilities().Capabilities {
++		if want[entry.ID] != entry.Revision || entry.Revision == 0 {
++			t.Fatalf("unknown, duplicate or changed entry: %+v", entry)
++		}
++		delete(want, entry.ID)
++	}
++	if len(want) != 0 {
++		t.Fatal("missing capabilities", want)
++	}
++	if RequireCapabilities([]Capability{{CapabilityXrayDNSNonIPQuery, 2}}) == nil {
++		t.Fatal("future DNS policy admitted")
++	}
++}
+diff --git a/tunnel/dns_non_ip_linux_test.go b/tunnel/dns_non_ip_linux_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a41dab778101b578b6ce68c3cf3d5ab9700f3a6
+--- /dev/null
++++ b/tunnel/dns_non_ip_linux_test.go
+@@ -0,0 +1,73 @@
++package tunnel
++
++import (
++	"net/netip"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type dnsPolicyProxy struct {
++	C.Proxy
++	enabled bool
++}
++
++func (p *dnsPolicyProxy) Adapter() C.ProxyAdapter { return p }
++func (p *dnsPolicyProxy) Type() C.AdapterType     { return C.Dns }
++func (p *dnsPolicyProxy) ProxyInfo() C.ProxyInfo  { return C.ProxyInfo{DNSNonIPQuery: p.enabled} }
++
++func TestDNSNonIPQuerySender(t *testing.T) {
++	defer UpdateProxies(nil, nil)
++	publish := func(mode string) {
++		t.Helper()
++		p := &dnsPolicyProxy{enabled: mode != ""}
++		UpdateProxies(map[string]C.Proxy{"dns-out": p}, nil)
++	}
++	src := netip.MustParseAddrPort("127.0.0.1:41234")
++	key := func(m C.Metadata) string {
++		t.Helper()
++		packet := &uidLivePacket{uidDatagram: &uidDatagram{source: src}}
++		got := newUDPPacket(packet, &m).Key()
++		if got != src.String() && packet.natKey != got {
++			t.Fatal("writeback and sender use different keys")
++		}
++		return got
++	}
++	base := C.Metadata{NetWork: C.UDP, Type: C.TUNNEL, InPort: 5300, DstIP: netip.MustParseAddr("127.0.0.1"), DstPort: 53}
++	publish("")
++	if key(base) != src.String() {
++		t.Fatal("changed legacy NAT")
++	}
++	publish("empty")
++	first := key(base)
++	if first == src.String() || key(base) != first {
++		t.Fatal("unscoped or unstable sender")
++	}
++	for _, change := range []func(*C.Metadata){
++		func(m *C.Metadata) { m.DstPort++ }, func(m *C.Metadata) { m.InPort++ },
++		func(m *C.Metadata) { m.DstIP = netip.MustParseAddr("127.0.0.2") },
++		func(m *C.Metadata) { m.Host = "other.invalid" }, func(m *C.Metadata) { m.SpecialProxy = "other" },
++		func(m *C.Metadata) { m.Type = C.TUN }, func(m *C.Metadata) { m.SpecialRules = "other" },
++	} {
++		next := base
++		change(&next)
++		if key(next) == first {
++			t.Fatal("reused sender for another route", next)
++		}
++	}
++	publish("reject")
++	if key(base) == first {
++		t.Fatal("reused sender on reload")
++	}
++	base.Type = C.TPROXY
++	k := key(base)
++	base.InPort = base.DstPort
++	base.InIP = base.DstIP
++	if k != key(base) {
++		t.Fatal("TProxy return socket changed the NAT entry")
++	}
++	publish("")
++	if key(base) != src.String() {
++		t.Fatal("did not restore legacy sender")
++	}
++}
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index 31782c3ddc149fdba3113a65f15ea56660dabdc1..b97334c2151ae993d77b9d2ad7b29eb13b2ba9ae 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -65,8 +65,10 @@ var (
+ 	// default timeout for UDP session
+ 	udpTimeout = 60 * time.Second
+ 
+-	findProcessMode = atomic.NewInt32Enum(process.FindProcessStrict)
+-	uidRulePolicies atomic.TypedValue[uidPolicy]
++	findProcessMode     = atomic.NewInt32Enum(process.FindProcessStrict)
++	uidRulePolicies     atomic.TypedValue[uidPolicy]
++	dnsPolicyGeneration atomic.Uint64
++	dnsPolicyEpoch      uint64 // protected by configMux
+ 
+ 	snifferDispatcher *sniffer.Dispatcher
+ 	sniffingEnable    = false
+@@ -241,6 +243,15 @@ func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.Prox
+ 	configMux.Lock()
+ 	oldProxies = proxies
+ 	proxies = newProxies
++	var generation uint64
++	for _, p := range newProxies {
++		if p.Type() == C.Dns && p.ProxyInfo().DNSNonIPQuery {
++			dnsPolicyEpoch++
++			generation = dnsPolicyEpoch
++			break
++		}
++	}
++	dnsPolicyGeneration.Store(generation)
+ 	publishedProxies.Store(newProxies)
+ 	oldProviders = providers.Swap(newProviders)
+ 	configMux.Unlock()
+@@ -574,7 +585,7 @@ func handleUDPConn(packet C.PacketAdapter) {
+ 			pc := statistic.NewUDPSessionTracker(rawPc, statistic.DefaultManager, metadata, rule, func() {
+ 				sender.Close()
+ 				replies.close()
+-				closeAllLocalCoon(key, private)
++				closeAllLocalCoon(key, private || strings.HasPrefix(key, "dns/"))
+ 				natTable.Delete(key)
+ 			})
+ 			go handleUDPToLocal(replies, pc, sender, dialMetadata.AddrPort(), private)
+diff --git a/tunnel/uid_datagram.go b/tunnel/uid_datagram.go
+index 34136eac65d03e19ba615047c5938968e2595d67..8ff034e1be60b835473e5a2919f821df486f8afb 100644
+--- a/tunnel/uid_datagram.go
++++ b/tunnel/uid_datagram.go
+@@ -1,6 +1,7 @@
+ package tunnel
+ 
+ import (
++	"fmt"
+ 	"runtime"
+ 
+ 	"github.com/metacubex/mihomo/component/process"
+@@ -85,6 +86,21 @@ func uidDatagramKey(source string, m *C.Metadata) string {
+ 
+ func newUDPPacket(packet C.UDPPacket, m *C.Metadata) C.PacketAdapter {
+ 	m.PrivateUID = privateUIDInbound(m)
++	if generation := dnsPolicyGeneration.Load(); generation != 0 {
++		// Routing happens only on the first datagram of a sender. A shared
++		// source must not inherit a different DNS outbound, even on reload
++		// or across inbound listeners targeting the same destination.
++		fixMetadata(m)
++		// A TProxy return socket re-injects packets on its own local address.
++		inIP, inPort := m.InIP, m.InPort
++		if m.Type == C.TPROXY {
++			inIP, inPort = m.DstIP, m.DstPort
++		}
++		key := fmt.Sprintf("dns/%d/%d/%q/%s/%d/%q/%q/%q/%q/%s/%d/%q/%d", generation,
++			m.Type, packet.LocalAddr().String(), inIP, inPort, m.InName, m.InUser,
++			m.SpecialProxy, m.SpecialRules, m.DstIP, m.DstPort, m.Host, m.DSCP)
++		return C.NewPacketAdapterWithKey(packet, m, key)
++	}
+ 	if m.PrivateUID && (m.Type == C.TUN || m.Type == C.TPROXY) {
+ 		fixMetadata(m)
+ 		key := uidDatagramKey(packet.LocalAddr().String(), m)
+diff --git a/tunnel/xray_dialer_reload_test.go b/tunnel/xray_dialer_reload_test.go
+index 895c396e9cbff7ff1527d0170b9b405f8e7c773c..ea7030007dd39361eec5791ea61adea74d46828d 100644
+--- a/tunnel/xray_dialer_reload_test.go
++++ b/tunnel/xray_dialer_reload_test.go
+@@ -23,6 +23,7 @@ type xrayLookupProxy struct {
+ }
+ 
+ func (p *xrayLookupProxy) Name() string            { return "transport/東京" }
++func (p *xrayLookupProxy) Type() C.AdapterType     { return C.Direct }
+ func (p *xrayLookupProxy) Adapter() C.ProxyAdapter { return p }
+ func (p *xrayLookupProxy) DialContext(context.Context, *C.Metadata) (C.Conn, error) {
+ 	p.calls.Add(1)

@@ -33,6 +33,11 @@ keep costs and selectors tied to original outbound tags when the client
 renames servers for display. Clients should check [executable capabilities](docs/core-capabilities.md)
 before using these features.
 
+A static `type: dns` proxy can opt into [non-IP query handling](docs/core-capabilities.md#dns-non-ip-queries)
+with `xray-non-ip-query: empty`, `reject` or `drop`. Omit the field to keep
+Mihomo's configured resolver for all query types. A and AAAA still use that
+resolver in every mode.
+
 The candidate patch also adds optional Xray-compatible REALITY ML-DSA-65 server
 verification through `reality-opts.mldsa65-verify`. When configured, the
 signature in the first certificate extension is checked against the authenticated
@@ -82,8 +87,10 @@ The model, observer, runtime and REALITY runners use the current patch.
 `test-core-capabilities.sh` and `test-xray-observer.sh` reproduce the two- and
 three-capability contracts on 1.19.34. Run them from a Git clone containing
 `82de8e3` and `4c0cb30`. They verify the complete historical patch and its
-accepted prefix. The current five-ID implementation is exercised by the Go
-suites and the client integration tests.
+accepted prefix. For the current six-ID Linux registry and a loopback DNS
+test, run `python3 core-build/check-dns-non-ip.py /path/to/mihomo`.
+Pass `--legacy /path/to/pre-policy-core --xray /path/to/xray` to compare
+with the five-ID parent and the independent Xray reference (`a4a3dff5`).
 
 Requires Docker (golang:1.26) and the Android NDK. The GitHub Actions
 workflow builds the same artifacts on tag push (`core-*`). The ML-DSA patch
