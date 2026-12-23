@@ -4,7 +4,7 @@
 
 Add only Xray capabilities that Mihomet users need and that cannot be represented safely by the current Mihomo runtime. Keep the downstream patch small, preserve upstream defaults, and reject unsupported security settings instead of silently dropping them.
 
-## Local integration status (15 December 2026)
+## Local integration status (23 December 2026)
 
 The fork uses a single patch against Mihomo `v1.19.35` (`af0c8cd6`). The
 Xray reference is `v26.10.31` (`a4a3dff5`). The feature set below describes
@@ -16,6 +16,7 @@ local source. A released client may still carry an earlier core.
 | [Balancer](least-load-compatibility-plan.md) | Native `least-load` with ordered costs, baselines, fallback and [finite basic/burst measurements](xray-observer-compatibility.md) | Public direct connectivity probes still require a qualified routing hook. |
 | [Scoped subjects](core-scoped-subjects.md) | Original tags determine membership and costs. Actual adapters carry traffic. | One original subject maps to one runtime leaf per scope. |
 | [Android UID rules](android-uid-routing.md) | Socket owner lookup and UDP route separation by destination | The OS can deny owner lookup. A shared UID cannot distinguish its packages. |
+| [DNS non-IP queries](core-capabilities.md#dns-non-ip-queries) | Per static DNS proxy: empty NOERROR, REFUSED or silent drop on TCP and UDP | No change to A/AAAA resolution. No `skip`, custom Xray DNS rules, `blockTypes` or rewrite. |
 | [Network changes](dns-cache-flush.md) | Isolate cached DNS answers and in-flight lookups. Closing tracked UDP connections retires senders before the controller acknowledges deletion. | Ordinary DNS flushes preserve FakeIP mappings and existing connections. |
 
 Use the [capability contract](core-capabilities.md) of the executable that
