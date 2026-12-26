@@ -14,6 +14,15 @@ REGRESSION_SUITES = {
     "org.mihomet.app.ConverterCoreValidationInstrumentedTest": 1,
     "org.mihomet.app.CoreCompatibilityInstrumentedTest": 4,
 }
+# From client scripts/ci/android-tests.json: standalone native suites for the
+# capability-enabled image plus the on-device config generator contract.
+STABLE_CORE_SUITES = {
+    **MANDATORY_SUITES, **REGRESSION_SUITES,
+    "org.mihomet.app.CoreAndroidAdmissionInstrumentedTest": 2,
+    "org.mihomet.app.CoreAndroidOwnershipInstrumentedTest": 1,
+    "org.mihomet.app.CoreAndroidProfileInstrumentedTest": 3,
+    "org.mihomet.app.RootShellInitializationInstrumentedTest": 1,
+}
 ROLES = ("stable", "regression")
 APIS = (26, 35)
 APK_NAMES = {"app-x86_64-debug.apk", "app-debug-androidTest.apk"}
@@ -28,7 +37,11 @@ def candidate_digest(manifest):
     return digest(json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode())
 
 
-def require_suites(result, role):
+def uses_core_matrix(role, client):
+    return role == "stable" and tuple(map(int, client["version"].split("."))) >= (1, 4, 0)
+
+
+def require_suites(result, role, client=None):
     if not isinstance(result, dict) or set(result) != {"run", "passed", "skipped", "suites"}:
         raise ValueError("Missing or malformed Android test counts")
     if any(type(result[key]) is not int or result[key] < 0 for key in ("run", "passed", "skipped")):
@@ -46,6 +59,8 @@ def require_suites(result, role):
     mandatory = dict(MANDATORY_SUITES)
     if role == "regression":
         mandatory.update(REGRESSION_SUITES)
+    if client and uses_core_matrix(role, client):
+        mandatory.update(STABLE_CORE_SUITES)
     for suite, minimum in mandatory.items():
         counts = suites.get(suite, {})
         if counts.get("passed", 0) < minimum or counts.get("skipped", 0):
@@ -83,5 +98,5 @@ def validate_compatibility(manifest):
         if role in client_apks and apks != client_apks[role]:
             raise ValueError("Both Android APIs must test the same client APKs")
         client_apks[role] = apks
-        require_suites(report.get("tests"), role)
+        require_suites(report.get("tests"), role, clients[role])
     return clients

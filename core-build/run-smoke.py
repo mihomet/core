@@ -12,10 +12,18 @@ import zipfile
 from client_release import validate_core_update_trust
 
 from compatibility import (APIS, ROLES, MANDATORY_SUITES, REGRESSION_SUITES,
-                           candidate_digest, digest, require_suites, validate_compatibility)
+                           STABLE_CORE_SUITES, uses_core_matrix, candidate_digest, digest,
+                           require_suites, validate_compatibility)
 
 
-def parse_results(output, role):
+def instrumentation_args(role, client, sha256):
+    if not uses_core_matrix(role, client):
+        return []
+    return ["-e", "class", ",".join(STABLE_CORE_SUITES),
+            "-e", "coreLane", "new", "-e", "expectedCoreSha256", sha256]
+
+
+def parse_results(output, role, client=None):
     if role not in ROLES:
         raise ValueError("Unknown client test role")
     if any(marker in output for marker in ("FAILURES!!!", "INSTRUMENTATION_FAILED", "Process crashed", "shortMsg=")):
@@ -51,7 +59,7 @@ def parse_results(output, role):
     if active or status or len(summary) != 1 or int(summary[0]) != counts[0] + counts[-4] or not counts[0]:
         raise ValueError("Android test summary is missing, empty or inconsistent with completed tests")
     result = {"run": int(summary[0]), "passed": counts[0], "skipped": counts[-3] + counts[-4], "suites": suites}
-    require_suites(result, role)
+    require_suites(result, role, client)
     return result
 
 
@@ -90,6 +98,7 @@ def run(root, role, expected_api):
     for apk in (app, tests):
         subprocess.run(command + ["install", "-r", str(apk)], check=True)
     instrument = command + ["shell", "am", "instrument", "-w", "-r",
+                            *instrumentation_args(role, client, artifact["sha256"]),
                             "org.mihomet.app.test/androidx.test.runner.AndroidJUnitRunner"]
     try:
         result = subprocess.run(instrument, text=True, capture_output=True, timeout=600)
@@ -106,7 +115,7 @@ def run(root, role, expected_api):
     evidence = {
         "schema": 1, "clientRole": role, "client": client,
         "candidateManifestSha256": candidate_digest(manifest), "api": expected_api, "abi": abi,
-        "tests": parse_results(output, role), "logSha256": digest(output.encode()),
+        "tests": parse_results(output, role, client), "logSha256": digest(output.encode()),
         "apks": {apk.name: digest(apk.read_bytes()) for apk in (app, tests)},
     }
     evidence_path.write_text(json.dumps(evidence, indent=2) + "\n")
@@ -127,7 +136,7 @@ def attach(directory, evidence_root):
             if (report.get("clientRole") != role or report.get("api") != api
                     or report.get("logSha256") != digest(log)):
                 raise ValueError(f"Mismatched client/API or raw log evidence: {role}/{api}")
-            if report.get("tests") != parse_results(log.decode("utf-8"), role):
+            if report.get("tests") != parse_results(log.decode("utf-8"), role, report["client"]):
                 raise ValueError(f"Android evidence disagrees with its raw test log: {role}/{api}")
             reports.append(report)
     manifest["compatibility"] = {"android": reports}

@@ -1,6 +1,6 @@
 # mihomo-android-nonroot.patch — Mihomet Android integration patches
 #
-# Target:   MetaCubeX/mihomo v1.19.35.
+# Target:   MetaCubeX/mihomo v1.19.36.
 #           Android TUN and UID routing, REALITY, least-load and network changes.
 #
 # Problem:  On stock, non-root Android the sing-tun package manager reads
