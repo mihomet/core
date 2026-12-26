@@ -14777,10 +14777,10 @@ index f2cd233..c0a6ba3 100644
 +}
 diff --git a/tunnel/xray_dialer_reload_test.go b/tunnel/xray_dialer_reload_test.go
 new file mode 100644
-index 0000000..895c396
+index 0000000..763311e
 --- /dev/null
 +++ b/tunnel/xray_dialer_reload_test.go
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,134 @@
 +package tunnel
 +
 +import (
@@ -14864,8 +14864,18 @@ index 0000000..895c396
 +	for err := range errs {
 +		t.Error(err)
 +	}
-+	if first.calls.Load()+second.calls.Load() == 0 {
-+		t.Fatal("actual by-name dialer never reached transport hop")
++	// All concurrent lookups may run while the name is absent. Once the
++	// writer stops, both paths must resolve the replacement, not a stale hop.
++	UpdateProxies(maps[1], nil)
++	before := second.calls.Load()
++	if _, err := dialer.DialContext(context.Background(), "tcp", "127.0.0.1:9"); !errors.Is(err, xrayLookupTerminal) {
++		t.Fatalf("TCP after reload: %v", err)
++	}
++	if _, err := dialer.ListenPacket(context.Background(), "udp", "127.0.0.1:9", netip.MustParseAddrPort("127.0.0.1:9")); !errors.Is(err, xrayLookupTerminal) {
++		t.Fatalf("UDP after reload: %v", err)
++	}
++	if got := second.calls.Load() - before; got != 2 {
++		t.Fatalf("replacement transport received %d calls, want 2", got)
 +	}
 +}
 +
