@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # core-build/build-core.sh — build the Mihomet patched mihomo core for Android.
 #
-# Builds upstream mihomo v1.19.35 + core-patch/mihomo-android-nonroot.patch
+# Builds upstream mihomo v1.19.36 + core-patch/mihomo-android-nonroot.patch
 # as three GOOS=android binaries:
 #
 #   arm64-v8a   -> GOARCH=arm64              -> dist/libmihomo-arm64-v8a.so
@@ -9,7 +9,7 @@
 #   x86_64      -> GOARCH=amd64              -> dist/libmihomo-x86_64.so
 #
 # Build configuration mirrors the official MetaCubeX release workflow
-# (.github/workflows/build.yml @ v1.19.35): android targets are cgo builds
+# (.github/workflows/build.yml @ v1.19.36): android targets are cgo builds
 # linked with the Android NDK clang (android/amd64 has no internal-linker
 # support, so CGO_ENABLED=0 cannot produce it), with -tags with_gvisor (the
 # gVisor TUN stack, same tag as the official Makefile GOBUILD), -trimpath and
@@ -78,8 +78,8 @@ git clone --depth 1 --branch "$UPSTREAM_VERSION" "$UPSTREAM_REPO" "$WORK_DIR/mih
   || die "failed to clone $UPSTREAM_REPO ($UPSTREAM_VERSION)"
 
 UPSTREAM_SHA="$(git -C "$WORK_DIR/mihomo" rev-parse HEAD)"
-if [ "$UPSTREAM_VERSION" = v1.19.35 ]; then
-  [ "$UPSTREAM_SHA" = af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0 ] || die "v1.19.35 tag moved"
+if [ "$UPSTREAM_VERSION" = v1.19.36 ]; then
+  [ "$UPSTREAM_SHA" = d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0 ] || die "v1.19.36 tag moved"
 fi
 if [ -n "${UPSTREAM_COMMIT:-}" ] && [ "$UPSTREAM_SHA" != "$UPSTREAM_COMMIT" ]; then
   die "upstream tag moved after resolution: expected $UPSTREAM_COMMIT, got $UPSTREAM_SHA"

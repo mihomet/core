@@ -6,7 +6,7 @@ Add only Xray capabilities that Mihomet users need and that cannot be represente
 
 ## Local integration status (15 December 2026)
 
-The fork uses a single patch against Mihomo `v1.19.35` (`af0c8cd6`). The
+The fork uses a single patch against Mihomo `v1.19.36` (`d3dadabf`). The
 Xray reference is `v26.10.31` (`a4a3dff5`). The feature set below describes
 local source. A released client may still carry an earlier core.
 

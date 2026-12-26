@@ -69,7 +69,7 @@ Patch idea credited to [Tropa](https://github.com/nvsbunny/tropa)
 ## Reproduce
 
 ```sh
-# Defaults: upstream v1.19.35, core-v1.19.35-mihomet.2, Android API 26.
+# Defaults: upstream v1.19.36, core-v1.19.36-mihomet.1, Android API 26.
 ANDROID_NDK_HOME=/path/to/ndk ./core-build/build-core.sh
 # artifacts + SHA256SUMS in core-build/dist/
 ```
@@ -94,7 +94,7 @@ image remains Go 1.26.
 ## REALITY interoperability check
 
 Use Git checkouts containing Mihomo commit
-`af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0` (v1.19.35) and Xray commit
+`d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0` (v1.19.36) and Xray commit
 `a4a3dff5b20c2faae567b742c172c7b95e75c083` (v26.10.31):
 
 ```sh
@@ -174,6 +174,14 @@ emulator, checks the actual API/ABI, and verifies that the APK embeds the exact
 candidate core hash and size. It parses raw per-test start/completion statuses,
 requires the final instrumentation success code and a matching nonzero summary,
 and rejects crashes, incomplete/duplicate events and test failures.
+
+From stable client 1.4.0, run the nine standalone core/config suites (18
+required passes per API), with the candidate SHA-256 and the new core lane.
+These include both converter and compatibility suites, admission, ownership,
+profile and root-shell initialization. The client CI separately provisions
+VPN consent, helper APKs and isolated devices for tunnel and UI tests.
+Those tests do not count as candidate evidence. Older stable clients and
+the pinned regression client retain full discovery.
 
 Mandatory successful suites on each API are `ConfigGeneratorOnDeviceSmokeTest`
 (at least 3 tests), `CoreProbeInstrumentedTest` (2), and
@@ -267,8 +275,8 @@ upstream version. The app's production `mihomo-core.properties`
 pin is unchanged: users obtain a published candidate through the existing signed
 core-update flow; bundling it in an APK remains a separate verified version bump.
 
-Dispatch Build core with `upstream_tag=v1.19.35`, `core_revision=2` and
-`publish=false` for a dry run of `core-v1.19.35-mihomet.2`. An empty revision
+Dispatch Build core with `upstream_tag=v1.19.36`, `core_revision=1` and
+`publish=false` for a dry run of `core-v1.19.36-mihomet.1`. An empty revision
 uses [the local candidate version](core-build/candidate-version.txt) when the
 upstream matches, or revision 1 for another upstream. Scheduled checks only
 request revision 1 of a new upstream. A dry run may rebuild an existing version.

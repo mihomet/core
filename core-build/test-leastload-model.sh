@@ -8,7 +8,7 @@ if [ "$#" -ne 2 ]; then
   exit 2
 fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MIHOMO_COMMIT=af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0
+MIHOMO_COMMIT=d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0
 XRAY_COMMIT=a4a3dff5b20c2faae567b742c172c7b95e75c083
 # A task-owned directory can retain commands, sources and coverage for review.
 WORK_DIR="$(mktemp -d "${LEASTLOAD_WORK_PARENT:-${TMPDIR:-/tmp}}/mihomet-leastload.XXXXXX")"

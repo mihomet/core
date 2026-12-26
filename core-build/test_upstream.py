@@ -92,10 +92,13 @@ class ReleaseResolutionTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as work:
             output = Path(work) / "output"
+            # Exercise the historical revision-two fixture independently of the current pin.
+            (Path(work) / "candidate-version.txt").write_text(self.second[5:])
             env = {"GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": str(output), "GITHUB_REF": ref,
                    "INPUT_UPSTREAM_TAG": version if event == "workflow_dispatch" else "",
                    "INPUT_CORE_REVISION": revision, "INPUT_PUBLISH": str(publish).lower()}
-            with patch.dict(os.environ, env, clear=True), patch("upstream.api", side_effect=api), patch("builtins.print"):
+            with patch.dict(os.environ, env, clear=True), patch("upstream.api", side_effect=api), \
+                    patch("upstream.__file__", str(Path(work) / "upstream.py")), patch("builtins.print"):
                 resolve()
             return dict(line.split("=", 1) for line in output.read_text().splitlines())
 
