@@ -25744,3 +25744,343 @@ index ffa6ba3e296c4f3e3be6f162fa23e36846014441..3eec42b4808413b4521197d87282607e
  		return nil, err
  	}
  
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index 4da59f9..2df055c 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -8,6 +8,7 @@ import (
+ const (
+ 	// Linux also implements the same local transport for standalone clients/tests.
+ 	SupportsAndroidUIDSocket        = runtime.GOOS == "android" || runtime.GOOS == "linux"
++	CapabilityXrayBitTorrent        = "mihomet.routing.xray-bittorrent"
+ 	CapabilityAndroidUID            = "mihomet.android.connection-owner-uid"
+ 	CapabilityXrayScopedSubjects    = "mihomet.least-load.scoped-subjects"
+ 	CapabilityXrayObservatoryFinite = "mihomet.least-load.xray-observatory-finite"
+@@ -36,6 +37,7 @@ type CapabilityReport struct {
+ func CoreCapabilities() CapabilityReport {
+ 	report := CapabilityReport{Meta, Version, 1, "mihomet-core", []Capability{
+ 		{CapabilityNativeLeastLoad, 1},
++		{CapabilityXrayBitTorrent, 1},
+ 		{CapabilityRealityMLDSA65, 1},
+ 		{CapabilityXrayObservatoryFinite, 1},
+ 		{CapabilityXrayScopedSubjects, 1},
+diff --git a/constant/metadata.go b/constant/metadata.go
+index 8cebdbc..c4d4e72 100644
+--- a/constant/metadata.go
++++ b/constant/metadata.go
+@@ -224,7 +224,8 @@ type Metadata struct {
+ 	SniffHost string `json:"sniffHost"`
+ 
+ 	// Keep diagnostics private even when owner lookup misses or the rules change.
+-	PrivateUID bool `json:"-"`
++	XrayBitTorrent bool `json:"-"`
++	PrivateUID     bool `json:"-"`
+ }
+ 
+ func (m *Metadata) RemoteAddress() string {
+diff --git a/constant/rule.go b/constant/rule.go
+index d6654d9..c7d467a 100644
+--- a/constant/rule.go
++++ b/constant/rule.go
+@@ -40,12 +40,15 @@ const (
+ 	AND
+ 	OR
+ 	NOT
++	XrayProtocol
+ )
+ 
+ type RuleType int
+ 
+ func (rt RuleType) String() string {
+ 	switch rt {
++	case XrayProtocol:
++		return "XrayProtocol"
+ 	case Domain:
+ 		return "Domain"
+ 	case DomainSuffix:
+@@ -172,3 +175,14 @@ type RuleGroup interface {
+ 	Rule
+ 	GetRecodeSize() int
+ }
++
++func UsesXrayProtocol(r Rule) bool {
++	if w, ok := r.(RuleWrapper); ok {
++		r = w.Unwrap()
++	}
++	if r.RuleType() == XrayProtocol {
++		return true
++	}
++	composite, ok := r.(interface{ UsesXrayProtocol() bool })
++	return ok && composite.UsesXrayProtocol()
++}
+diff --git a/rules/common/xray_protocol.go b/rules/common/xray_protocol.go
+new file mode 100644
+index 0000000..5d468d7
+--- /dev/null
++++ b/rules/common/xray_protocol.go
+@@ -0,0 +1,19 @@
++package common
++
++import C "github.com/metacubex/mihomo/constant"
++
++type XrayBitTorrent struct {
++	Base
++	target string
++}
++
++func NewXrayBitTorrent(target string) *XrayBitTorrent { return &XrayBitTorrent{target: target} }
++func (r *XrayBitTorrent) RuleType() C.RuleType        { return C.XrayProtocol }
++func (r *XrayBitTorrent) Payload() string             { return "bittorrent" }
++func (r *XrayBitTorrent) Adapter() string             { return r.target }
++func (r *XrayBitTorrent) Match(m *C.Metadata, _ C.RuleMatchHelper) (bool, string) {
++	if m.XrayBitTorrent {
++		return true, r.target
++	}
++	return false, ""
++}
+diff --git a/rules/logic/logic.go b/rules/logic/logic.go
+index c81891a..4db8044 100644
+--- a/rules/logic/logic.go
++++ b/rules/logic/logic.go
+@@ -268,3 +268,12 @@ func (logic *Logic) ProviderNames() (names []string) {
+ }
+ 
+ var _ C.Rule = (*Logic)(nil)
++
++func (logic *Logic) UsesXrayProtocol() bool {
++	for _, r := range logic.rules {
++		if C.UsesXrayProtocol(r) {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/rules/parser.go b/rules/parser.go
+index 474d01e..bd5c729 100644
+--- a/rules/parser.go
++++ b/rules/parser.go
+@@ -71,6 +71,11 @@ func ParseRule(tp, payload, target string, params []string, subRules map[string]
+ 		parsed, parseErr = RC.NewNetworkType(payload, target)
+ 	case "UID":
+ 		parsed, parseErr = RC.NewUid(payload, target)
++	case "XRAY-PROTOCOL":
++		if payload != "bittorrent" || len(params) != 0 {
++			return nil, fmt.Errorf("invalid XRAY-PROTOCOL predicate")
++		}
++		parsed = RC.NewXrayBitTorrent(target)
+ 	case "IN-TYPE":
+ 		parsed, parseErr = RC.NewInType(payload, target)
+ 	case "IN-USER":
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index 31782c3..20c8729 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -217,6 +217,7 @@ func UpdateRules(newRules []C.Rule, newSubRule map[string][]C.Rule, newRuleProvi
+ 	ruleProviders = newRuleProviders
+ 	subRules = newSubRule
+ 	uidRulePolicies.Store(uidPolicy)
++	inspectBitTorrent.Store(hasProtocol(newRules, newSubRule))
+ 	configMux.Unlock()
+ 	return
+ }
+@@ -534,10 +535,13 @@ func handleUDPConn(packet C.PacketAdapter) {
+ 		return sender
+ 	})
+ 	if !loaded {
++		// Read before Send transfers ownership of the packet.
++		bt := inspectBitTorrent.Load() && utpSyn(packet.Data())
+ 		dial := func() (C.PacketConn, C.WriteBackProxy, error) {
+ 			originMetadata := metadata  // save origin metadata
+ 			metadata = metadata.Clone() // don't modify PacketAdapter's metadata
+ 
++			metadata.XrayBitTorrent = bt
+ 			if err := sender.DoSniff(metadata); err != nil {
+ 				if !metadata.PrivateUID {
+ 					log.Warnln("[UDP] DoSniff error: %s", err.Error())
+@@ -643,6 +647,7 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 		return
+ 	}
+ 
++	metadata.XrayBitTorrent = inspectBitTorrent.Load() && peekBitTorrent(conn)
+ 	peekMutex := sync.Mutex{}
+ 	if !conn.Peeked() {
+ 		peekMutex.Lock()
+diff --git a/tunnel/xray_protocol.go b/tunnel/xray_protocol.go
+new file mode 100644
+index 0000000..12f9aad
+--- /dev/null
++++ b/tunnel/xray_protocol.go
+@@ -0,0 +1,73 @@
++package tunnel
++
++import (
++	"encoding/binary"
++	"sync/atomic"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++var inspectBitTorrent atomic.Bool
++
++func hasProtocol(roots []C.Rule, sub map[string][]C.Rule) bool {
++	for _, r := range roots {
++		if C.UsesXrayProtocol(r) {
++			return true
++		}
++	}
++	for _, rs := range sub {
++		if hasProtocol(rs, nil) {
++			return true
++		}
++	}
++	return false
++}
++
++// Inspect before routing, outside configMux. Never consume bytes or leave a deadline.
++func peekBitTorrent(c interface {
++	Peek(int) ([]byte, error)
++	SetReadDeadline(time.Time) error
++}) bool {
++	if c.SetReadDeadline(time.Now().Add(200*time.Millisecond)) != nil {
++		return false
++	}
++	defer c.SetReadDeadline(time.Time{})
++	first, err := c.Peek(1)
++	if err != nil || first[0] != 19 {
++		return false
++	}
++	prefix, err := c.Peek(20)
++	return err == nil && string(prefix[1:]) == "BitTorrent protocol"
++}
++
++// Xray common/protocol/bittorrent: only a complete uTP v1 SYN, no payload.
++func utpSyn(b []byte) bool {
++	if len(b) < 20 || b[0] != 0x41 || binary.BigEndian.Uint32(b[8:12]) != 0 {
++		return false
++	}
++	next, tail := b[1], b[20:]
++	for next != 0 {
++		if len(tail) < 2 {
++			return false
++		}
++		size := int(tail[1])
++		if size+2 > len(tail) {
++			return false
++		}
++		switch next {
++		case 1:
++			if size < 4 || size%4 != 0 {
++				return false
++			}
++		case 2:
++			if size != 8 {
++				return false
++			}
++		default:
++			return false
++		}
++		next, tail = tail[0], tail[2+size:]
++	}
++	return len(tail) == 0
++}
+diff --git a/tunnel/xray_protocol_test.go b/tunnel/xray_protocol_test.go
+new file mode 100644
+index 0000000..c30f58c
+--- /dev/null
++++ b/tunnel/xray_protocol_test.go
+@@ -0,0 +1,94 @@
++package tunnel
++
++import (
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	N "github.com/metacubex/mihomo/common/net"
++	C "github.com/metacubex/mihomo/constant"
++	R "github.com/metacubex/mihomo/rules"
++	RW "github.com/metacubex/mihomo/rules/wrapper"
++)
++
++func TestXrayProtocolRules(t *testing.T) {
++	r, err := R.ParseRule("AND", "((XRAY-PROTOCOL,bittorrent),(NETWORK,UDP))", "DIRECT", nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !hasProtocol([]C.Rule{RW.NewRuleWrapper(r)}, nil) || !hasProtocol(nil, map[string][]C.Rule{"x": {r}}) || hasProtocol(nil, nil) {
++		t.Fatal("wrong inspection policy")
++	}
++	for _, bt := range []bool{false, true} {
++		for _, n := range []C.NetWork{C.TCP, C.UDP} {
++			ok, _ := r.Match(&C.Metadata{NetWork: n, XrayBitTorrent: bt}, C.RuleMatchHelper{})
++			if ok != (bt && n == C.UDP) {
++				t.Fatalf("match %v %v", bt, n)
++			}
++		}
++	}
++	if _, err := R.ParseRule("XRAY-PROTOCOL", "tls", "DIRECT", nil, nil); err == nil {
++		t.Fatal("unknown protocol accepted")
++	}
++}
++func TestXrayProtocolTCP(t *testing.T) {
++	for _, msg := range []string{"\x13BitTorrent protocol", "\x13BitTorrent protocoL", "\x13short", "GET /"} {
++		a, b := net.Pipe()
++		c := N.NewBufferedConn(a)
++		go func() { defer b.Close(); io.WriteString(b, msg[:1]); io.WriteString(b, msg[1:]) }()
++		ok := peekBitTorrent(c)
++		data, err := io.ReadAll(c)
++		a.Close()
++		if err != nil || string(data) != msg || ok != (msg == "\x13BitTorrent protocol") {
++			t.Fatalf("peek %q %v %v", msg, ok, err)
++		}
++	}
++	a, b := net.Pipe()
++	defer a.Close()
++	defer b.Close()
++	c := N.NewBufferedConn(a)
++	start := time.Now()
++	if peekBitTorrent(c) || time.Since(start) > 2*time.Second {
++		t.Fatal("idle peer")
++	}
++	go b.Write([]byte{7})
++	if v, err := c.ReadByte(); err != nil || v != 7 {
++		t.Fatal("deadline not cleared")
++	}
++}
++func TestXrayProtocolUTP(t *testing.T) {
++	b := make([]byte, 20)
++	b[0] = 0x41
++	if !utpSyn(b) || utpSyn(b[:19]) || utpSyn(append(b, 0)) {
++		t.Fatal("base length")
++	}
++	b[8] = 1
++	if utpSyn(b) {
++		t.Fatal("timestamp")
++	}
++	b[8] = 0
++	b[0] = 0x11
++	if utpSyn(b) {
++		t.Fatal("not SYN")
++	}
++	b[0] = 0x41
++	b[1] = 2
++	b = append(b, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0)
++	if !utpSyn(b) {
++		t.Fatal("extension chain")
++	}
++	for i := 20; i < len(b); i++ {
++		if utpSyn(b[:i]) {
++			t.Fatal("truncated", i)
++		}
++	}
++	for _, idx := range []int{1, 20, 21, 31} {
++		old := b[idx]
++		b[idx] = 3
++		if utpSyn(b) {
++			t.Fatal("invalid extension", idx)
++		}
++		b[idx] = old
++	}
++}
