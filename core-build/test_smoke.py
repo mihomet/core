@@ -43,6 +43,25 @@ def transcript(role="stable", skipped_suite=None):
 
 
 class SmokeResultsTest(unittest.TestCase):
+    def test_stable_native_matrix_requires_all_standalone_suites(self):
+        client = {"version": "1.4.0"}
+        args = smoke.instrumentation_args("stable", client, "a" * 64)
+        self.assertEqual(["-e", "coreLane", "new", "-e", "expectedCoreSha256", "a" * 64], args[3:])
+        self.assertEqual(9, len(args[2].split(",")))
+        self.assertNotIn("Tunnel", args[2])
+        self.assertEqual([], smoke.instrumentation_args("stable", {"version": "1.3.9"}, ""))
+        self.assertEqual([], smoke.instrumentation_args("regression", {"version": "1.3.10-beta1"}, ""))
+        with self.assertRaisesRegex(ValueError, "Mandatory Android suite"):
+            smoke.parse_results(transcript(), "stable", client)
+        raw = ""
+        for suite, count in smoke.STABLE_CORE_SUITES.items():
+            for n in range(count):
+                raw += event(suite, str(n), 1) + event(suite, str(n), 0)
+        raw += "OK (18 tests)\nINSTRUMENTATION_CODE: -1\n"
+        self.assertEqual(18, smoke.parse_results(raw, "stable", client)["passed"])
+        with self.assertRaisesRegex(ValueError, "Mandatory Android suite"):
+            smoke.parse_results(raw.replace("STATUS_CODE: 0", "STATUS_CODE: -4", 1), "stable", client)
+
     def test_requires_real_completed_config_core_and_probe_suites(self):
         result = smoke.parse_results(transcript(), "stable")
         self.assertEqual(6, result["passed"])

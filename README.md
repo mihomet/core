@@ -182,6 +182,14 @@ candidate core hash and size. It parses raw per-test start/completion statuses,
 requires the final instrumentation success code and a matching nonzero summary,
 and rejects crashes, incomplete/duplicate events and test failures.
 
+From stable client 1.4.0, run the nine standalone core/config suites (18
+required passes per API), with the candidate SHA-256 and the new core lane.
+These include both converter and compatibility suites, admission, ownership,
+profile and root-shell initialization. The client CI separately provisions
+VPN consent, helper APKs and isolated devices for tunnel and UI tests.
+Those tests do not count as candidate evidence. Older stable clients and
+the pinned regression client retain full discovery.
+
 Mandatory successful suites on each API are `ConfigGeneratorOnDeviceSmokeTest`
 (at least 3 tests), `CoreProbeInstrumentedTest` (2), and
 `XrayCoreValidationInstrumentedTest` (1). The regression client additionally
