@@ -16,6 +16,7 @@ import time
 running_core = runpy.run_path(str(Path(__file__).with_name('check-startup.py')))['running_core']
 HOST = '127.0.0.1'
 CAP = 'mihomet.dns.xray-non-ip-query'
+CAPTURE = 'mihomet.dns.xray-capture'
 FIELD = 'xray-non-ip-query'
 BASE = ['mihomet.least-load.native-bounded-burst', 'mihomet.reality.mldsa65-verify',
         'mihomet.least-load.xray-observatory-finite', 'mihomet.least-load.scoped-subjects',
@@ -165,7 +166,7 @@ def discovery(binary, legacy):
     result = subprocess.run([binary, '-capabilities'], capture_output=True, check=True, timeout=5)
     doc = json.loads(result.stdout)
     entries = doc['capabilities']
-    ids = BASE if legacy else BASE + [CAP]
+    ids = BASE if legacy else BASE + [CAP, CAPTURE]
     require(not result.stderr and doc['schemaVersion'] == 1 and doc['implementation'] == 'mihomet-core'
             and sorted(entries, key=lambda x: x['id']) == [{'id': key, 'revision': 1} for key in sorted(ids)]
             and all(type(c['revision']) is int for c in entries), f'bad registry: {doc}')
@@ -213,6 +214,46 @@ def check_core(binary, legacy=False):
     require(len(expected) == len(seen) and all(w in d.lower() for w, d in zip(expected, seen)),
             f'unexpected resolver calls {seen}')
     print(f'upstream: only the {len(expected)} legacy non-IP queries, in order')
+
+
+def check_capture(binary):
+    """A root-style local DNS listener bypasses routing. Exercise it across real reloads."""
+    expected = []
+    with nameserver() as (ns, seen), socket.socket(type=socket.SOCK_DGRAM) as udp:
+        listener, other, local = ports(3)
+
+        def config(mode):
+            cfg = json.loads(profile(ns, [listener, other], [mode or 'reject', None], True))
+            cfg['dns']['listen'] = f'{HOST}:{local}'
+            if mode:
+                cfg['required-capabilities'].append({'id': CAPTURE, 'revision': 1})
+                cfg['xray-dns-capture'] = 'd0'
+            return json.dumps(cfg)
+
+        with running_core(binary, config('reject')) as api:
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    connection = socket.create_connection((HOST, local), timeout=2)
+                    break
+                except ConnectionRefusedError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            with connection:
+                for mode in ('reject', 'drop', 'empty', None, 'reject'):
+                    api.call('PUT', '/configs', 204, json.dumps({'payload': config(mode)}))
+                    for sock in (connection, udp):
+                        for typ in (1, 16, 15, 65, 64, 255, 28):
+                            wire = query(sock, local, typ, mode)
+                            if mode is None and typ not in IP:
+                                expected.append(wire)
+                    # An unrelated, unbound DNS outbound is never subject to capture.
+                    expected.append(query(udp, other, 16, None))
+                    print(f'local listener: {mode or "unbound"}, persistent TCP + UDP OK', flush=True)
+    require(len(seen) == len(expected) and all(w in d.lower() for w, d in zip(expected, seen)),
+            'captured questions leaked upstream, or a control question was lost')
+    print(f'capture: only {len(expected)} control questions reached the upstream', flush=True)
 
 
 def check_xray(binary):
@@ -264,3 +305,4 @@ if __name__ == '__main__':
     if args.legacy:
         check_core(args.legacy.resolve(), legacy=True)
     check_core(args.core.resolve())
+    check_capture(args.core.resolve())

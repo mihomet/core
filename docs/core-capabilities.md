@@ -1,8 +1,9 @@
 # Executable capability contract, schema 1
 
 For the [current integration](xray-runtime-compatibility-plan.md), Android and
-Linux builds from this source report six revision-1 IDs: the initial two,
-finite observatories, scoped subjects, Android UID matching and DNS non-IP queries.
+Linux builds from this source report seven revision-1 IDs: the initial two,
+finite observatories, scoped subjects, Android UID matching, DNS non-IP queries
+and explicit DNS capture.
 The example reports and test matrices are specific to their named stages.
 
 Stage 4 introduced discovery for the executable selected by the client.
@@ -457,5 +458,31 @@ outbound. This is not per-message re-evaluation of mutable selectors.
 The field is not supported on other proxy types, groups, providers or
 overrides. Do not combine it with a remote server, dialer, multiplexing or
 Xray DNS options. The contract does not implement `skip`, DNS `rules`,
-`blockTypes`, rewrite, TUN DNS hijacking or Xray's resolver. No Android
-runtime qualification or client support follows from this source change.
+nonempty `blockTypes`, rewrite or Xray's resolver. Android DNS capture uses
+the separate opt-in contract below.
+
+## Explicit DNS capture, integration candidate
+
+`mihomet.dns.xray-capture` revision **1** extends a named static DNS policy
+to the local DNS listener and the TUN DNS relay. Both DNS capability IDs
+are required. The root field `xray-dns-capture: dns-out` selects the named
+outbound, with DNS enabled, rule mode and a `DST-PORT,53,dns-out` rule.
+This field explicitly applies the policy before routing at those DNS entry
+points. Earlier routing exceptions do not narrow capture. Ordinary DNS
+outbounds and the controller resolver remain independent.
+
+The Android Xray converter emits this opt-in only for an unconditional
+destination-port-53 rule that is first in the source policy. Conditional,
+shadowed and duplicate policy routes are refused. App-managed direct-domain
+and UID rules keep their route-table order, and do not bypass DNS capture.
+A native profile author must choose whether this device-wide DNS behavior
+is appropriate before adding the capture field.
+
+Service and capture policy are published together. Existing capture TCP
+streams read the current pair for each frame after reload. A statically
+selected DNS outbound keeps its own policy.
+
+The x86_64 integration candidate and older pinned core were exercised on
+API 35. API 26 verification is recorded separately in the app integration
+evidence. These checks do not qualify ARM, physical root or TProxy, and the
+application's bundled-core pin remains unchanged.
