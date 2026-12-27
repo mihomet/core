@@ -29562,3 +29562,328 @@ index 6360d5e..f8caa6a 100644
  		XrayDefaultIndex:     c.XrayDefaultIndex,
  		Default:              c.DefaultNameserver,
  		Policy:               c.NameServerPolicy,
+diff --git a/component/resolver/host.go b/component/resolver/host.go
+index 51445d2..6a25a64 100644
+--- a/component/resolver/host.go
++++ b/component/resolver/host.go
+@@ -19,17 +19,34 @@ var (
+ )
+ 
+ type Hosts struct {
++	selectScope func() string
++	branches    map[string]*trie.DomainTrie[HostValue]
+ 	*trie.DomainTrie[HostValue]
+ }
+ 
+ func NewHosts(hosts *trie.DomainTrie[HostValue]) Hosts {
+-	return Hosts{
+-		hosts,
++	return Hosts{DomainTrie: hosts}
++}
++
++func (h Hosts) WithScopes(current func() string, branches map[string]*trie.DomainTrie[HostValue]) Hosts {
++	h.selectScope = current
++	h.branches = branches
++	return h
++}
++
++func (h Hosts) ForScope(name string) Hosts {
++	if tree := h.branches[name]; tree != nil {
++		return NewHosts(tree)
+ 	}
++	return NewHosts(h.DomainTrie)
+ }
+ 
+ // Return the search result and whether to match the parameter `isDomain`
+ func (h *Hosts) Search(domain string, isDomain bool) (*HostValue, bool) {
++	if h.selectScope != nil {
++		scope := h.ForScope(h.selectScope())
++		return scope.Search(domain, isDomain)
++	}
+ 	if value := h.DomainTrie.Search(domain); value != nil {
+ 		hostValue := value.Data()
+ 		for {
+diff --git a/config/config.go b/config/config.go
+index 3874b8f..8ecc40a 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -235,6 +235,7 @@ type RawDNS struct {
+ 	NameServer                   []string                            `yaml:"nameserver" json:"nameserver"`
+ 	Fallback                     []string                            `yaml:"fallback" json:"fallback"`
+ 	FallbackFilter               RawFallbackFilter                   `yaml:"fallback-filter" json:"fallback-filter"`
++	IPv4Only                     bool                                `yaml:"xray-ipv4-only" json:"xray-ipv4-only"`
+ 	XrayBranches                 map[string]RawDNSBranch             `yaml:"xray-scopes" json:"xray-scopes"`
+ 	XrayDefaultIndex             *int                                `yaml:"xray-default-index" json:"xray-default-index"`
+ 	FallbackLazyQuery            bool                                `yaml:"fallback-lazy-query" json:"fallback-lazy-query"`
+diff --git a/config/xray_dns_scope.go b/config/xray_dns_scope.go
+index d30add2..cc46d93 100644
+--- a/config/xray_dns_scope.go
++++ b/config/xray_dns_scope.go
+@@ -2,6 +2,10 @@ package config
+ 
+ import (
+ 	"fmt"
++	"github.com/metacubex/mihomo/component/resolver"
++	"github.com/metacubex/mihomo/component/trie"
++	"net/netip"
++	"strings"
+ 
+ 	"github.com/metacubex/mihomo/common/orderedmap"
+ 	C "github.com/metacubex/mihomo/constant"
+@@ -10,6 +14,9 @@ import (
+ )
+ 
+ type RawDNSBranch struct {
++	IPv4Only bool `yaml:"xray-ipv4-only" json:"xray-ipv4-only"`
++
++	Hosts  map[string][]string                 `yaml:"hosts" json:"hosts"`
+ 	Main   []string                            `yaml:"nameserver" json:"nameserver"`
+ 	Policy *orderedmap.OrderedMap[string, any] `yaml:"nameserver-policy" json:"nameserver-policy"`
+ 	Index  *int                                `yaml:"xray-default-index" json:"xray-default-index"`
+@@ -17,6 +24,9 @@ type RawDNSBranch struct {
+ 
+ func bindDNSBranches(raw RawDNS, cfg *DNS, rules []C.Rule, providers map[string]P.RuleProvider) error {
+ 	if raw.XrayBranches == nil {
++		if raw.IPv4Only {
++			return fmt.Errorf("missing scoped DNS")
++		}
+ 		return nil
+ 	}
+ 	var dispatch *scopeRule
+@@ -34,7 +44,7 @@ func bindDNSBranches(raw RawDNS, cfg *DNS, rules []C.Rule, providers map[string]
+ 	if dispatch == nil || !raw.Enable || len(raw.XrayBranches) == 0 || len(raw.XrayBranches) > 64 || len(raw.XrayBranches) != len(dispatch.branches) {
+ 		return fmt.Errorf("Xray DNS requires one resolver per routing branch")
+ 	}
+-	scopes := &dns.ScopeConfig{Now: dispatch.selector.Now, Branches: map[string]dns.ScopeServers{}}
++	scopes := &dns.ScopeConfig{IPv4Only: raw.IPv4Only, Hosts: make(map[string]*trie.DomainTrie[resolver.HostValue]), Now: dispatch.selector.Now, Branches: map[string]dns.ScopeServers{}}
+ 	for name, branch := range raw.XrayBranches {
+ 		if _, ok := dispatch.branches[name]; !ok || branch.Index == nil || len(branch.Main) == 0 {
+ 			return fmt.Errorf("invalid Xray DNS branch")
+@@ -55,7 +65,34 @@ func bindDNSBranches(raw RawDNS, cfg *DNS, rules []C.Rule, providers map[string]
+ 				return fmt.Errorf("invalid Xray DNS branch matcher")
+ 			}
+ 		}
+-		scopes.Branches[name] = dns.ScopeServers{Main: main, Policy: policy, Index: branch.Index}
++		if branch.Hosts != nil {
++			if len(branch.Hosts) > 256 {
++				return fmt.Errorf("too many scoped hosts")
++			}
++			values := make(map[string]any)
++			for host, ips := range branch.Hosts {
++				if host == "" || strings.EqualFold(host, "localhost") || strings.ContainsAny(host, "*+ /") || strings.HasPrefix(host, ".") || len(ips) == 0 || len(ips) > 64 {
++					return fmt.Errorf("invalid scoped host")
++				}
++				for _, ip := range ips {
++					if addr, e := netip.ParseAddr(ip); e != nil || addr.Zone() != "" {
++						return fmt.Errorf("scoped hosts require IP literals")
++					}
++				}
++				values[host] = ips
++			}
++			tree, e := parseHosts(&RawConfig{Hosts: values})
++			if e != nil {
++				return e
++			}
++			for host := range values {
++				if tree.Search(host) == nil {
++					return fmt.Errorf("missing scoped host")
++				}
++			}
++			scopes.Hosts[name] = tree
++		}
++		scopes.Branches[name] = dns.ScopeServers{IPv4Only: branch.IPv4Only, Main: main, Policy: policy, Index: branch.Index}
+ 	}
+ 	cfg.XrayScopes = scopes
+ 	return nil
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index 4c9ad55..e0d4d39 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -9,6 +9,7 @@ const (
+ 	// Linux also implements the same local transport for standalone clients/tests.
+ 	SupportsAndroidUIDSocket        = runtime.GOOS == "android" || runtime.GOOS == "linux"
+ 	CapabilityXrayUseIP             = "mihomet.direct.xray-use-ip"
++	CapabilityXrayScopedHosts       = "mihomet.dns.xray-scoped-hosts"
+ 	CapabilityXrayDNSScopes         = "mihomet.dns.xray-scopes"
+ 	CapabilityXrayDNSOrder          = "mihomet.dns.xray-order"
+ 	CapabilityXrayRoutingScopes     = "mihomet.routing.xray-scopes"
+@@ -50,6 +51,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityRealitySpiderPath, 1},
+ 		{CapabilityXrayMux, 1},
+ 		{CapabilityXrayUseIP, 1},
++		{CapabilityXrayScopedHosts, 1},
+ 		{CapabilityXrayDNSScopes, 1},
+ 		{CapabilityXrayDNSOrder, 1},
+ 		{CapabilityXrayRoutingScopes, 1},
+diff --git a/dns/middleware.go b/dns/middleware.go
+index cdf95c8..981cd1c 100644
+--- a/dns/middleware.go
++++ b/dns/middleware.go
+@@ -20,7 +20,7 @@ type (
+ 	middleware func(next handler) handler
+ )
+ 
+-func withHosts(mapping *lru.LruCache[netip.Addr, string]) middleware {
++func withHosts(mapping *lru.LruCache[netip.Addr, string], hosts *resolver.Hosts) middleware {
+ 	return func(next handler) handler {
+ 		return func(ctx *icontext.DNSContext, r *D.Msg) (*D.Msg, error) {
+ 			q := r.Question[0]
+@@ -36,7 +36,11 @@ func withHosts(mapping *lru.LruCache[netip.Addr, string]) middleware {
+ 				rr.Target = domain + "."
+ 				resp.Answer = append([]D.RR{rr}, resp.Answer...)
+ 			}
+-			record, ok := resolver.DefaultHosts.Search(host, q.Qtype != D.TypeA && q.Qtype != D.TypeAAAA)
++			local := hosts
++			if local == nil {
++				local = &resolver.DefaultHosts
++			}
++			record, ok := local.Search(host, q.Qtype != D.TypeA && q.Qtype != D.TypeAAAA)
+ 			if !ok {
+ 				if record != nil && record.IsDomain {
+ 					// replace request domain
+@@ -230,11 +234,45 @@ func compose(middlewares []middleware, endpoint handler) handler {
+ 	return h
+ }
+ 
+-func newHandler(resolver resolver.Resolver, mapper *ResolverEnhancer) handler {
++func newHandler(r resolver.Resolver, mapper *ResolverEnhancer) handler {
++	if rs, ok := r.(Resolvers); ok && rs.scopes != nil {
++		// Bind the static answer table and the upstream cache to the same selection.
++		handlers := map[string]handler{}
++		for name, child := range rs.scopes.children {
++			table := resolver.DefaultHosts.ForScope(name)
++			handlers[name] = scopedHandler(child, mapper, &table)
++		}
++		table := resolver.DefaultHosts.ForScope("")
++		primary := scopedHandler(rs.scopes.primary, mapper, &table)
++		return func(ctx *icontext.DNSContext, m *D.Msg) (*D.Msg, error) {
++			if h := handlers[rs.scopes.now()]; h != nil {
++				return h(ctx, m)
++			}
++			return primary(ctx, m)
++		}
++	}
++	return makeHandler(r, mapper, nil)
++}
++
++// Apply the family guard before hosts and fake-IP can synthesize an answer.
++func scopedHandler(r *Resolver, mapper *ResolverEnhancer, hosts *resolver.Hosts) handler {
++	next := makeHandler(r, mapper, hosts)
++	if !r.scopedIPv4Only {
++		return next
++	}
++	return func(ctx *icontext.DNSContext, m *D.Msg) (*D.Msg, error) {
++		if len(m.Question) > 0 && m.Question[0].Qtype == D.TypeAAAA {
++			return handleMsgWithEmptyAnswer(m), nil
++		}
++		return next(ctx, m)
++	}
++}
++
++func makeHandler(r resolver.Resolver, mapper *ResolverEnhancer, hosts *resolver.Hosts) handler {
+ 	var middlewares []middleware
+ 
+ 	if mapper.useHosts {
+-		middlewares = append(middlewares, withHosts(mapper.mapping))
++		middlewares = append(middlewares, withHosts(mapper.mapping, hosts))
+ 	}
+ 
+ 	disableMapping := false
+@@ -247,5 +285,5 @@ func newHandler(resolver resolver.Resolver, mapper *ResolverEnhancer) handler {
+ 		middlewares = append(middlewares, withMapping(mapper.mapping))
+ 	}
+ 
+-	return compose(middlewares, withResolver(resolver, mapper.ipv6))
++	return compose(middlewares, withResolver(r, mapper.ipv6))
+ }
+diff --git a/dns/resolver.go b/dns/resolver.go
+index 6beba7a..1acf3ef 100644
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -38,6 +38,7 @@ type result struct {
+ }
+ 
+ type Resolver struct {
++	scopedIPv4Only        bool
+ 	scopes                *resolverScopes
+ 	ipv6                  bool
+ 	ipv6Timeout           time.Duration
+@@ -173,6 +174,9 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
+ 	if len(m.Question) == 0 {
+ 		return nil, errors.New("should have one question at least")
+ 	}
++	if r.scopedIPv4Only && m.Question[0].Qtype == D.TypeAAAA {
++		return handleMsgWithEmptyAnswer(m), nil
++	}
+ 	// The group identifies the cache generation, including deferred refreshes and retries.
+ 	r.cacheMu.Lock()
+ 	if r.group == nil {
+diff --git a/dns/xray_scope.go b/dns/xray_scope.go
+index d002f7f..c766918 100644
+--- a/dns/xray_scope.go
++++ b/dns/xray_scope.go
+@@ -1,12 +1,20 @@
+ package dns
+ 
++import (
++	"github.com/metacubex/mihomo/component/resolver"
++	"github.com/metacubex/mihomo/component/trie"
++)
++
+ type ScopeServers struct {
+-	Main   []NameServer
+-	Policy []Policy
+-	Index  *int
++	IPv4Only bool
++	Main     []NameServer
++	Policy   []Policy
++	Index    *int
+ }
+ 
+ type ScopeConfig struct {
++	IPv4Only bool
++	Hosts    map[string]*trie.DomainTrie[resolver.HostValue]
+ 	Now      func() string
+ 	Branches map[string]ScopeServers
+ }
+@@ -31,10 +39,12 @@ func scopedResolver(cfg Config, primary *Resolver) *Resolver {
+ 	if scopes == nil {
+ 		return primary
+ 	}
++	primary.scopedIPv4Only = scopes.IPv4Only || !cfg.IPv6
+ 	s := &resolverScopes{scopes.Now, primary, make(map[string]*Resolver)}
+ 	for name, branch := range scopes.Branches {
+ 		child := Config{Main: branch.Main, Policy: branch.Policy, XrayDefaultIndex: branch.Index, Default: cfg.Default, IPv6: cfg.IPv6, IPv6Timeout: cfg.IPv6Timeout, CacheMaxSize: 128}
+ 		s.children[name] = NewResolver(child).Resolver
++		s.children[name].scopedIPv4Only = branch.IPv4Only || !cfg.IPv6
+ 	}
+ 	return &Resolver{scopes: s, main: primary.main, ipv6: primary.ipv6, ipv6Timeout: primary.ipv6Timeout}
+ }
+diff --git a/hub/executor/executor.go b/hub/executor/executor.go
+index f8caa6a..13c28ab 100644
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -100,7 +100,7 @@ func ApplyConfig(cfg *config.Config, force bool) {
+ 	updateProxies(cfg.Proxies, cfg.Providers)
+ 	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
+ 	updateSniffer(cfg.Sniffer)
+-	updateHosts(cfg.Hosts)
++	updateHosts(cfg.Hosts, cfg.DNS.XrayScopes)
+ 	updateGeneral(cfg.General, true)
+ 	updateDNS(cfg.DNS, cfg.General.IPv6)
+ 	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
+@@ -306,8 +306,12 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
+ 	dns.ReCreateServer(c.Listen, lc, s)
+ }
+ 
+-func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
+-	resolver.DefaultHosts = resolver.NewHosts(tree)
++func updateHosts(tree *trie.DomainTrie[resolver.HostValue], scopes *dns.ScopeConfig) {
++	hosts := resolver.NewHosts(tree)
++	if scopes != nil {
++		hosts = hosts.WithScopes(scopes.Now, scopes.Hosts)
++	}
++	resolver.DefaultHosts = hosts
+ }
+ 
+ func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
