@@ -28633,3 +28633,219 @@ index a4f5e7c..6360d5e 100644
  		Default:              c.DefaultNameserver,
  		Policy:               c.NameServerPolicy,
  		ProxyServer:          c.ProxyServerNameserver,
+diff --git a/adapter/outbound/direct.go b/adapter/outbound/direct.go
+index 8a25d4e..46e0394 100644
+--- a/adapter/outbound/direct.go
++++ b/adapter/outbound/direct.go
+@@ -3,6 +3,7 @@ package outbound
+ import (
+ 	"context"
+ 	"fmt"
++	"net"
+ 	"net/netip"
+ 	"runtime"
+ 
+@@ -14,12 +15,14 @@ import (
+ 
+ type Direct struct {
+ 	*Base
+-	loopBack *loopback.Detector
++	loopBack  *loopback.Detector
++	xrayUseIP bool
+ }
+ 
+ type DirectOption struct {
+ 	BasicOption
+-	Name string `proxy:"name"`
++	Name      string `proxy:"name"`
++	XrayUseIP bool   `proxy:"xray-use-ip,omitempty"`
+ }
+ 
+ // DialContext implements C.ProxyAdapter
+@@ -29,7 +32,15 @@ func (d *Direct) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn,
+ 	}
+ 	opts := d.DialOptions()
+ 	opts = append(opts, dialer.WithResolver(resolver.DirectHostResolver))
+-	c, err := dialer.DialContext(ctx, "tcp", metadata.RemoteAddress(), opts...)
++	address := metadata.RemoteAddress()
++	if d.xrayUseIP && metadata.Host != "" {
++		ip, err := d.xrayDestination(ctx, metadata.Host)
++		if err != nil {
++			return nil, err
++		}
++		address = netip.AddrPortFrom(ip, metadata.DstPort).String()
++	}
++	c, err := dialer.DialContext(ctx, "tcp", address, opts...)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -67,6 +78,14 @@ func (d *Direct) ListenPacketContext(ctx context.Context, metadata *C.Metadata)
+ }
+ 
+ func (d *Direct) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
++	if d.xrayUseIP && metadata.Host != "" {
++		ip, err := d.xrayDestination(ctx, metadata.Host)
++		if err != nil {
++			return err
++		}
++		metadata.DstIP = ip
++		return nil
++	}
+ 	if (!metadata.Resolved() || resolver.DirectHostResolver != resolver.CurrentDefaultResolver()) && metadata.Host != "" {
+ 		ip, err := resolveIPWithResolver(ctx, metadata.Host, d.prefer, resolver.DirectHostResolver)
+ 		if err != nil {
+@@ -77,6 +96,44 @@ func (d *Direct) ResolveUDP(ctx context.Context, metadata *C.Metadata) error {
+ 	return nil
+ }
+ 
++// Only an explicit freedom UseIP outbound performs this two-stage lookup.
++// Do not use the global net.DefaultResolver (disabled by main) or the
++// generic system client with its built-in public fallback servers.
++func (d *Direct) xrayDestination(ctx context.Context, host string) (netip.Addr, error) {
++	if ip, err := netip.ParseAddr(host); err == nil {
++		return ip.Unmap(), nil
++	}
++	return xrayUseIP(ctx, host, d.prefer, resolver.CurrentDefaultResolver(), new(net.Resolver).LookupNetIP)
++}
++
++func xrayUseIP(ctx context.Context, host string, prefer C.DNSPrefer, primary resolver.Resolver, system func(context.Context, string, string) ([]netip.Addr, error)) (netip.Addr, error) {
++	if ctx.Err() != nil {
++		return netip.Addr{}, ctx.Err()
++	}
++	if primary != nil && primary.Invalid() {
++		if ip, err := resolveIPWithResolver(ctx, host, prefer, primary); err == nil && ip.IsValid() {
++			return ip, nil
++		}
++		if ctx.Err() != nil {
++			return netip.Addr{}, ctx.Err()
++		}
++	}
++	network := "ip"
++	if prefer == C.IPv6Only {
++		network = "ip6"
++	} else if prefer == C.IPv4Only || resolver.DisableIPv6 {
++		network = "ip4"
++	}
++	ips, err := system(ctx, network, host)
++	if err != nil {
++		return netip.Addr{}, err
++	}
++	if len(ips) == 0 {
++		return netip.Addr{}, resolver.ErrIPNotFound
++	}
++	return ips[0].Unmap(), nil
++}
++
+ func (d *Direct) IsL3Protocol(metadata *C.Metadata) bool {
+ 	return true // tell DNSDialer don't send domain to DialContext, avoid lookback to DefaultResolver
+ }
+@@ -94,7 +151,8 @@ func NewDirectWithOption(option DirectOption) *Direct {
+ 			RoutingMark:  option.RoutingMark,
+ 			Prefer:       option.IPVersion,
+ 		}),
+-		loopBack: loopback.NewDetector(),
++		xrayUseIP: option.XrayUseIP,
++		loopBack:  loopback.NewDetector(),
+ 	}
+ }
+ 
+diff --git a/adapter/outbound/xray_use_ip_test.go b/adapter/outbound/xray_use_ip_test.go
+new file mode 100644
+index 0000000..ca5669f
+--- /dev/null
++++ b/adapter/outbound/xray_use_ip_test.go
+@@ -0,0 +1,74 @@
++package outbound
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/component/resolver"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type useIPResolver struct {
++	resolver.Resolver
++	lookup func(context.Context, string) ([]netip.Addr, error)
++}
++
++func (u useIPResolver) Invalid() bool { return true }
++func (u useIPResolver) LookupIP(c context.Context, h string) ([]netip.Addr, error) {
++	return u.lookup(c, h)
++}
++func (u useIPResolver) LookupIPv4(c context.Context, h string) ([]netip.Addr, error) {
++	return u.lookup(c, h)
++}
++
++func TestFreedomUseIP(t *testing.T) {
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	var calls string
++	failure := false
++	primary := useIPResolver{lookup: func(c context.Context, h string) ([]netip.Addr, error) {
++		calls += "P"
++		if failure {
++			return nil, resolver.ErrIPNotFound
++		}
++		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
++	}}
++	fallback := func(c context.Context, n, h string) ([]netip.Addr, error) {
++		calls += "S"
++		if n != "ip4" || h != "edge.invalid" {
++			t.Fatal(n, h)
++		}
++		return []netip.Addr{netip.MustParseAddr("192.0.2.2")}, nil
++	}
++	old := resolver.CurrentDefaultResolver()
++	resolver.SetDefaultResolver(primary)
++	defer resolver.SetDefaultResolver(old)
++	d := NewDirectWithOption(DirectOption{Name: "explicit", XrayUseIP: true})
++	server, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer server.Close()
++	meta := &C.Metadata{Host: "edge.invalid", DstPort: uint16(server.Addr().(*net.TCPAddr).Port)}
++	conn, err := d.DialContext(ctx, meta)
++	if err != nil {
++		t.Fatal(err)
++	}
++	conn.Close()
++	if err = d.ResolveUDP(ctx, meta); err != nil || meta.DstIP.String() != "127.0.0.1" || calls != "PP" {
++		t.Fatal(err, meta.DstIP, calls)
++	}
++	failure = true
++	ip, err := xrayUseIP(ctx, meta.Host, C.IPv4Only, primary, fallback)
++	if err != nil || ip.String() != "192.0.2.2" || calls != "PPPS" {
++		t.Fatal(err, ip, calls)
++	}
++	cancel()
++	if _, err = xrayUseIP(ctx, meta.Host, C.IPv4Only, primary, fallback); !errors.Is(err, context.Canceled) || calls != "PPPS" {
++		t.Fatal(err, calls)
++	}
++}
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index 846069c..fb2d2fa 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -8,6 +8,7 @@ import (
+ const (
+ 	// Linux also implements the same local transport for standalone clients/tests.
+ 	SupportsAndroidUIDSocket        = runtime.GOOS == "android" || runtime.GOOS == "linux"
++	CapabilityXrayUseIP             = "mihomet.direct.xray-use-ip"
+ 	CapabilityXrayDNSOrder          = "mihomet.dns.xray-order"
+ 	CapabilityXrayRoutingIPs        = "mihomet.routing.xray-ips"
+ 	CapabilityXrayKeepAlive         = "mihomet.tcp.xray-keep-alive"
+@@ -46,6 +47,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityXrayBitTorrent, 1},
+ 		{CapabilityRealitySpiderPath, 1},
+ 		{CapabilityXrayMux, 1},
++		{CapabilityXrayUseIP, 1},
+ 		{CapabilityXrayDNSOrder, 1},
+ 		{CapabilityXrayRoutingIPs, 1},
+ 		{CapabilityXrayKeepAlive, 1},
