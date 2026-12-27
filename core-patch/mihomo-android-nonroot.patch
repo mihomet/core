@@ -29057,3 +29057,191 @@ index e15146d..fea7b74 100644
 +		})
 +	}
 +}
+diff --git a/config/config.go b/config/config.go
+index 2d1147e..e5f795f 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -1241,7 +1241,16 @@ func parseRules(rulesConfig []string, proxies map[string]C.Proxy, ruleProviders
+ 			}
+ 		}
+ 
+-		parsed, parseErr := R.ParseRule(tp, payload, target, params, subRules)
++		var parsed C.Rule
++		var parseErr error
++		if tp == "XRAY-SCOPE" {
++			if format != "rules" || target != "REJECT" || len(params) != 0 {
++				return nil, fmt.Errorf("invalid Xray scope dispatch")
++			}
++			parsed, parseErr = newScopeRule(payload, proxies, subRules)
++		} else {
++			parsed, parseErr = R.ParseRule(tp, payload, target, params, subRules)
++		}
+ 		if parseErr != nil {
+ 			return nil, fmt.Errorf("%s[%d] [%s] error: %s", format, idx, line, parseErr.Error())
+ 		}
+diff --git a/config/xray_scope.go b/config/xray_scope.go
+new file mode 100644
+index 0000000..bf9745f
+--- /dev/null
++++ b/config/xray_scope.go
+@@ -0,0 +1,63 @@
++package config
++
++import (
++	"fmt"
++	"github.com/metacubex/mihomo/adapter/outboundgroup"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++// One dispatch per flow. Bind to the parsed selector, not to the global
++// proxy registry, so a reload cannot read the next generation's selection.
++type scopeRule struct {
++	selector *outboundgroup.Selector
++	branches map[string][]C.Rule
++	proxies  map[string]C.Proxy
++}
++
++func (s *scopeRule) RuleType() C.RuleType    { return C.XrayScope }
++func (s *scopeRule) Adapter() string         { return "REJECT" }
++func (s *scopeRule) Payload() string         { return s.selector.Name() }
++func (s *scopeRule) ProviderNames() []string { return nil }
++func (s *scopeRule) Match(m *C.Metadata, h C.RuleMatchHelper) (bool, string) {
++	branch, ok := s.branches[s.selector.Now()]
++	if !ok {
++		return false, ""
++	}
++	for _, r := range branch {
++		if yes, target := r.Match(m, h); yes {
++			p := s.proxies[target]
++			if p == nil || (m.NetWork == C.UDP && !p.SupportUDP()) {
++				return true, "REJECT"
++			}
++			return true, target
++		}
++	}
++	return true, "REJECT"
++}
++
++func newScopeRule(group string, proxies map[string]C.Proxy, branches map[string][]C.Rule) (C.Rule, error) {
++	p := proxies[group]
++	if p == nil || group == "GLOBAL" || len(branches) == 0 || len(branches) > 256 {
++		return nil, fmt.Errorf("invalid Xray scope selector")
++	}
++	selector, ok := p.Adapter().(*outboundgroup.Selector)
++	if !ok {
++		return nil, fmt.Errorf("Xray scopes require a select group")
++	}
++	members := map[string]bool{}
++	for _, member := range selector.GetProxies(false) {
++		members[member.Name()] = true
++	}
++	for name, branch := range branches {
++		if !members[name] || len(branch) == 0 || branch[len(branch)-1].RuleType() != C.MATCH || branch[len(branch)-1].Adapter() != name {
++			return nil, fmt.Errorf("Xray scope must end in its own selected member")
++		}
++		for _, rule := range branch {
++			dest := proxies[rule.Adapter()]
++			if dest == nil || rule.RuleType() == C.SubRules || dest.Type() == C.Pass || dest.Type() == C.Rematch || rule.Adapter() == group {
++				return nil, fmt.Errorf("invalid Xray scope destination")
++			}
++		}
++	}
++	return &scopeRule{selector, branches, proxies}, nil
++}
+diff --git a/config/xray_scope_test.go b/config/xray_scope_test.go
+new file mode 100644
+index 0000000..300c891
+--- /dev/null
++++ b/config/xray_scope_test.go
+@@ -0,0 +1,51 @@
++package config_test
++
++import (
++	"github.com/metacubex/mihomo/config"
++	C "github.com/metacubex/mihomo/constant"
++	"strings"
++	"testing"
++)
++
++const scopeSource = `
++proxies:
++  - {name: east, type: direct}
++  - {name: west, type: direct}
++proxy-groups:
++  - {name: choice, type: select, proxies: [DIRECT, east, west]}
++sub-rules:
++  east: ['DOMAIN,shared.test,REJECT', 'MATCH,east']
++  west: ['DOMAIN,shared.test,DIRECT', 'MATCH,west']
++rules: ['XRAY-SCOPE,choice,REJECT', 'MATCH,DIRECT']
++`
++
++func TestXrayScopeSelection(t *testing.T) {
++	c, e := config.Parse([]byte(scopeSource))
++	if e != nil {
++		t.Fatal(e)
++	}
++	defer closeCapabilitiesConfig(c)
++	sel := c.Proxies["choice"].Adapter().(interface{ Set(string) error })
++	for _, pair := range [][2]string{{"east", "REJECT"}, {"west", "DIRECT"}, {"DIRECT", ""}, {"east", "REJECT"}} {
++		if err := sel.Set(pair[0]); err != nil {
++			t.Fatal(err)
++		}
++		for host, want := range map[string]string{"shared.test": pair[1], "other.test": pair[0]} {
++			if pair[0] == "DIRECT" {
++				want = ""
++			}
++			hit, target := c.Rules[0].Match(&C.Metadata{Host: host}, C.RuleMatchHelper{})
++			if hit != (want != "") || target != want {
++				t.Fatalf("%v %s got %t %s", pair, host, hit, target)
++			}
++		}
++	}
++}
++func TestXrayScopeRejectInvalid(t *testing.T) {
++	for _, pair := range [][2]string{{"MATCH,east", "MATCH,west"}, {"choice,REJECT", "DIRECT,REJECT"}, {"choice,REJECT", "choice,DIRECT"}, {"east: [", "absent: ["}, {"MATCH,east", "XRAY-SCOPE,choice,REJECT"}} {
++		if c, e := config.Parse([]byte(strings.Replace(scopeSource, pair[0], pair[1], 1))); e == nil {
++			closeCapabilitiesConfig(c)
++			t.Fatal(pair)
++		}
++	}
++}
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index fb2d2fa..ab3c4b6 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -10,6 +10,7 @@ const (
+ 	SupportsAndroidUIDSocket        = runtime.GOOS == "android" || runtime.GOOS == "linux"
+ 	CapabilityXrayUseIP             = "mihomet.direct.xray-use-ip"
+ 	CapabilityXrayDNSOrder          = "mihomet.dns.xray-order"
++	CapabilityXrayRoutingScopes     = "mihomet.routing.xray-scopes"
+ 	CapabilityXrayRoutingIPs        = "mihomet.routing.xray-ips"
+ 	CapabilityXrayKeepAlive         = "mihomet.tcp.xray-keep-alive"
+ 	CapabilityXrayFragment          = "mihomet.tls.xray-fragment"
+@@ -49,6 +50,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityXrayMux, 1},
+ 		{CapabilityXrayUseIP, 1},
+ 		{CapabilityXrayDNSOrder, 1},
++		{CapabilityXrayRoutingScopes, 1},
+ 		{CapabilityXrayRoutingIPs, 1},
+ 		{CapabilityXrayKeepAlive, 1},
+ 		{CapabilityXrayFragment, 1},
+diff --git a/constant/rule.go b/constant/rule.go
+index 06719b6..6ae252a 100644
+--- a/constant/rule.go
++++ b/constant/rule.go
+@@ -44,12 +44,15 @@ const (
+ 	OR
+ 	NOT
+ 	XrayProtocol
++	XrayScope
+ )
+ 
+ type RuleType int
+ 
+ func (rt RuleType) String() string {
+ 	switch rt {
++	case XrayScope:
++		return "XrayScope"
+ 	case XrayProtocol:
+ 		return "XrayProtocol"
+ 	case Domain:
