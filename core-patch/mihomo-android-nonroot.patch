@@ -28977,3 +28977,83 @@ index 0000000..f83adbc
 +	return []dnsClient{platformAddressClient{lookup: new(net.Resolver).LookupNetIP}}, nil
 +}
 +func (c *systemClient) ResetConnection() {}
+diff --git a/config/config.go b/config/config.go
+index 85ea651..2d1147e 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -1578,7 +1578,7 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS,
+ 
+ 	if idx := cfg.XrayDefaultIndex; idx != nil {
+ 		policies := dnsCfg.NameServerPolicy
+-		if len(dnsCfg.NameServer) != 1 || len(dnsCfg.Fallback) != 0 || len(policies) < 1 || len(policies) > 31 || *idx < 0 || *idx > len(policies) {
++		if len(dnsCfg.NameServer) == 0 || len(dnsCfg.Fallback) != 0 || len(policies) < 1 || len(policies)+len(dnsCfg.NameServer) > 32 || *idx < 0 || *idx > len(policies) {
+ 			return nil, fmt.Errorf("invalid Xray DNS server order")
+ 		}
+ 		for _, p := range policies {
+diff --git a/dns/xray_order.go b/dns/xray_order.go
+index 2d19bb5..43bad1d 100644
+--- a/dns/xray_order.go
++++ b/dns/xray_order.go
+@@ -10,23 +10,21 @@ import (
+ )
+ 
+ // Xray queries matching servers first, then all unused servers in source
+-// order. The unqualified server keeps its original position in that suffix.
++// order. Unqualified servers keep their original consecutive positions.
+ func (r *Resolver) xrayExchange(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+ 	domain := strings.ToLower(msgToDomain(m))
+ 	var preferred, rest []dnsClient
+-	if len(r.main) != 1 || *r.xrayDefaultIndex < 0 || *r.xrayDefaultIndex > len(r.policy) {
++	if len(r.main) == 0 || *r.xrayDefaultIndex < 0 || *r.xrayDefaultIndex > len(r.policy) {
+ 		return nil, errors.New("invalid Xray DNS default")
+ 	}
+ 	for i := 0; i <= len(r.policy); i++ {
+ 		if i == *r.xrayDefaultIndex {
+-			rest = append(rest, r.main[0])
+-			continue
++			rest = append(rest, r.main...)
+ 		}
+-		j := i
+-		if i > *r.xrayDefaultIndex {
+-			j--
++		if i == len(r.policy) {
++			break
+ 		}
+-		p, ok := r.policy[j].(domainMatcherPolicy)
++		p, ok := r.policy[i].(domainMatcherPolicy)
+ 		if !ok || len(p.dnsClients) != 1 {
+ 			return nil, errors.New("invalid Xray DNS policy")
+ 		}
+diff --git a/dns/xray_order_test.go b/dns/xray_order_test.go
+index e15146d..fea7b74 100644
+--- a/dns/xray_order_test.go
++++ b/dns/xray_order_test.go
+@@ -64,3 +64,28 @@ func TestXrayOrder(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestXrayOrderConsecutiveDefaults(t *testing.T) {
++	for _, tc := range []struct {
++		name, domain, want string
++		index              int
++	}{
++		{"first", "other.test.", "bcad", 0},
++		{"middle", "other.test.", "abcd", 1},
++		{"last", "other.test.", "adbc", 2},
++		{"prefer", "match.test.", "dabc", 1},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var calls string
++			newClient := func(id string) dnsClient { return orderClient{id, &calls, "empty"} }
++			r := Resolver{xrayDefaultIndex: &tc.index, main: []dnsClient{newClient("b"), newClient("c")}, policy: []dnsPolicy{
++				domainMatcherPolicy{orderMatcher("none.test"), []dnsClient{newClient("a")}},
++				domainMatcherPolicy{orderMatcher("match.test"), []dnsClient{newClient("d")}},
++			}}
++			m := new(D.Msg).SetQuestion(tc.domain, D.TypeAAAA)
++			if _, err := r.ipExchange(context.Background(), m); err != nil || calls != tc.want {
++				t.Fatalf("calls=%s err=%v", calls, err)
++			}
++		})
++	}
++}
