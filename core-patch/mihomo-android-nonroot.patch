@@ -27988,3 +27988,262 @@ index 30837b5..fc9199c 100644
  		{CapabilityXrayFragment, 1},
  		{CapabilityRealityMLDSA65, 1},
  		{CapabilityXrayObservatoryFinite, 1},
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index fc9199c..fcac975 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -8,6 +8,7 @@ import (
+ const (
+ 	// Linux also implements the same local transport for standalone clients/tests.
+ 	SupportsAndroidUIDSocket        = runtime.GOOS == "android" || runtime.GOOS == "linux"
++	CapabilityXrayRoutingIPs        = "mihomet.routing.xray-ips"
+ 	CapabilityXrayKeepAlive         = "mihomet.tcp.xray-keep-alive"
+ 	CapabilityXrayFragment          = "mihomet.tls.xray-fragment"
+ 	CapabilityXrayMux               = "mihomet.vless.xray-mux"
+@@ -44,6 +45,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityXrayBitTorrent, 1},
+ 		{CapabilityRealitySpiderPath, 1},
+ 		{CapabilityXrayMux, 1},
++		{CapabilityXrayRoutingIPs, 1},
+ 		{CapabilityXrayKeepAlive, 1},
+ 		{CapabilityXrayFragment, 1},
+ 		{CapabilityRealityMLDSA65, 1},
+diff --git a/constant/rule.go b/constant/rule.go
+index c7d467a..06719b6 100644
+--- a/constant/rule.go
++++ b/constant/rule.go
+@@ -1,6 +1,9 @@
+ package constant
+ 
+-import "time"
++import (
++	"net/netip"
++	"time"
++)
+ 
+ // Rule Type
+ const (
+@@ -165,6 +168,7 @@ type RuleWrapper interface {
+ }
+ 
+ type RuleMatchHelper struct {
++	XrayIPs       func(noResolve bool) []netip.Addr
+ 	ResolveIP     func()
+ 	FindProcess   func()
+ 	FindUID       func() uint32
+diff --git a/rules/common/xray_ip.go b/rules/common/xray_ip.go
+new file mode 100644
+index 0000000..a3f308c
+--- /dev/null
++++ b/rules/common/xray_ip.go
+@@ -0,0 +1,55 @@
++package common
++
++import (
++	"fmt"
++	"net/netip"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++// Negation belongs inside AnyMatch. A mixed answer may match both a
++// region and its inverse, and an empty answer must match neither.
++type xrayIP struct {
++	C.Rule
++	contains           func(netip.Addr) bool
++	noResolve, inverse bool
++}
++
++func NewXrayIP(kind, payload, target string, params []string) (C.Rule, error) {
++	if len(params) > 1 || len(params) == 1 && params[0] != "no-resolve" {
++		return nil, fmt.Errorf("invalid Xray IP predicate parameters")
++	}
++	r := &xrayIP{noResolve: len(params) == 1, inverse: kind == "XRAY-NOT-GEOIP"}
++	switch kind {
++	case "XRAY-GEOIP", "XRAY-NOT-GEOIP":
++		g, err := NewGEOIP(payload, target, false, true)
++		if err != nil {
++			return nil, err
++		}
++		r.Rule = g
++		r.contains = g.MatchIp
++	case "XRAY-IP-CIDR", "XRAY-IP-CIDR6":
++		c, err := NewIPCIDR(payload, target, WithIPCIDRNoResolve(true))
++		if err != nil || c.ipnet.Addr().Is6() != (kind == "XRAY-IP-CIDR6") {
++			return nil, fmt.Errorf("invalid Xray destination prefix")
++		}
++		r.Rule = c
++		r.contains = c.ipnet.Contains
++	default:
++		return nil, fmt.Errorf("invalid Xray IP predicate")
++	}
++	return r, nil
++}
++
++func (r *xrayIP) Match(m *C.Metadata, h C.RuleMatchHelper) (bool, string) {
++	ips := []netip.Addr{m.DstIP}
++	if h.XrayIPs != nil {
++		ips = h.XrayIPs(r.noResolve)
++	}
++	for _, ip := range ips {
++		if ip.IsValid() && r.contains(ip.Unmap().WithZone("")) != r.inverse {
++			return true, r.Adapter()
++		}
++	}
++	return false, ""
++}
+diff --git a/rules/parser.go b/rules/parser.go
+index bd5c729..b265bcd 100644
+--- a/rules/parser.go
++++ b/rules/parser.go
+@@ -27,6 +27,8 @@ func ParseRule(tp, payload, target string, params []string, subRules map[string]
+ 		parsed, parseErr = RC.NewDomainWildcard(payload, target)
+ 	case "GEOSITE":
+ 		parsed, parseErr = RC.NewGEOSITE(payload, target)
++	case "XRAY-IP-CIDR", "XRAY-IP-CIDR6", "XRAY-GEOIP", "XRAY-NOT-GEOIP":
++		return RC.NewXrayIP(tp, payload, target, params)
+ 	case "GEOIP":
+ 		isSrc, noResolve := RC.ParseParams(params)
+ 		parsed, parseErr = RC.NewGEOIP(payload, target, isSrc, noResolve)
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index 20c8729..b6cd585 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -384,12 +384,14 @@ func resolveFlow(metadata *C.Metadata, originalDst netip.AddrPort) (proxy C.Prox
+ 		nativeOwner          = runtime.GOOS == "android" && (metadata.Type == C.TUN || metadata.Type == C.TPROXY || metadata.Type == C.REDIR)
+ 	)
+ 
++	routeIPs := xrayRouteIPs(metadata.Host, metadata.DstIP, resolver.LookupIP)
+ 	if node, ok := resolver.DefaultHosts.Search(metadata.Host, false); ok {
+ 		metadata.DstIP, _ = node.RandIP()
+ 		resolved = true
+ 	}
+ 
+ 	helper := C.RuleMatchHelper{
++		XrayIPs: routeIPs,
+ 		ResolveIP: func() {
+ 			if !resolved && metadata.Host != "" && !metadata.Resolved() {
+ 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+diff --git a/tunnel/xray_route_ips.go b/tunnel/xray_route_ips.go
+new file mode 100644
+index 0000000..c4f912b
+--- /dev/null
++++ b/tunnel/xray_route_ips.go
+@@ -0,0 +1,35 @@
++package tunnel
++
++import (
++	"context"
++	"net/netip"
++
++	"github.com/metacubex/mihomo/component/resolver"
++)
++
++// Cache one answer (including errors) per routing decision. A rule must
++// never overwrite the destination used later by the outbound dialer.
++func xrayRouteIPs(host string, original netip.Addr, lookup func(context.Context, string) ([]netip.Addr, error)) func(bool) []netip.Addr {
++	var fallback, cached []netip.Addr
++	var tried bool
++	if original.IsValid() {
++		fallback = []netip.Addr{original}
++	}
++	return func(noResolve bool) []netip.Addr {
++		if noResolve || host == "" {
++			return fallback
++		}
++		if !tried {
++			tried = true
++			ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
++			defer cancel()
++			ips, err := lookup(ctx, host)
++			if err != nil {
++				cached = fallback
++			} else {
++				cached = ips
++			}
++		}
++		return cached
++	}
++}
+diff --git a/tunnel/xray_route_ips_test.go b/tunnel/xray_route_ips_test.go
+new file mode 100644
+index 0000000..f109ed6
+--- /dev/null
++++ b/tunnel/xray_route_ips_test.go
+@@ -0,0 +1,76 @@
++package tunnel
++
++import (
++	"context"
++	"errors"
++	"net/netip"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++	R "github.com/metacubex/mihomo/rules"
++)
++
++func TestXrayRouteIPs(t *testing.T) {
++	private := netip.MustParseAddr("10.2.3.4")
++	public := netip.MustParseAddr("192.0.2.15")
++	v6 := netip.MustParseAddr("2001:db8::2")
++	for _, ips := range [][]netip.Addr{{private, public, v6}, {v6, public, private}} {
++		calls := 0
++		m := &C.Metadata{Host: "node.invalid", DstIP: private, DstGeoIP: []string{"test"}}
++		h := C.RuleMatchHelper{XrayIPs: xrayRouteIPs(m.Host, netip.Addr{}, func(ctx context.Context, host string) ([]netip.Addr, error) {
++			calls++
++			if _, ok := ctx.Deadline(); !ok || host != m.Host {
++				t.Fatal("unbounded or wrong lookup")
++			}
++			return ips, nil
++		})}
++		check := func(kind, payload string, want bool, params ...string) {
++			t.Helper()
++			r, err := R.ParseRule(kind, payload, "DIRECT", params, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if got, target := r.Match(m, h); got != want || got && target != "DIRECT" {
++				t.Fatalf("%s %s got %t %s", kind, payload, got, target)
++			}
++		}
++		check("XRAY-IP-CIDR", "10.0.0.0/8", false, "no-resolve")
++		check("XRAY-NOT-GEOIP", "lan", false, "no-resolve")
++		if calls != 0 {
++			t.Fatal("premature DNS")
++		}
++		check("XRAY-IP-CIDR", "192.0.2.0/24", true)
++		check("XRAY-IP-CIDR6", "2001:db8::/32", true)
++		check("XRAY-GEOIP", "lan", true)
++		check("XRAY-NOT-GEOIP", "lan", true)
++		check("AND", "((XRAY-IP-CIDR,192.0.2.0/24),(XRAY-GEOIP,lan))", true)
++		check("XRAY-IP-CIDR", "203.0.113.0/24", false)
++		check("IP-CIDR", "192.0.2.0/24", false)
++		if calls != 1 || m.DstIP != private || len(m.DstGeoIP) != 1 || m.DstGeoIP[0] != "test" {
++			t.Fatal("cache or metadata isolation")
++		}
++	}
++	for _, args := range [][]string{{"XRAY-IP-CIDR", "::/0"}, {"XRAY-IP-CIDR6", "0.0.0.0/0"}, {"XRAY-GEOIP", "lan", "src"}, {"XRAY-IP-CIDR", "0.0.0.0/0", "no-resolve", "no-resolve"}} {
++		if _, err := R.ParseRule(args[0], args[1], "DIRECT", args[2:], nil); err == nil {
++			t.Fatal("accepted invalid predicate")
++		}
++	}
++}
++
++func TestXrayRouteIPsFailure(t *testing.T) {
++	src := netip.MustParseAddr("192.0.2.1")
++	calls := 0
++	lookup := func(context.Context, string) ([]netip.Addr, error) { calls++; return nil, errors.New("timeout") }
++	literal := xrayRouteIPs("", src, lookup)
++	if literal(false)[0] != src || calls != 0 {
++		t.Fatal("literal lookup")
++	}
++	fail := xrayRouteIPs("node.invalid", src, lookup)
++	if fail(false)[0] != src || fail(false)[0] != src || calls != 1 {
++		t.Fatal("fallback or retry")
++	}
++	empty := xrayRouteIPs("empty.invalid", src, func(context.Context, string) ([]netip.Addr, error) { return nil, nil })
++	if len(empty(false))+len(empty(false)) != 0 {
++		t.Fatal("empty answer matched")
++	}
++}
