@@ -28363,3 +28363,273 @@ index e8623b5..f9d6836 100644
  	delay, err := proxy.URLTest(ctx, url, expectedStatus)
  	if ctx.Err() != nil {
  		render.Status(r, http.StatusGatewayTimeout)
+diff --git a/config/config.go b/config/config.go
+index 3eec42b..85ea651 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -159,6 +159,7 @@ type DNS struct {
+ 	FallbackIPFilter      []C.IpMatcher
+ 	FallbackDomainFilter  []C.DomainMatcher
+ 	FallbackLazyQuery     bool
++	XrayDefaultIndex      *int
+ 	Listen                string
+ 	ListenRoutingMark     int
+ 	EnhancedMode          C.DNSMode
+@@ -233,6 +234,7 @@ type RawDNS struct {
+ 	NameServer                   []string                            `yaml:"nameserver" json:"nameserver"`
+ 	Fallback                     []string                            `yaml:"fallback" json:"fallback"`
+ 	FallbackFilter               RawFallbackFilter                   `yaml:"fallback-filter" json:"fallback-filter"`
++	XrayDefaultIndex             *int                                `yaml:"xray-default-index" json:"xray-default-index"`
+ 	FallbackLazyQuery            bool                                `yaml:"fallback-lazy-query" json:"fallback-lazy-query"`
+ 	Listen                       string                              `yaml:"listen" json:"listen"`
+ 	ListenRoutingMark            int                                 `yaml:"listen-routing-mark" json:"listen-routing-mark"`
+@@ -1574,6 +1576,18 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS,
+ 		return nil, err
+ 	}
+ 
++	if idx := cfg.XrayDefaultIndex; idx != nil {
++		policies := dnsCfg.NameServerPolicy
++		if len(dnsCfg.NameServer) != 1 || len(dnsCfg.Fallback) != 0 || len(policies) < 1 || len(policies) > 31 || *idx < 0 || *idx > len(policies) {
++			return nil, fmt.Errorf("invalid Xray DNS server order")
++		}
++		for _, p := range policies {
++			if p.Matcher == nil || len(p.NameServers) != 1 {
++				return nil, fmt.Errorf("Xray DNS requires one upstream per domain matcher")
++			}
++		}
++		dnsCfg.XrayDefaultIndex = idx
++	}
+ 	if dnsCfg.ProxyServerNameserver, err = parseNameServer(cfg.ProxyServerNameserver, false, cfg.PreferH3); err != nil {
+ 		return nil, err
+ 	}
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index fcac975..846069c 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -8,6 +8,7 @@ import (
+ const (
+ 	// Linux also implements the same local transport for standalone clients/tests.
+ 	SupportsAndroidUIDSocket        = runtime.GOOS == "android" || runtime.GOOS == "linux"
++	CapabilityXrayDNSOrder          = "mihomet.dns.xray-order"
+ 	CapabilityXrayRoutingIPs        = "mihomet.routing.xray-ips"
+ 	CapabilityXrayKeepAlive         = "mihomet.tcp.xray-keep-alive"
+ 	CapabilityXrayFragment          = "mihomet.tls.xray-fragment"
+@@ -45,6 +46,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityXrayBitTorrent, 1},
+ 		{CapabilityRealitySpiderPath, 1},
+ 		{CapabilityXrayMux, 1},
++		{CapabilityXrayDNSOrder, 1},
+ 		{CapabilityXrayRoutingIPs, 1},
+ 		{CapabilityXrayKeepAlive, 1},
+ 		{CapabilityXrayFragment, 1},
+diff --git a/dns/resolver.go b/dns/resolver.go
+index 7805d7d..34dca5a 100644
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -45,6 +45,7 @@ type Resolver struct {
+ 	fallbackDomainFilters []C.DomainMatcher
+ 	fallbackIPFilters     []C.IpMatcher
+ 	fallbackLazyQuery     bool
++	xrayDefaultIndex      *int
+ 	cacheMu               sync.Mutex
+ 	group                 *singleflight.Group[*D.Msg]
+ 	resetting             int // overlapping transport resets, guarded by cacheMu
+@@ -312,6 +313,9 @@ func (r *Resolver) shouldOnlyQueryFallback(m *D.Msg) bool {
+ }
+ 
+ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
++	if r.xrayDefaultIndex != nil && (m.Question[0].Qtype == D.TypeA || m.Question[0].Qtype == D.TypeAAAA) {
++		return r.xrayExchange(ctx, m)
++	}
+ 	if matched := r.matchPolicy(m); len(matched) != 0 {
+ 		res := <-r.asyncExchange(ctx, matched, m)
+ 		return res.Msg, res.Error
+@@ -519,6 +523,7 @@ type Config struct {
+ 	FallbackIPFilter     []C.IpMatcher
+ 	FallbackDomainFilter []C.DomainMatcher
+ 	FallbackLazyQuery    bool
++	XrayDefaultIndex     *int
+ 	Policy               []Policy
+ 	ProxyServerPolicy    []Policy
+ 	CacheAlgorithm       string
+@@ -635,11 +640,12 @@ func NewResolver(config Config) (rs Resolvers) {
+ 	}
+ 
+ 	r := &Resolver{
+-		ipv6:        config.IPv6,
+-		main:        cacheTransform(config.Main),
+-		cache:       config.newCache(),
+-		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
+-		policy:      makePolicy(config.Policy),
++		ipv6:             config.IPv6,
++		main:             cacheTransform(config.Main),
++		cache:            config.newCache(),
++		ipv6Timeout:      time.Duration(config.IPv6Timeout) * time.Millisecond,
++		policy:           makePolicy(config.Policy),
++		xrayDefaultIndex: config.XrayDefaultIndex,
+ 	}
+ 	r.defaultResolver = defaultResolver
+ 	rs.Resolver = r
+diff --git a/dns/xray_order.go b/dns/xray_order.go
+new file mode 100644
+index 0000000..2d19bb5
+--- /dev/null
++++ b/dns/xray_order.go
+@@ -0,0 +1,73 @@
++package dns
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"time"
++
++	D "github.com/miekg/dns"
++)
++
++// Xray queries matching servers first, then all unused servers in source
++// order. The unqualified server keeps its original position in that suffix.
++func (r *Resolver) xrayExchange(ctx context.Context, m *D.Msg) (*D.Msg, error) {
++	domain := strings.ToLower(msgToDomain(m))
++	var preferred, rest []dnsClient
++	if len(r.main) != 1 || *r.xrayDefaultIndex < 0 || *r.xrayDefaultIndex > len(r.policy) {
++		return nil, errors.New("invalid Xray DNS default")
++	}
++	for i := 0; i <= len(r.policy); i++ {
++		if i == *r.xrayDefaultIndex {
++			rest = append(rest, r.main[0])
++			continue
++		}
++		j := i
++		if i > *r.xrayDefaultIndex {
++			j--
++		}
++		p, ok := r.policy[j].(domainMatcherPolicy)
++		if !ok || len(p.dnsClients) != 1 {
++			return nil, errors.New("invalid Xray DNS policy")
++		}
++		if p.matcher.MatchDomain(domain) {
++			preferred = append(preferred, p.dnsClients[0])
++		} else {
++			rest = append(rest, p.dnsClients[0])
++		}
++	}
++	var negative *D.Msg
++	last := errors.New("no usable Xray DNS response")
++	for _, client := range append(preferred, rest...) {
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++		attempt, cancel := context.WithTimeout(ctx, 4*time.Second)
++		reply, err := client.ExchangeContext(attempt, m.Copy())
++		cancel()
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++		if err != nil {
++			last = err
++			continue
++		}
++		if reply == nil || reply.Truncated {
++			continue
++		}
++		if reply.Rcode == D.RcodeSuccess {
++			for _, rr := range reply.Answer {
++				if rr.Header().Rrtype == m.Question[0].Qtype {
++					return reply, nil
++				}
++			}
++			negative = reply
++		} else if reply.Rcode == D.RcodeNameError {
++			negative = reply
++		}
++	}
++	if negative != nil {
++		return negative, nil
++	}
++	return nil, last
++}
+diff --git a/dns/xray_order_test.go b/dns/xray_order_test.go
+new file mode 100644
+index 0000000..e15146d
+--- /dev/null
++++ b/dns/xray_order_test.go
+@@ -0,0 +1,66 @@
++package dns
++
++import (
++	"context"
++	"errors"
++	D "github.com/miekg/dns"
++	"net"
++	"testing"
++)
++
++type orderMatcher string
++
++func (d orderMatcher) MatchDomain(s string) bool { return string(d) == s }
++
++type orderClient struct {
++	id     string
++	calls  *string
++	result string
++}
++
++func (c orderClient) Address() string  { return c.id }
++func (c orderClient) ResetConnection() {}
++func (c orderClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
++	*c.calls += c.id
++	out := new(D.Msg).SetReply(m)
++	switch c.result {
++	case "error":
++		return nil, errors.New("upstream unavailable")
++	case "nx":
++		out.Rcode = D.RcodeNameError
++	case "ip":
++		out.Answer = []D.RR{&D.A{Hdr: D.RR_Header{Name: m.Question[0].Name, Rrtype: D.TypeA, Class: D.ClassINET}, A: net.IPv4(192, 0, 2, 4)}}
++	}
++	return out, nil
++}
++func TestXrayOrder(t *testing.T) {
++	for _, test := range []struct {
++		name, domain, answer, want string
++		index                      int
++	}{
++		{"overlap", "MATCH.test.", "ip", "ac", 1},
++		{"no match", "none.test.", "ip", "abdc", 1},
++		{"default first", "none.test.", "ip", "badc", 0},
++		{"default last", "match.test.", "empty", "acdb", 3},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			var calls string
++			client := func(id, res string) []dnsClient { return []dnsClient{orderClient{id, &calls, res}} }
++			r := Resolver{xrayDefaultIndex: &test.index, main: client("b", "nx"), policy: []dnsPolicy{
++				domainMatcherPolicy{orderMatcher("match.test"), client("a", "error")},
++				domainMatcherPolicy{orderMatcher("other.test"), client("d", "empty")},
++				domainMatcherPolicy{orderMatcher("match.test"), client("c", test.answer)},
++			}}
++			m := new(D.Msg).SetQuestion(test.domain, D.TypeA)
++			result, err := r.ipExchange(context.Background(), m)
++			if err != nil || result == nil || calls != test.want || (len(result.Answer) > 0) != (test.answer == "ip") {
++				t.Fatalf("calls=%s reply=%v err=%v", calls, result, err)
++			}
++			ctx, cancel := context.WithCancel(context.Background())
++			cancel()
++			if _, err := r.ipExchange(ctx, m); !errors.Is(err, context.Canceled) || calls != test.want {
++				t.Fatal("cancelled lookup sent a request")
++			}
++		})
++	}
++}
+diff --git a/hub/executor/executor.go b/hub/executor/executor.go
+index a4f5e7c..6360d5e 100644
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -255,6 +255,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
+ 		FallbackIPFilter:     c.FallbackIPFilter,
+ 		FallbackDomainFilter: c.FallbackDomainFilter,
+ 		FallbackLazyQuery:    c.FallbackLazyQuery,
++		XrayDefaultIndex:     c.XrayDefaultIndex,
+ 		Default:              c.DefaultNameserver,
+ 		Policy:               c.NameServerPolicy,
+ 		ProxyServer:          c.ProxyServerNameserver,
