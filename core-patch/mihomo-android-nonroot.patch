@@ -27319,3 +27319,421 @@ index 0000000..b1424fb
 +	s.sendEnd()
 +	return nil
 +}
+diff --git a/adapter/outbound/trojan.go b/adapter/outbound/trojan.go
+index fae5281..cc0e538 100644
+--- a/adapter/outbound/trojan.go
++++ b/adapter/outbound/trojan.go
+@@ -20,12 +20,14 @@ import (
+ 	"github.com/metacubex/mihomo/transport/shadowtls"
+ 	"github.com/metacubex/mihomo/transport/trojan"
+ 	"github.com/metacubex/mihomo/transport/vmess"
++	"github.com/metacubex/mihomo/transport/xrayfragment"
+ 
+ 	"github.com/metacubex/http"
+ 	"github.com/metacubex/tls"
+ )
+ 
+ type Trojan struct {
++	fragment *xrayfragment.Settings
+ 	*Base
+ 	option      *TrojanOption
+ 	hexPassword [trojan.KeyLength]byte
+@@ -43,6 +45,7 @@ type Trojan struct {
+ }
+ 
+ type TrojanOption struct {
++	XrayFragment string `proxy:"xray-fragment,omitempty"`
+ 	BasicOption
+ 	Name              string           `proxy:"name"`
+ 	Server            string           `proxy:"server"`
+@@ -76,6 +79,9 @@ type TrojanSSOption struct {
+ }
+ 
+ func (t *Trojan) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (_ net.Conn, err error) {
++	if t.option.Network != "grpc" {
++		c = t.fragment.Wrap(ctx, c)
++	}
+ 	switch t.option.Network {
+ 	case "ws":
+ 		host, port, _ := net.SplitHostPort(t.addr)
+@@ -306,6 +312,10 @@ func NewTrojan(option TrojanOption) (*Trojan, error) {
+ 	t.dialer = option.NewDialer(t.DialOptions())
+ 
+ 	var err error
++	t.fragment, err = xrayfragment.Parse(option.XrayFragment, option.Network, true)
++	if err != nil {
++		return nil, err
++	}
+ 	t.echConfig, err = option.ECHOpts.Parse()
+ 	if err != nil {
+ 		return nil, err
+@@ -367,7 +377,7 @@ func NewTrojan(option TrojanOption) (*Trojan, error) {
+ 			if err != nil {
+ 				return nil, fmt.Errorf("%s connect error: %s", t.addr, err.Error())
+ 			}
+-			return c, nil
++			return t.fragment.Wrap(ctx, c), nil
+ 		}
+ 
+ 		tlsConfig := &vmess.TLSConfig{
+diff --git a/adapter/outbound/vless.go b/adapter/outbound/vless.go
+index 3e123f4..f8def13 100644
+--- a/adapter/outbound/vless.go
++++ b/adapter/outbound/vless.go
+@@ -26,6 +26,7 @@ import (
+ 	"github.com/metacubex/mihomo/transport/vless/encryption"
+ 	"github.com/metacubex/mihomo/transport/vmess"
+ 	"github.com/metacubex/mihomo/transport/xhttp"
++	"github.com/metacubex/mihomo/transport/xrayfragment"
+ 	"github.com/metacubex/mihomo/transport/xraymux"
+ 
+ 	"github.com/metacubex/http"
+@@ -38,6 +39,7 @@ import (
+ )
+ 
+ type Vless struct {
++	fragment       *xrayfragment.Settings
+ 	tcpMux, udpMux *xraymux.Pool
+ 	reject443      bool
+ 	*Base
+@@ -59,7 +61,8 @@ type Vless struct {
+ }
+ 
+ type VlessOption struct {
+-	XrayMux string `proxy:"xray-mux,omitempty"`
++	XrayFragment string `proxy:"xray-fragment,omitempty"`
++	XrayMux      string `proxy:"xray-mux,omitempty"`
+ 	BasicOption
+ 	Name              string            `proxy:"name"`
+ 	Server            string            `proxy:"server"`
+@@ -175,6 +178,9 @@ func (v *Vless) dialMux(ctx context.Context) (net.Conn, error) {
+ }
+ 
+ func (v *Vless) openStream(ctx context.Context, c net.Conn, metadata *C.Metadata, mux bool) (_ net.Conn, err error) {
++	if v.option.Network != "grpc" {
++		c = v.fragment.Wrap(ctx, c)
++	}
+ 	switch v.option.Network {
+ 	case "ws":
+ 		host, port, _ := net.SplitHostPort(v.addr)
+@@ -571,6 +577,10 @@ func NewVless(option VlessOption) (*Vless, error) {
+ 	}
+ 	v.dialer = option.NewDialer(v.DialOptions())
+ 
++	v.fragment, err = xrayfragment.Parse(option.XrayFragment, option.Network, option.TLS)
++	if err != nil {
++		return nil, err
++	}
+ 	v.encryption, err = encryption.NewClient(option.Encryption)
+ 	if err != nil {
+ 		return nil, err
+@@ -635,7 +645,7 @@ func NewVless(option VlessOption) (*Vless, error) {
+ 			if err != nil {
+ 				return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+ 			}
+-			return c, nil
++			return v.fragment.Wrap(ctx, c), nil
+ 		}
+ 
+ 		gunConfig := &gun.Config{
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index 50eb62a..30837b5 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -8,6 +8,7 @@ import (
+ const (
+ 	// Linux also implements the same local transport for standalone clients/tests.
+ 	SupportsAndroidUIDSocket        = runtime.GOOS == "android" || runtime.GOOS == "linux"
++	CapabilityXrayFragment          = "mihomet.tls.xray-fragment"
+ 	CapabilityXrayMux               = "mihomet.vless.xray-mux"
+ 	CapabilityRealitySpiderPath     = "mihomet.reality.spider-path"
+ 	CapabilityXrayBitTorrent        = "mihomet.routing.xray-bittorrent"
+@@ -42,6 +43,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityXrayBitTorrent, 1},
+ 		{CapabilityRealitySpiderPath, 1},
+ 		{CapabilityXrayMux, 1},
++		{CapabilityXrayFragment, 1},
+ 		{CapabilityRealityMLDSA65, 1},
+ 		{CapabilityXrayObservatoryFinite, 1},
+ 		{CapabilityXrayScopedSubjects, 1},
+diff --git a/transport/xrayfragment/hello.go b/transport/xrayfragment/hello.go
+new file mode 100644
+index 0000000..9f3a996
+--- /dev/null
++++ b/transport/xrayfragment/hello.go
+@@ -0,0 +1,166 @@
++// Package xrayfragment implements the tlshello variant of Xray's TCP final mask.
++// Only TLS record boundaries change. The handshake bytes are preserved exactly.
++package xrayfragment
++
++import (
++	"context"
++	"encoding/binary"
++	"errors"
++	"io"
++	"math/rand/v2"
++	"net"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++)
++
++type interval struct{ lo, hi int }
++type Settings struct {
++	lengths, delays []interval
++	max             interval
++}
++
++var invalid = errors.New("invalid Xray tlshello fragment settings")
++
++func ranges(text string, limit int) ([]interval, error) {
++	items := strings.Split(text, ",")
++	if len(items) > 64 {
++		return nil, invalid
++	}
++	out := make([]interval, len(items))
++	for i, item := range items {
++		first, last, pair := strings.Cut(item, "-")
++		if !pair {
++			last = first
++		}
++		a, e := strconv.Atoi(first)
++		b, f := strconv.Atoi(last)
++		if e != nil || f != nil || a < 0 || b < a || b > limit || strconv.Itoa(a) != first || strconv.Itoa(b) != last {
++			return nil, invalid
++		}
++		out[i] = interval{a, b}
++	}
++	return out, nil
++}
++
++// Parse accepts tlshello:lengths:delays:maxSplit. A zero split limit means unlimited.
++func Parse(text, network string, tls bool) (*Settings, error) {
++	if text == "" {
++		return nil, nil
++	}
++	if !tls || len(text) > 2048 || !(network == "" || network == "tcp" || network == "ws" || network == "grpc") {
++		return nil, invalid
++	}
++	fields := strings.Split(text, ":")
++	if len(fields) != 4 || fields[0] != "tlshello" {
++		return nil, invalid
++	}
++	lengths, err := ranges(fields[1], 65535)
++	if err != nil || lengths[len(lengths)-1].lo == 0 {
++		return nil, invalid
++	}
++	delays, err := ranges(fields[2], 1000)
++	if err != nil {
++		return nil, invalid
++	}
++	splits, err := ranges(fields[3], 65535)
++	if err != nil || len(splits) != 1 {
++		return nil, invalid
++	}
++	return &Settings{lengths, delays, splits[0]}, nil
++}
++
++// Match Xray RandBetween's exclusive upper bound.
++func (v interval) pick() int {
++	if v.hi == v.lo {
++		return v.lo
++	}
++	return v.lo + rand.IntN(v.hi-v.lo)
++}
++
++func (s *Settings) Wrap(ctx context.Context, raw net.Conn) net.Conn {
++	if s == nil {
++		return raw
++	}
++	return &conn{Conn: raw, ctx: ctx, settings: s, done: make(chan struct{})}
++}
++
++type conn struct {
++	net.Conn
++	mu       sync.Mutex
++	ctx      context.Context
++	settings *Settings
++	done     chan struct{}
++	once     sync.Once
++}
++
++func (c *conn) Close() error {
++	c.once.Do(func() { close(c.done) })
++	return c.Conn.Close()
++}
++
++func (c *conn) writeAll(b []byte) error {
++	n, err := c.Conn.Write(b)
++	if err == nil && n != len(b) {
++		return io.ErrShortWrite
++	}
++	return err
++}
++
++func (c *conn) Write(p []byte) (int, error) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	s, ctx := c.settings, c.ctx
++	c.settings, c.ctx = nil, nil
++	if s == nil || len(p) <= 5 || p[0] != 22 {
++		return c.Conn.Write(p)
++	}
++	size := int(binary.BigEndian.Uint16(p[3:5]))
++	if size == 0 || size > len(p)-5 {
++		return c.Conn.Write(p)
++	}
++	body := p[5 : 5+size]
++	limit := s.max.pick()
++	merge := len(s.delays) == 1 && s.delays[0].hi == 0
++	var buf []byte
++	for i := 0; len(body) > 0; i++ {
++		if err := ctx.Err(); err != nil {
++			return 0, err
++		}
++		n := min(len(body), s.lengths[min(i, len(s.lengths)-1)].pick())
++		if limit > 0 && i+1 >= limit {
++			n = len(body)
++		}
++		buf = append(buf, p[:3]...)
++		buf = binary.BigEndian.AppendUint16(buf, uint16(n))
++		buf = append(buf, body[:n]...)
++		body = body[n:]
++		if merge {
++			continue
++		}
++		if err := c.writeAll(buf); err != nil {
++			return 0, err
++		}
++		buf = buf[:0]
++		if ms := s.delays[min(i, len(s.delays)-1)].pick(); ms > 0 {
++			select {
++			case <-ctx.Done():
++				return 0, ctx.Err()
++			case <-c.done:
++				return 0, net.ErrClosed
++			case <-time.After(time.Duration(ms) * time.Millisecond):
++			}
++		}
++	}
++	if merge {
++		if err := c.writeAll(buf); err != nil {
++			return 0, err
++		}
++	}
++	if len(p) > 5+size {
++		n, err := c.Conn.Write(p[5+size:])
++		return n + 5 + size, err
++	}
++	return len(p), nil
++}
+diff --git a/transport/xrayfragment/hello_test.go b/transport/xrayfragment/hello_test.go
+new file mode 100644
+index 0000000..5ee7944
+--- /dev/null
++++ b/transport/xrayfragment/hello_test.go
+@@ -0,0 +1,103 @@
++package xrayfragment
++
++import (
++	"bytes"
++	"context"
++	"crypto/tls"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++)
++
++type recorder struct {
++	net.Conn
++	writes [][]byte
++}
++
++func (r *recorder) Write(p []byte) (int, error) {
++	r.writes = append(r.writes, bytes.Clone(p))
++	if r.Conn != nil {
++		return r.Conn.Write(p)
++	}
++	return len(p), nil
++}
++func TestRecords(t *testing.T) {
++	for _, delay := range []string{"0", "0,0"} {
++		s, e := Parse("tlshello:1,2:"+delay+":3", "ws", true)
++		if e != nil {
++			t.Fatal(e)
++		}
++		r := new(recorder)
++		c := s.Wrap(context.Background(), r)
++		p := []byte{22, 3, 1, 0, 7, 1, 2, 3, 4, 5, 6, 7, 9, 10}
++		for range 2 {
++			if n, e := c.Write(p); n != len(p) || e != nil {
++				t.Fatal(n, e)
++			}
++		}
++		want := []byte{22, 3, 1, 0, 1, 1, 22, 3, 1, 0, 2, 2, 3, 22, 3, 1, 0, 4, 4, 5, 6, 7, 9, 10}
++		count := 3
++		if delay != "0" {
++			count = 5
++		}
++		if len(r.writes) != count || !bytes.Equal(bytes.Join(r.writes, nil), append(want, p...)) {
++			t.Fatal(r.writes)
++		}
++	}
++}
++func TestInvalid(t *testing.T) {
++	for _, v := range []string{"tlshello:0:1:0", "tlshello:10,0:0:0", "tlshello:1:1001:0", "tlshello:3-1:0:0", "tlshello:01:0:0", "tlshello:1:0:1,2", "1-3:1:1:0"} {
++		if _, e := Parse(v, "tcp", true); e == nil {
++			t.Fatal(v)
++		}
++	}
++	for _, n := range []string{"tcp", "xhttp"} {
++		if _, e := Parse("tlshello:5:0:0", n, n != "tcp"); e == nil {
++			t.Fatal(n)
++		}
++	}
++}
++func TestCancel(t *testing.T) {
++	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
++	defer cancel()
++	s, _ := Parse("tlshello:1:1000:0", "grpc", true)
++	r := new(recorder)
++	_, e := s.Wrap(ctx, r).Write([]byte{22, 3, 1, 0, 3, 1, 2, 3})
++	if e != context.DeadlineExceeded || len(r.writes) != 1 {
++		t.Fatal(e, r.writes)
++	}
++}
++func TestHTTPS(t *testing.T) {
++	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok") }))
++	defer server.Close()
++	tr := server.Client().Transport.(*http.Transport).Clone()
++	defer tr.CloseIdleConnections()
++	var rec *recorder
++	tr.DialContext = func(ctx context.Context, n, a string) (net.Conn, error) {
++		raw, e := new(net.Dialer).DialContext(ctx, n, a)
++		if e != nil {
++			return nil, e
++		}
++		rec = &recorder{Conn: raw}
++		s, _ := Parse("tlshello:17:0,0:4", "tcp", true)
++		return s.Wrap(ctx, rec), nil
++	}
++	client := http.Client{Transport: tr, Timeout: 3 * time.Second}
++	res, e := client.Get(server.URL)
++	if e != nil {
++		t.Fatal(e)
++	}
++	defer res.Body.Close()
++	b, e := io.ReadAll(res.Body)
++	if e != nil || string(b) != "ok" || res.TLS.Version < tls.VersionTLS12 || len(rec.writes) < 4 {
++		t.Fatal(e, string(b))
++	}
++	for _, p := range rec.writes[:3] {
++		if len(p) != 22 || p[0] != 22 {
++			t.Fatal(len(p))
++		}
++	}
++}
