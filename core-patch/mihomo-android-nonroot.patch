@@ -26262,3 +26262,1060 @@ index 2df055c..ae894f8 100644
  		{CapabilityRealityMLDSA65, 1},
  		{CapabilityXrayObservatoryFinite, 1},
  		{CapabilityXrayScopedSubjects, 1},
+diff --git a/adapter/outbound/vless.go b/adapter/outbound/vless.go
+index 2c0feb3..3e123f4 100644
+--- a/adapter/outbound/vless.go
++++ b/adapter/outbound/vless.go
+@@ -26,6 +26,7 @@ import (
+ 	"github.com/metacubex/mihomo/transport/vless/encryption"
+ 	"github.com/metacubex/mihomo/transport/vmess"
+ 	"github.com/metacubex/mihomo/transport/xhttp"
++	"github.com/metacubex/mihomo/transport/xraymux"
+ 
+ 	"github.com/metacubex/http"
+ 	"github.com/metacubex/quic-go"
+@@ -37,6 +38,8 @@ import (
+ )
+ 
+ type Vless struct {
++	tcpMux, udpMux *xraymux.Pool
++	reject443      bool
+ 	*Base
+ 	client *vless.Client
+ 	option *VlessOption
+@@ -56,6 +59,7 @@ type Vless struct {
+ }
+ 
+ type VlessOption struct {
++	XrayMux string `proxy:"xray-mux,omitempty"`
+ 	BasicOption
+ 	Name              string            `proxy:"name"`
+ 	Server            string            `proxy:"server"`
+@@ -155,6 +159,22 @@ type XHTTPDownloadSettings struct {
+ }
+ 
+ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (_ net.Conn, err error) {
++	return v.openStream(ctx, c, metadata, false)
++}
++
++func (v *Vless) dialMux(ctx context.Context) (net.Conn, error) {
++	raw, err := v.dialContext(ctx)
++	if err != nil {
++		return nil, err
++	}
++	conn, err := v.openStream(ctx, raw, nil, true)
++	if err != nil {
++		raw.Close()
++	}
++	return conn, err
++}
++
++func (v *Vless) openStream(ctx context.Context, c net.Conn, metadata *C.Metadata, mux bool) (_ net.Conn, err error) {
+ 	switch v.option.Network {
+ 	case "ws":
+ 		host, port, _ := net.SplitHostPort(v.addr)
+@@ -267,10 +287,10 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
+ 		return nil, err
+ 	}
+ 
+-	return v.streamConnContext(ctx, c, metadata)
++	return v.streamConnContext(ctx, c, metadata, mux)
+ }
+ 
+-func (v *Vless) streamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (conn net.Conn, err error) {
++func (v *Vless) streamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata, mux bool) (conn net.Conn, err error) {
+ 	if ctx.Done() != nil {
+ 		done := N.SetupContextForConn(ctx, c)
+ 		defer done(&err)
+@@ -281,6 +301,9 @@ func (v *Vless) streamConnContext(ctx context.Context, c net.Conn, metadata *C.M
+ 			return
+ 		}
+ 	}
++	if mux {
++		return v.client.StreamConn(c, &vless.DstAddr{Mux: true})
++	}
+ 	if metadata.NetWork == C.UDP {
+ 		if v.option.PacketAddr {
+ 			metadata = &C.Metadata{
+@@ -352,6 +375,13 @@ func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
+ 
+ // DialContext implements C.ProxyAdapter
+ func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
++	if v.tcpMux != nil {
++		stream, e := v.tcpMux.TCP(ctx, v.dialMux, metadata.String(), metadata.DstPort)
++		if e != nil {
++			return nil, e
++		}
++		return NewConn(stream, v), nil
++	}
+ 	c, err := v.dialContext(ctx)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+@@ -369,10 +399,24 @@ func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn
+ 
+ // ListenPacketContext implements C.ProxyAdapter
+ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (_ C.PacketConn, err error) {
++	if v.reject443 && metadata.DstPort == 443 {
++		return nil, xraymux.ErrUDP443
++	}
+ 	if err = v.ResolveUDP(ctx, metadata); err != nil {
+ 		return nil, err
+ 	}
+ 
++	if v.udpMux != nil {
++		var id [8]byte
++		if metadata.SourceValid() {
++			id = utils.GlobalID(metadata.SourceAddress())
++		}
++		packet, e := v.udpMux.UDP(ctx, v.dialMux, metadata.UDPAddr(), id, v.reject443)
++		if e != nil {
++			return nil, e
++		}
++		return NewPacketConn(N.NewThreadSafePacketConn(packet), v), nil
++	}
+ 	c, err := v.dialContext(ctx)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+@@ -419,6 +463,10 @@ func (v *Vless) ProxyInfo() C.ProxyInfo {
+ 
+ // Close implements C.ProxyAdapter
+ func (v *Vless) Close() error {
++	v.tcpMux.Close()
++	if v.udpMux != v.tcpMux {
++		v.udpMux.Close()
++	}
+ 	var errs []error
+ 	if v.gunClient != nil {
+ 		if err := v.gunClient.Close(); err != nil {
+@@ -486,12 +534,25 @@ func NewVless(option VlessOption) (*Vless, error) {
+ 		option.PacketAddr = false
+ 	}
+ 
++	var tcpMux, udpMux *xraymux.Pool
++	var reject443 bool
++	if option.XrayMux != "" {
++		if option.Flow != "" || option.PacketAddr || option.PacketEncoding != "" || (option.Network != "" && option.Network != "tcp" && option.Network != "ws") {
++			return nil, errors.New("incompatible VLESS xray-mux settings")
++		}
++		var e error
++		tcpMux, udpMux, reject443, e = xraymux.Parse(option.XrayMux)
++		if e != nil {
++			return nil, e
++		}
++	}
+ 	client, err := vless.NewClient(option.UUID, addons)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 
+ 	v := &Vless{
++		tcpMux: tcpMux, udpMux: udpMux, reject443: reject443,
+ 		Base: NewBase(BaseOption{
+ 			Name:         option.Name,
+ 			Addr:         net.JoinHostPort(option.Server, strconv.Itoa(option.Port)),
+diff --git a/adapter/outbound/vless_xray_mux_test.go b/adapter/outbound/vless_xray_mux_test.go
+new file mode 100644
+index 0000000..6051015
+--- /dev/null
++++ b/adapter/outbound/vless_xray_mux_test.go
+@@ -0,0 +1,164 @@
++package outbound
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"testing"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/transport/xraymux"
++)
++
++func TestVlessXrayMux(t *testing.T) {
++	exe := os.Getenv("XRAY_TEST_BINARY")
++	if exe == "" {
++		t.Skip("set XRAY_TEST_BINARY to a local Xray executable")
++	}
++	for _, network := range []string{"tcp", "ws"} {
++		for _, option := range []string{"0:0:reject", "8:16:reject"} {
++			t.Run(network+"/"+option, func(t *testing.T) {
++				listener, err := net.Listen("tcp4", "127.0.0.1:0")
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer listener.Close()
++				go func() {
++					for {
++						c, e := listener.Accept()
++						if e != nil {
++							return
++						}
++						go func() { defer c.Close(); io.Copy(c, c) }()
++					}
++				}()
++				udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer udp.Close()
++				go func() {
++					b := make([]byte, 8192)
++					for {
++						n, a, e := udp.ReadFrom(b)
++						if e != nil {
++							return
++						}
++						udp.WriteTo(b[:n], a)
++					}
++				}()
++				tmp, err := net.Listen("tcp4", "127.0.0.1:0")
++				if err != nil {
++					t.Fatal(err)
++				}
++				port := tmp.Addr().(*net.TCPAddr).Port
++				tmp.Close()
++				const id = "501b4494-4ad9-4406-8bc0-06d625142545"
++				config := fmt.Sprintf(`{"inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"vless","settings":{"decryption":"none","clients":[{"id":"%s"}]},"streamSettings":{"network":"%s"}}],"outbounds":[{"protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["127.0.0.1"],"port":"%d,%d"},{"action":"block"}]}}]}`, port, id, network, listener.Addr().(*net.TCPAddr).Port, udp.LocalAddr().(*net.UDPAddr).Port)
++				file := filepath.Join(t.TempDir(), "config.json")
++				if err = os.WriteFile(file, []byte(config), 0600); err != nil {
++					t.Fatal(err)
++				}
++				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
++				defer cancel()
++				cmd := exec.CommandContext(ctx, exe, "run", "-c", file)
++				cmd.Stderr = os.Stderr
++				cmd.Stdout = os.Stdout
++				if err = cmd.Start(); err != nil {
++					t.Fatal(err)
++				}
++				defer func() { cancel(); cmd.Wait() }()
++				for i := 0; i < 100; i++ {
++					c, e := net.DialTimeout("tcp", tmp.Addr().String(), time.Millisecond*100)
++					if e == nil {
++						c.Close()
++						break
++					}
++					time.Sleep(time.Millisecond * 25)
++				}
++				v, err := NewVless(VlessOption{Name: "test", UUID: id, Server: "127.0.0.1", Port: port, UDP: true, Network: network, XrayMux: option})
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer v.Close()
++				meta := &C.Metadata{NetWork: C.TCP, DstIP: netip.MustParseAddr("127.0.0.1"), DstPort: uint16(listener.Addr().(*net.TCPAddr).Port)}
++				a, err := v.DialContext(ctx, meta)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer a.Close()
++				b, err := v.DialContext(ctx, meta)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer b.Close()
++				if a.LocalAddr().String() != b.LocalAddr().String() {
++					t.Fatal("streams did not share transport")
++				}
++				deadline := time.Now().Add(5 * time.Second)
++				a.SetDeadline(deadline)
++				b.SetDeadline(deadline)
++				payload := bytes.Repeat([]byte("abcdef"), 4000)
++				if _, err = a.Write(payload); err != nil {
++					t.Fatal(err)
++				}
++				if _, err = b.Write([]byte("other")); err != nil {
++					t.Fatal(err)
++				}
++				check := func(conn net.Conn, want []byte) {
++					t.Helper()
++					buf := make([]byte, len(want))
++					if _, e := io.ReadFull(conn, buf); e != nil || !bytes.Equal(buf, want) {
++						t.Fatalf("stream mismatch %v", e)
++					}
++				}
++				check(b, []byte("other"))
++				b.Close()
++				check(a, payload)
++				meta.NetWork = C.UDP
++				meta.DstPort = 443
++				if _, err = v.ListenPacketContext(ctx, meta); !errors.Is(err, xraymux.ErrUDP443) {
++					t.Fatalf("443: %v", err)
++				}
++				meta.DstPort = uint16(udp.LocalAddr().(*net.UDPAddr).Port)
++				meta.SrcIP = netip.MustParseAddr("127.0.0.1")
++				meta.SrcPort = 31000
++				pc, err := v.ListenPacketContext(ctx, meta)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer pc.Close()
++				pc.SetDeadline(deadline)
++				// The outer PacketConn deliberately synthesizes a per-session address for QUIC.
++				if (pc.(*packetConn).EnhancePacketConn.LocalAddr().String() == a.LocalAddr().String()) != (option == "0:0:reject") {
++					t.Fatal("unexpected XUDP carrier selection")
++				}
++				for _, want := range []string{"first", "second"} {
++					if _, err = pc.WriteTo([]byte(want), udp.LocalAddr()); err != nil {
++						t.Fatal(err)
++					}
++					buf := make([]byte, 100)
++					n, addr, e := pc.ReadFrom(buf)
++					if e != nil || string(buf[:n]) != want || addr.String() != udp.LocalAddr().String() {
++						t.Fatalf("UDP mismatch %v %v", e, addr)
++					}
++				}
++				if _, err = pc.WriteTo([]byte("blocked"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}); !errors.Is(err, xraymux.ErrUDP443) {
++					t.Fatal(err)
++				}
++				if _, err = a.Write([]byte("still alive")); err != nil {
++					t.Fatal(err)
++				}
++				check(a, []byte("still alive"))
++			})
++		}
++	}
++}
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index ae894f8..50eb62a 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -8,6 +8,7 @@ import (
+ const (
+ 	// Linux also implements the same local transport for standalone clients/tests.
+ 	SupportsAndroidUIDSocket        = runtime.GOOS == "android" || runtime.GOOS == "linux"
++	CapabilityXrayMux               = "mihomet.vless.xray-mux"
+ 	CapabilityRealitySpiderPath     = "mihomet.reality.spider-path"
+ 	CapabilityXrayBitTorrent        = "mihomet.routing.xray-bittorrent"
+ 	CapabilityAndroidUID            = "mihomet.android.connection-owner-uid"
+@@ -40,6 +41,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityNativeLeastLoad, 1},
+ 		{CapabilityXrayBitTorrent, 1},
+ 		{CapabilityRealitySpiderPath, 1},
++		{CapabilityXrayMux, 1},
+ 		{CapabilityRealityMLDSA65, 1},
+ 		{CapabilityXrayObservatoryFinite, 1},
+ 		{CapabilityXrayScopedSubjects, 1},
+diff --git a/transport/xraymux/frame.go b/transport/xraymux/frame.go
+new file mode 100644
+index 0000000..1a09ea7
+--- /dev/null
++++ b/transport/xraymux/frame.go
+@@ -0,0 +1,100 @@
++// Package xraymux implements client-side Xray Mux.Cool framing over VLESS.
++package xraymux
++
++import (
++	"encoding/binary"
++	"errors"
++	"io"
++	"net"
++	"net/netip"
++)
++
++const (
++	open      = 1
++	keep      = 2
++	end       = 3
++	heartbeat = 4
++	data      = 1
++	failed    = 2
++	chunk     = 8192
++)
++
++var be = binary.BigEndian
++var errFrame = errors.New("invalid Xray mux frame")
++var ErrUDP443 = errors.New("Xray mux rejects UDP/443")
++
++func target(network byte, host string, port uint16) ([]byte, error) {
++	if port == 0 || len(host) == 0 || len(host) > 255 {
++		return nil, errFrame
++	}
++	b := be.AppendUint16([]byte{network}, port)
++	if ip, err := netip.ParseAddr(host); err == nil {
++		ip = ip.Unmap()
++		kind := byte(1)
++		if ip.Is6() {
++			kind = 3
++		}
++		return append(append(b, kind), ip.AsSlice()...), nil
++	}
++	if network == 2 {
++		return nil, errFrame
++	}
++	return append(append(b, 2, byte(len(host))), host...), nil
++}
++
++func frame(id uint16, status byte, dst, payload []byte) []byte {
++	b := make([]byte, 6, 8+len(dst)+len(payload))
++	be.PutUint16(b, uint16(4+len(dst)))
++	be.PutUint16(b[2:], id)
++	b[4] = status
++	b = append(b, dst...)
++	if payload != nil {
++		b[5] = data
++		b = be.AppendUint16(b, uint16(len(payload)))
++		b = append(b, payload...)
++	}
++	return b
++}
++
++type message struct {
++	id            uint16
++	status, flags byte
++	addr          *net.UDPAddr
++	body          []byte
++}
++
++func readFrame(r io.Reader) (m message, err error) {
++	var size [2]byte
++	if _, err = io.ReadFull(r, size[:]); err != nil {
++		return
++	}
++	n := be.Uint16(size[:])
++	if n < 4 || n > 512 {
++		return m, errFrame
++	}
++	b := make([]byte, n)
++	if _, err = io.ReadFull(r, b); err != nil {
++		return
++	}
++	m.id, m.status, m.flags = be.Uint16(b), b[2], b[3]
++	if m.status < keep || m.status > heartbeat || m.flags & ^byte(data|failed) != 0 {
++		return m, errFrame
++	}
++	if n > 4 {
++		if m.status != keep || b[4] != 2 || !(n == 12 && b[7] == 1 || n == 24 && b[7] == 3) {
++			return m, errFrame
++		}
++		m.addr = &net.UDPAddr{IP: b[8:], Port: int(be.Uint16(b[5:]))}
++	}
++	if m.flags&data != 0 {
++		if _, err = io.ReadFull(r, size[:]); err != nil {
++			return
++		}
++		if be.Uint16(size[:]) > chunk {
++			return m, errFrame
++		}
++		m.body = make([]byte, be.Uint16(size[:]))
++		_, err = io.ReadFull(r, m.body)
++	}
++	return
++}
+diff --git a/transport/xraymux/pool.go b/transport/xraymux/pool.go
+new file mode 100644
+index 0000000..e9d086b
+--- /dev/null
++++ b/transport/xraymux/pool.go
+@@ -0,0 +1,194 @@
++package xraymux
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/metacubex/mihomo/common/net/deadline"
++)
++
++// A pool belongs to one outbound. Never share carriers between profiles.
++type Pool struct {
++	limit    int
++	opening  chan struct{}
++	mu       sync.Mutex // protects membership, session tables and idle timers
++	carriers map[*carrier]bool
++	closed   bool
++}
++type carrier struct {
++	net.Conn
++	pool     *Pool
++	sessions map[uint16]*session
++	next     uint16
++	idle     *time.Timer
++	write    chan struct{}
++	reader   sync.Once
++}
++
++func Parse(value string) (tcp, udp *Pool, reject bool, err error) {
++	parts := strings.Split(value, ":")
++	invalid := errors.New("invalid xray-mux, expected tcp:xudp:reject or tcp:xudp:allow")
++	if len(parts) != 3 || parts[2] != "reject" && parts[2] != "allow" {
++		return nil, nil, false, invalid
++	}
++	var limits [2]int
++	for i := range limits {
++		n, e := strconv.ParseUint(parts[i], 10, 15)
++		if e != nil || strconv.Itoa(int(n)) != parts[i] {
++			return nil, nil, false, invalid
++		}
++		limits[i] = int(n)
++	}
++	if limits[0] == 0 {
++		limits[0] = 8
++	}
++	tcp = newPool(limits[0])
++	udp = tcp
++	if limits[1] > 0 {
++		udp = newPool(limits[1])
++	}
++	return tcp, udp, parts[2] == "reject", nil
++}
++
++func newPool(limit int) *Pool {
++	return &Pool{limit: limit, opening: make(chan struct{}, 1), carriers: make(map[*carrier]bool)}
++}
++
++type Dial func(context.Context) (net.Conn, error)
++
++func (p *Pool) acquire(ctx context.Context, dial Dial, remote *net.UDPAddr) (*session, error) {
++	select {
++	case p.opening <- struct{}{}:
++		defer func() { <-p.opening }()
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	p.mu.Lock()
++	if p.closed {
++		p.mu.Unlock()
++		return nil, net.ErrClosed
++	}
++	var c *carrier
++	for candidate := range p.carriers {
++		if candidate.next < 128 && len(candidate.sessions) < p.limit {
++			c = candidate
++			break
++		}
++	}
++	if c == nil {
++		p.mu.Unlock()
++		conn, err := dial(ctx)
++		if err != nil {
++			return nil, err
++		}
++		p.mu.Lock()
++		if p.closed || ctx.Err() != nil {
++			p.mu.Unlock()
++			conn.Close()
++			if ctx.Err() != nil {
++				return nil, ctx.Err()
++			}
++			return nil, net.ErrClosed
++		}
++		c = &carrier{Conn: conn, pool: p, sessions: make(map[uint16]*session), write: make(chan struct{}, 1)}
++		p.carriers[c] = true
++	}
++	defer p.mu.Unlock()
++	if c.idle != nil {
++		c.idle.Stop()
++		c.idle = nil
++	}
++	c.next++
++	s := &session{c: c, id: c.next, remote: remote, in: make(chan message, 64), rd: deadline.MakePipeDeadline(), wd: deadline.MakePipeDeadline()}
++	c.sessions[s.id] = s
++	return s, nil
++}
++
++func (p *Pool) Close() {
++	if p == nil {
++		return
++	}
++	p.mu.Lock()
++	p.closed = true
++	var all []*carrier
++	for c := range p.carriers {
++		all = append(all, c)
++	}
++	p.mu.Unlock()
++	for _, c := range all {
++		c.stop(net.ErrClosed, 0)
++	}
++}
++
++func (c *carrier) stop(reason error, idleID uint16) {
++	p := c.pool
++	p.mu.Lock()
++	if !p.carriers[c] || idleID != 0 && (c.next != idleID || len(c.sessions) != 0) {
++		p.mu.Unlock()
++		return
++	}
++	delete(p.carriers, c)
++	if c.idle != nil {
++		c.idle.Stop()
++	}
++	for _, s := range c.sessions {
++		s.err = reason
++		close(s.in)
++	}
++	c.sessions = nil
++	p.mu.Unlock()
++	c.Conn.Close()
++}
++
++func (s *session) removeLocked(err error) {
++	c := s.c
++	delete(c.sessions, s.id)
++	s.err = err
++	close(s.in)
++	if len(c.sessions) == 0 {
++		// A stale timer must never close a carrier that has since been reused.
++		id := c.next
++		c.idle = time.AfterFunc(16*time.Second, func() { c.stop(net.ErrClosed, id) })
++	}
++}
++
++func (c *carrier) readLoop() {
++	for {
++		m, err := readFrame(c.Conn)
++		if err != nil {
++			c.stop(err, 0)
++			return
++		}
++		if m.status == heartbeat {
++			continue
++		}
++		c.pool.mu.Lock()
++		s := c.sessions[m.id]
++		if s != nil {
++			switch {
++			case m.flags&failed != 0 || m.addr != nil && s.remote == nil:
++				s.removeLocked(io.ErrUnexpectedEOF)
++			case m.status == end:
++				s.removeLocked(io.EOF)
++			case m.flags&data != 0:
++				select {
++				case s.in <- m:
++				default:
++					// A slow stream must not block other sessions or grow without bound.
++					s.removeLocked(io.ErrShortBuffer)
++					go s.sendEnd()
++				}
++			}
++		}
++		c.pool.mu.Unlock()
++	}
++}
+diff --git a/transport/xraymux/pool_test.go b/transport/xraymux/pool_test.go
+new file mode 100644
+index 0000000..4921cc4
+--- /dev/null
++++ b/transport/xraymux/pool_test.go
+@@ -0,0 +1,142 @@
++package xraymux
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net"
++	"os"
++	"testing"
++	"time"
++)
++
++func TestStrictOptionsAndFrames(t *testing.T) {
++	for _, bad := range []string{"", "8:0", "8:01:allow", "32768:0:reject", "-1:0:allow", "8:0:skip", "8:0:reject:"} {
++		if _, _, _, err := Parse(bad); err == nil {
++			t.Fatal(bad)
++		}
++	}
++	tcp, udp, reject, err := Parse("0:0:reject")
++	if err != nil || tcp != udp || tcp.limit != 8 || !reject {
++		t.Fatal("default limits")
++	}
++	for _, bad := range [][]byte{{0, 3}, {2, 1}, {0, 4, 0, 1, 1, 0}, {0, 4, 0, 1, 2, 1, 0, 1}, {0, 5, 0, 1, 2, 0, 2}, {0, 4, 0, 1, 2, 4}, {0, 4, 0, 1, 2, 1, 32, 1}} {
++		if _, err := readFrame(bytes.NewReader(bad)); err == nil {
++			t.Fatal(bad)
++		}
++	}
++	for _, host := range []string{"::1", "127.0.0.1"} {
++		dst, err := target(2, host, 1234)
++		if err != nil {
++			t.Fatal(err)
++		}
++		m, err := readFrame(bytes.NewReader(frame(12, keep, dst, []byte("echo"))))
++		if err != nil || m.addr.IP.String() != host || m.addr.Port != 1234 || string(m.body) != "echo" {
++			t.Fatal(m, err)
++		}
++	}
++}
++
++func TestLifetimeAndCapacity(t *testing.T) {
++	ctx := context.Background()
++	p := newPool(2)
++	defer p.Close()
++	calls := 0
++	dial := func(context.Context) (net.Conn, error) {
++		calls++
++		a, b := net.Pipe()
++		t.Cleanup(func() { b.Close() })
++		return a, nil
++	}
++	get := func() *session {
++		s, err := p.acquire(ctx, dial, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return s
++	}
++	a, b, c := get(), get(), get()
++	if a.c != b.c || c.c == a.c || calls != 2 {
++		t.Fatal("concurrency limit")
++	}
++	a.Close()
++	b.Close()
++	c.Close()
++	p.Close()
++	if _, err := p.acquire(ctx, dial, nil); !errors.Is(err, net.ErrClosed) {
++		t.Fatal(err)
++	}
++	p = newPool(1)
++	defer p.Close()
++	first := get()
++	first.Close()
++	for i := 1; i < 128; i++ {
++		s := get()
++		if s.c != first.c {
++			t.Fatal("premature rotation")
++		}
++		s.Close()
++	}
++	if get().c == first.c {
++		t.Fatal("carrier exceeded 128 sessions")
++	}
++}
++
++func TestSlowStreamIsolation(t *testing.T) {
++	a, b := net.Pipe()
++	defer b.Close()
++	b.SetDeadline(time.Now().Add(3 * time.Second))
++	p := newPool(2)
++	defer p.Close()
++	get := func() *session {
++		s, err := p.acquire(context.Background(), func(context.Context) (net.Conn, error) { return a, nil }, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return s
++	}
++	slow, fast := get(), get()
++	go slow.c.readLoop()
++	for i := 0; i <= cap(slow.in); i++ {
++		if _, err := b.Write(frame(slow.id, keep, nil, []byte("x"))); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if _, err := b.Write(frame(fast.id, keep, nil, []byte("ok"))); err != nil {
++		t.Fatal(err)
++	}
++	fast.SetReadDeadline(time.Now().Add(time.Second))
++	buf := make([]byte, 2)
++	if _, err := io.ReadFull(fast, buf); err != nil || string(buf) != "ok" {
++		t.Fatal(err)
++	}
++	if _, err := io.ReadAll(slow); !errors.Is(err, io.ErrShortBuffer) {
++		t.Fatal(err)
++	}
++	fast.SetReadDeadline(time.Now().Add(-time.Second))
++	if _, err := fast.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatal(err)
++	}
++}
++
++func TestCancelledDialAndBlockedWrite(t *testing.T) {
++	a, b := net.Pipe()
++	defer b.Close()
++	p := newPool(1)
++	defer p.Close()
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	dial := func(context.Context) (net.Conn, error) { return a, nil }
++	if _, err := p.TCP(ctx, dial, "example.invalid", 80); !errors.Is(err, context.Canceled) {
++		t.Fatal(err)
++	}
++	s, err := p.acquire(context.Background(), dial, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s.SetWriteDeadline(time.Now().Add(30 * time.Millisecond))
++	if _, err = s.Write([]byte("blocked")); !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatal(err)
++	}
++}
+diff --git a/transport/xraymux/session.go b/transport/xraymux/session.go
+new file mode 100644
+index 0000000..b1424fb
+--- /dev/null
++++ b/transport/xraymux/session.go
+@@ -0,0 +1,256 @@
++package xraymux
++
++import (
++	"context"
++	"io"
++	"net"
++	"os"
++	"sync"
++	"time"
++
++	"github.com/metacubex/mihomo/common/net/deadline"
++)
++
++type session struct {
++	c       *carrier
++	id      uint16
++	remote  *net.UDPAddr
++	in      chan message
++	err     error // published by closing in
++	rd, wd  deadline.PipeDeadline
++	writeMu sync.Mutex
++	writing bool
++	expires time.Time
++	readMu  sync.Mutex
++	pending []byte
++	started bool // protected by carrier write token
++}
++
++func (p *Pool) TCP(ctx context.Context, dial Dial, host string, port uint16) (net.Conn, error) {
++	dst, err := target(1, host, port)
++	if err != nil {
++		return nil, err
++	}
++	s, err := p.acquire(ctx, dial, nil)
++	if err != nil {
++		return nil, err
++	}
++	if err = s.send(ctx, dst, nil); err != nil {
++		s.Close()
++		return nil, err
++	}
++	return s, nil
++}
++
++type packet struct {
++	s      *session
++	global [8]byte
++	reject bool
++}
++
++func (p *Pool) UDP(ctx context.Context, dial Dial, remote *net.UDPAddr, global [8]byte, reject bool) (net.PacketConn, error) {
++	if remote == nil {
++		return nil, errFrame
++	}
++	if reject && remote.Port == 443 {
++		return nil, ErrUDP443
++	}
++	s, err := p.acquire(ctx, dial, remote)
++	if err != nil {
++		return nil, err
++	}
++	return &packet{s, global, reject}, nil
++}
++
++func (s *session) LocalAddr() net.Addr               { return s.c.LocalAddr() }
++func (s *session) RemoteAddr() net.Addr              { return s.c.RemoteAddr() }
++func (s *session) SetDeadline(t time.Time) error     { s.rd.Set(t); return s.SetWriteDeadline(t) }
++func (s *session) SetReadDeadline(t time.Time) error { s.rd.Set(t); return nil }
++func (s *session) SetWriteDeadline(t time.Time) error {
++	s.writeMu.Lock()
++	defer s.writeMu.Unlock()
++	s.expires = t
++	s.wd.Set(t)
++	if s.writing {
++		return s.c.SetWriteDeadline(writeLimit(t))
++	}
++	return nil
++}
++
++func writeLimit(t time.Time) time.Time {
++	limit := time.Now().Add(10 * time.Second)
++	if t.IsZero() || t.After(limit) {
++		return limit
++	}
++	return t
++}
++
++func (p *packet) LocalAddr() net.Addr                { return p.s.LocalAddr() }
++func (p *packet) Close() error                       { return p.s.Close() }
++func (p *packet) SetDeadline(t time.Time) error      { return p.s.SetDeadline(t) }
++func (p *packet) SetReadDeadline(t time.Time) error  { return p.s.SetReadDeadline(t) }
++func (p *packet) SetWriteDeadline(t time.Time) error { return p.s.SetWriteDeadline(t) }
++
++func (s *session) receive() (message, error) {
++	select {
++	case <-s.rd.Wait():
++		return message{}, os.ErrDeadlineExceeded
++	case m, ok := <-s.in:
++		if !ok {
++			return message{}, s.err
++		}
++		return m, nil
++	}
++}
++
++func (s *session) Read(b []byte) (int, error) {
++	s.readMu.Lock()
++	defer s.readMu.Unlock()
++	for len(s.pending) == 0 {
++		m, err := s.receive()
++		if err != nil {
++			return 0, err
++		}
++		s.pending = m.body
++	}
++	n := copy(b, s.pending)
++	s.pending = s.pending[n:]
++	return n, nil
++}
++
++func (p *packet) ReadFrom(b []byte) (int, net.Addr, error) {
++	m, err := p.s.receive()
++	if err != nil {
++		return 0, nil, err
++	}
++	if m.addr == nil {
++		m.addr = p.s.remote
++	}
++	return copy(b, m.body), m.addr, nil
++}
++
++func (s *session) Write(b []byte) (int, error) {
++	n := 0
++	for n < len(b) {
++		upto := min(len(b), n+chunk)
++		if err := s.send(context.Background(), nil, b[n:upto]); err != nil {
++			return n, err
++		}
++		n = upto
++	}
++	return n, nil
++}
++
++func (p *packet) WriteTo(b []byte, addr net.Addr) (int, error) {
++	a, ok := addr.(*net.UDPAddr)
++	if !ok || a == nil || a.Port < 1 || a.Port > 65535 || len(b) > chunk {
++		return 0, errFrame
++	}
++	if p.reject && a.Port == 443 {
++		return 0, ErrUDP443
++	}
++	dst, err := target(2, a.IP.String(), uint16(a.Port))
++	if err != nil {
++		return 0, err
++	}
++	if b == nil {
++		b = []byte{}
++	}
++	if err = p.s.send(context.Background(), append(dst, p.global[:]...), b); err != nil {
++		return 0, err
++	}
++	return len(b), nil
++}
++
++func (s *session) send(ctx context.Context, dst, b []byte) error {
++	c := s.c
++	select {
++	case <-ctx.Done():
++		return ctx.Err()
++	case <-s.wd.Wait():
++		return os.ErrDeadlineExceeded
++	case c.write <- struct{}{}:
++	}
++	defer func() { <-c.write }()
++	select {
++	case <-s.wd.Wait():
++		return os.ErrDeadlineExceeded
++	default:
++	}
++	c.pool.mu.Lock()
++	active := c.sessions[s.id] == s
++	c.pool.mu.Unlock()
++	if !active {
++		return net.ErrClosed
++	}
++	status := byte(keep)
++	if !s.started {
++		status = open
++	} else if s.remote != nil {
++		dst = dst[:len(dst)-8]
++	}
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++	s.writeMu.Lock()
++	s.writing = true
++	c.SetWriteDeadline(writeLimit(s.expires))
++	s.writeMu.Unlock()
++	var cancel func() bool
++	var interrupted chan struct{}
++	if ctx.Done() != nil {
++		interrupted = make(chan struct{})
++		cancel = context.AfterFunc(ctx, func() { c.SetWriteDeadline(time.Now()); close(interrupted) })
++	}
++	err := c.writeFrame(frame(s.id, status, dst, b))
++	if cancel != nil && !cancel() {
++		<-interrupted
++	}
++	s.writeMu.Lock()
++	s.writing = false
++	c.SetWriteDeadline(time.Time{})
++	s.writeMu.Unlock()
++	if err != nil {
++		if ctx.Err() != nil {
++			return ctx.Err()
++		}
++		return err
++	}
++	s.started = true
++	c.reader.Do(func() { go c.readLoop() })
++	return nil
++}
++
++// A partially written frame invalidates the entire carrier.
++func (c *carrier) writeFrame(b []byte) error {
++	n, err := c.Conn.Write(b)
++	if err == nil && n != len(b) {
++		err = io.ErrShortWrite
++	}
++	if err != nil {
++		c.stop(err, 0)
++	}
++	return err
++}
++func (s *session) sendEnd() {
++	s.c.write <- struct{}{}
++	if s.started {
++		s.c.SetWriteDeadline(writeLimit(time.Time{}))
++		s.c.writeFrame(frame(s.id, end, nil, nil))
++		s.c.SetWriteDeadline(time.Time{})
++	}
++	<-s.c.write
++}
++
++func (s *session) Close() error {
++	c := s.c
++	c.pool.mu.Lock()
++	if c.sessions[s.id] != s {
++		c.pool.mu.Unlock()
++		return nil
++	}
++	s.removeLocked(net.ErrClosed)
++	c.pool.mu.Unlock()
++	s.sendEnd()
++	return nil
++}
