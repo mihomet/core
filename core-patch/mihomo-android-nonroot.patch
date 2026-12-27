@@ -29245,3 +29245,320 @@ index 06719b6..6ae252a 100644
  	case XrayProtocol:
  		return "XrayProtocol"
  	case Domain:
+diff --git a/config/config.go b/config/config.go
+index e5f795f..3874b8f 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -159,6 +159,7 @@ type DNS struct {
+ 	FallbackIPFilter      []C.IpMatcher
+ 	FallbackDomainFilter  []C.DomainMatcher
+ 	FallbackLazyQuery     bool
++	XrayScopes            *dns.ScopeConfig
+ 	XrayDefaultIndex      *int
+ 	Listen                string
+ 	ListenRoutingMark     int
+@@ -234,6 +235,7 @@ type RawDNS struct {
+ 	NameServer                   []string                            `yaml:"nameserver" json:"nameserver"`
+ 	Fallback                     []string                            `yaml:"fallback" json:"fallback"`
+ 	FallbackFilter               RawFallbackFilter                   `yaml:"fallback-filter" json:"fallback-filter"`
++	XrayBranches                 map[string]RawDNSBranch             `yaml:"xray-scopes" json:"xray-scopes"`
+ 	XrayDefaultIndex             *int                                `yaml:"xray-default-index" json:"xray-default-index"`
+ 	FallbackLazyQuery            bool                                `yaml:"fallback-lazy-query" json:"fallback-lazy-query"`
+ 	Listen                       string                              `yaml:"listen" json:"listen"`
+@@ -761,6 +763,9 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if err := bindDNSBranches(rawCfg.DNS, dnsCfg, rules, ruleProviders); err != nil {
++		return nil, err
++	}
+ 	config.DNS = dnsCfg
+ 
+ 	err = parseTun(rawCfg.Tun, dnsCfg, config.General)
+diff --git a/config/xray_dns_scope.go b/config/xray_dns_scope.go
+new file mode 100644
+index 0000000..d30add2
+--- /dev/null
++++ b/config/xray_dns_scope.go
+@@ -0,0 +1,62 @@
++package config
++
++import (
++	"fmt"
++
++	"github.com/metacubex/mihomo/common/orderedmap"
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++	"github.com/metacubex/mihomo/dns"
++)
++
++type RawDNSBranch struct {
++	Main   []string                            `yaml:"nameserver" json:"nameserver"`
++	Policy *orderedmap.OrderedMap[string, any] `yaml:"nameserver-policy" json:"nameserver-policy"`
++	Index  *int                                `yaml:"xray-default-index" json:"xray-default-index"`
++}
++
++func bindDNSBranches(raw RawDNS, cfg *DNS, rules []C.Rule, providers map[string]P.RuleProvider) error {
++	if raw.XrayBranches == nil {
++		return nil
++	}
++	var dispatch *scopeRule
++	for _, rule := range rules {
++		if w, ok := rule.(C.RuleWrapper); ok {
++			rule = w.Unwrap()
++		}
++		if s, ok := rule.(*scopeRule); ok {
++			if dispatch != nil {
++				return fmt.Errorf("ambiguous DNS dispatch")
++			}
++			dispatch = s
++		}
++	}
++	if dispatch == nil || !raw.Enable || len(raw.XrayBranches) == 0 || len(raw.XrayBranches) > 64 || len(raw.XrayBranches) != len(dispatch.branches) {
++		return fmt.Errorf("Xray DNS requires one resolver per routing branch")
++	}
++	scopes := &dns.ScopeConfig{Now: dispatch.selector.Now, Branches: map[string]dns.ScopeServers{}}
++	for name, branch := range raw.XrayBranches {
++		if _, ok := dispatch.branches[name]; !ok || branch.Index == nil || len(branch.Main) == 0 {
++			return fmt.Errorf("invalid Xray DNS branch")
++		}
++		main, err := parseNameServer(branch.Main, raw.RespectRules, raw.PreferH3)
++		if err != nil {
++			return err
++		}
++		policy, err := parseNameServerPolicy(branch.Policy, "dns.xray-scopes", providers, raw.RespectRules, raw.PreferH3)
++		if err != nil {
++			return err
++		}
++		if len(main) == 0 || len(policy) == 0 || len(policy)+len(main) > 32 || *branch.Index < 0 || *branch.Index > len(policy) {
++			return fmt.Errorf("invalid Xray DNS branch order")
++		}
++		for _, p := range policy {
++			if p.Matcher == nil || len(p.NameServers) != 1 {
++				return fmt.Errorf("invalid Xray DNS branch matcher")
++			}
++		}
++		scopes.Branches[name] = dns.ScopeServers{Main: main, Policy: policy, Index: branch.Index}
++	}
++	cfg.XrayScopes = scopes
++	return nil
++}
+diff --git a/config/xray_scope_test.go b/config/xray_scope_test.go
+index 300c891..3d725b3 100644
+--- a/config/xray_scope_test.go
++++ b/config/xray_scope_test.go
+@@ -49,3 +49,31 @@ func TestXrayScopeRejectInvalid(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestXrayScopeDNSBinding(t *testing.T) {
++	source := scopeSource + `
++rule-providers:
++  chosen: {type: inline, behavior: classical, payload: ['DOMAIN,shared.test']}
++dns:
++  enable: true
++  nameserver: ['192.0.2.1']
++  xray-scopes:
++    east: {nameserver: ['192.0.2.2'], nameserver-policy: {'rule-set:chosen': '192.0.2.3'}, xray-default-index: 0}
++    west: {nameserver: ['192.0.2.4'], nameserver-policy: {'rule-set:chosen': '192.0.2.5'}, xray-default-index: 1}
++`
++	c, err := config.Parse([]byte(source))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer closeCapabilitiesConfig(c)
++	sel := c.Proxies["choice"].Adapter().(interface{ Set(string) error })
++	if err := sel.Set("west"); err != nil || c.DNS.XrayScopes.Now() != "west" {
++		t.Fatal("wrong selector")
++	}
++	for _, pair := range [][2]string{{"    east:", "    unknown:"}, {"enable: true", "enable: false"}, {"index: 1", "index: 2"}, {"XRAY-SCOPE,choice,REJECT", "MATCH,REJECT"}, {"xray-default-index: 0", "invalid: 0"}} {
++		if bad, e := config.Parse([]byte(strings.Replace(source, pair[0], pair[1], 1))); e == nil {
++			closeCapabilitiesConfig(bad)
++			t.Fatal(pair)
++		}
++	}
++}
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index ab3c4b6..4c9ad55 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -9,6 +9,7 @@ const (
+ 	// Linux also implements the same local transport for standalone clients/tests.
+ 	SupportsAndroidUIDSocket        = runtime.GOOS == "android" || runtime.GOOS == "linux"
+ 	CapabilityXrayUseIP             = "mihomet.direct.xray-use-ip"
++	CapabilityXrayDNSScopes         = "mihomet.dns.xray-scopes"
+ 	CapabilityXrayDNSOrder          = "mihomet.dns.xray-order"
+ 	CapabilityXrayRoutingScopes     = "mihomet.routing.xray-scopes"
+ 	CapabilityXrayRoutingIPs        = "mihomet.routing.xray-ips"
+@@ -49,6 +50,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityRealitySpiderPath, 1},
+ 		{CapabilityXrayMux, 1},
+ 		{CapabilityXrayUseIP, 1},
++		{CapabilityXrayDNSScopes, 1},
+ 		{CapabilityXrayDNSOrder, 1},
+ 		{CapabilityXrayRoutingScopes, 1},
+ 		{CapabilityXrayRoutingIPs, 1},
+diff --git a/dns/resolver.go b/dns/resolver.go
+index 34dca5a..6beba7a 100644
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -38,6 +38,7 @@ type result struct {
+ }
+ 
+ type Resolver struct {
++	scopes                *resolverScopes
+ 	ipv6                  bool
+ 	ipv6Timeout           time.Duration
+ 	main                  []dnsClient
+@@ -55,6 +56,9 @@ type Resolver struct {
+ }
+ 
+ func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
++	if r.scopes != nil {
++		return r.scopes.current().LookupIPPrimaryIPv4(ctx, host)
++	}
+ 	ch := make(chan []netip.Addr, 1)
+ 	go func() {
+ 		defer close(ch)
+@@ -79,6 +83,9 @@ func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []
+ }
+ 
+ func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr, err error) {
++	if r.scopes != nil {
++		return r.scopes.current().LookupIP(ctx, host)
++	}
+ 	ch := make(chan []netip.Addr, 1)
+ 	go func() {
+ 		defer close(ch)
+@@ -113,11 +120,17 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) (ips []netip.Addr,
+ 
+ // LookupIPv4 request with TypeA
+ func (r *Resolver) LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
++	if r.scopes != nil {
++		return r.scopes.current().LookupIPv4(ctx, host)
++	}
+ 	return r.lookupIP(ctx, host, D.TypeA)
+ }
+ 
+ // LookupIPv6 request with TypeAAAA
+ func (r *Resolver) LookupIPv6(ctx context.Context, host string) ([]netip.Addr, error) {
++	if r.scopes != nil {
++		return r.scopes.current().LookupIPv6(ctx, host)
++	}
+ 	return r.lookupIP(ctx, host, D.TypeAAAA)
+ }
+ 
+@@ -154,6 +167,9 @@ func (r *Resolver) ResolveECH(ctx context.Context, host string) ([]byte, error)
+ 
+ // ExchangeContext a batch of dns request with context.Context, and it use cache
+ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
++	if r.scopes != nil {
++		return r.scopes.current().ExchangeContext(ctx, m)
++	}
+ 	if len(m.Question) == 0 {
+ 		return nil, errors.New("should have one question at least")
+ 	}
+@@ -410,6 +426,13 @@ func (r *Resolver) Invalid() bool {
+ }
+ 
+ func (r *Resolver) ClearCache() {
++	if r != nil && r.scopes != nil {
++		r.scopes.primary.ClearCache()
++		for _, child := range r.scopes.children {
++			child.ClearCache()
++		}
++		return
++	}
+ 	if r == nil {
+ 		return
+ 	}
+@@ -426,6 +449,13 @@ func (r *Resolver) ClearCache() {
+ }
+ 
+ func (r *Resolver) ResetConnection() {
++	if r != nil && r.scopes != nil {
++		r.scopes.primary.ResetConnection()
++		for _, child := range r.scopes.children {
++			child.ResetConnection()
++		}
++		return
++	}
+ 	if r != nil {
+ 		// The network changed: lookups still in flight went out on the old network and may never be
+ 		// answered. Forget them before resetting the clients, which can block (DoH waits for clientMu),
+@@ -523,6 +553,7 @@ type Config struct {
+ 	FallbackIPFilter     []C.IpMatcher
+ 	FallbackDomainFilter []C.DomainMatcher
+ 	FallbackLazyQuery    bool
++	XrayScopes           *ScopeConfig
+ 	XrayDefaultIndex     *int
+ 	Policy               []Policy
+ 	ProxyServerPolicy    []Policy
+@@ -648,7 +679,7 @@ func NewResolver(config Config) (rs Resolvers) {
+ 		xrayDefaultIndex: config.XrayDefaultIndex,
+ 	}
+ 	r.defaultResolver = defaultResolver
+-	rs.Resolver = r
++	rs.Resolver = scopedResolver(config, r)
+ 
+ 	if len(config.ProxyServer) != 0 {
+ 		rs.ProxyResolver = &Resolver{
+diff --git a/dns/xray_scope.go b/dns/xray_scope.go
+new file mode 100644
+index 0000000..d002f7f
+--- /dev/null
++++ b/dns/xray_scope.go
+@@ -0,0 +1,40 @@
++package dns
++
++type ScopeServers struct {
++	Main   []NameServer
++	Policy []Policy
++	Index  *int
++}
++
++type ScopeConfig struct {
++	Now      func() string
++	Branches map[string]ScopeServers
++}
++
++// Resolve the selection before cache reads, refreshes and dual-stack fanout.
++// A child never consults the selector again during a lookup.
++type resolverScopes struct {
++	now      func() string
++	primary  *Resolver
++	children map[string]*Resolver
++}
++
++func (s *resolverScopes) current() *Resolver {
++	if child := s.children[s.now()]; child != nil {
++		return child
++	}
++	return s.primary
++}
++
++func scopedResolver(cfg Config, primary *Resolver) *Resolver {
++	scopes := cfg.XrayScopes
++	if scopes == nil {
++		return primary
++	}
++	s := &resolverScopes{scopes.Now, primary, make(map[string]*Resolver)}
++	for name, branch := range scopes.Branches {
++		child := Config{Main: branch.Main, Policy: branch.Policy, XrayDefaultIndex: branch.Index, Default: cfg.Default, IPv6: cfg.IPv6, IPv6Timeout: cfg.IPv6Timeout, CacheMaxSize: 128}
++		s.children[name] = NewResolver(child).Resolver
++	}
++	return &Resolver{scopes: s, main: primary.main, ipv6: primary.ipv6, ipv6Timeout: primary.ipv6Timeout}
++}
+diff --git a/hub/executor/executor.go b/hub/executor/executor.go
+index 6360d5e..f8caa6a 100644
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -255,6 +255,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
+ 		FallbackIPFilter:     c.FallbackIPFilter,
+ 		FallbackDomainFilter: c.FallbackDomainFilter,
+ 		FallbackLazyQuery:    c.FallbackLazyQuery,
++		XrayScopes:           c.XrayScopes,
+ 		XrayDefaultIndex:     c.XrayDefaultIndex,
+ 		Default:              c.DefaultNameserver,
+ 		Policy:               c.NameServerPolicy,
