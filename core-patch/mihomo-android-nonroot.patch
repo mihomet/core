@@ -28849,3 +28849,131 @@ index 846069c..fb2d2fa 100644
  		{CapabilityXrayDNSOrder, 1},
  		{CapabilityXrayRoutingIPs, 1},
  		{CapabilityXrayKeepAlive, 1},
+diff --git a/dns/platform_address.go b/dns/platform_address.go
+new file mode 100644
+index 0000000..4a1d7ce
+--- /dev/null
++++ b/dns/platform_address.go
+@@ -0,0 +1,53 @@
++package dns
++
++import (
++	"context"
++	"errors"
++	D "github.com/miekg/dns"
++	"net/netip"
++)
++
++type platformAddressClient struct {
++	lookup func(context.Context, string, string) ([]netip.Addr, error)
++}
++
++func (p platformAddressClient) Address() string  { return "platform" }
++func (p platformAddressClient) ResetConnection() {}
++func (p platformAddressClient) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, error) {
++	if ctx.Err() != nil {
++		return nil, ctx.Err()
++	}
++	if len(m.Question) != 1 || m.Question[0].Qclass != D.ClassINET {
++		return nil, errors.New("invalid system question")
++	}
++	q := m.Question[0]
++	network := "ip4"
++	if q.Qtype == D.TypeAAAA {
++		network = "ip6"
++	} else if q.Qtype != D.TypeA {
++		return nil, errors.New("system address lookup only supports A and AAAA")
++	}
++	ips, err := p.lookup(ctx, network, q.Name)
++	if err != nil {
++		return nil, err
++	}
++	if ctx.Err() != nil {
++		return nil, ctx.Err()
++	}
++	reply := new(D.Msg).SetReply(m)
++	reply.RecursionAvailable = true
++	// getaddrinfo supplies no TTL. Keep this synthetic record short-lived.
++	header := D.RR_Header{Name: q.Name, Rrtype: q.Qtype, Class: q.Qclass, Ttl: 5}
++	for _, ip := range ips {
++		if q.Qtype == D.TypeA && ip.Unmap().Is4() {
++			reply.Answer = append(reply.Answer, &D.A{Hdr: header, A: ip.Unmap().AsSlice()})
++		}
++		if q.Qtype == D.TypeAAAA && ip.Is6() && !ip.Is4In6() && ip.Zone() == "" {
++			reply.Answer = append(reply.Answer, &D.AAAA{Hdr: header, AAAA: ip.AsSlice()})
++		}
++	}
++	if len(reply.Answer) == 0 {
++		return nil, errors.New("system resolver returned no matching addresses")
++	}
++	return reply, nil
++}
+diff --git a/dns/platform_address_test.go b/dns/platform_address_test.go
+new file mode 100644
+index 0000000..2afc6b4
+--- /dev/null
++++ b/dns/platform_address_test.go
+@@ -0,0 +1,34 @@
++package dns
++
++import (
++	"context"
++	D "github.com/miekg/dns"
++	"net/netip"
++	"testing"
++)
++
++func TestPlatformAddress(t *testing.T) {
++	calls := ""
++	client := platformAddressClient{lookup: func(ctx context.Context, n, h string) ([]netip.Addr, error) {
++		if h != "edge.invalid." {
++			t.Fatal(h)
++		}
++		calls += n
++		return []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::1")}, nil
++	}}
++	for _, q := range []uint16{D.TypeA, D.TypeAAAA} {
++		m := new(D.Msg).SetQuestion("edge.invalid.", q)
++		reply, err := client.ExchangeContext(context.Background(), m)
++		if err != nil || reply.Id != m.Id || len(reply.Answer) != 1 || reply.Answer[0].Header().Rrtype != q || len(m.Answer) != 0 {
++			t.Fatal(err, reply)
++		}
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	if _, err := client.ExchangeContext(ctx, new(D.Msg).SetQuestion("edge.invalid.", D.TypeA)); err == nil {
++		t.Fatal("cancel")
++	}
++	if _, err := client.ExchangeContext(context.Background(), new(D.Msg).SetQuestion("edge.invalid.", D.TypeHTTPS)); err == nil || calls != "ip4ip6" {
++		t.Fatal(calls)
++	}
++}
+diff --git a/dns/system_common.go b/dns/system_common.go
+index e6dabdc..2413b0e 100644
+--- a/dns/system_common.go
++++ b/dns/system_common.go
+@@ -1,4 +1,4 @@
+-//go:build !(android && cmfa)
++//go:build !android || (!cmfa && !cgo)
+ 
+ package dns
+ 
+diff --git a/dns/system_native_android.go b/dns/system_native_android.go
+new file mode 100644
+index 0000000..f83adbc
+--- /dev/null
++++ b/dns/system_native_android.go
+@@ -0,0 +1,13 @@
++//go:build android && cgo && !cmfa
++
++package dns
++
++import "net"
++
++// The standalone Android executable has no resolv.conf or CMFA DNS bridge.
++// Use Bionic's network-aware resolver only for explicitly configured system
++// requests. The global net.DefaultResolver is deliberately disabled in main.
++func (c *systemClient) getDnsClients() ([]dnsClient, error) {
++	return []dnsClient{platformAddressClient{lookup: new(net.Resolver).LookupNetIP}}, nil
++}
++func (c *systemClient) ResetConnection() {}
