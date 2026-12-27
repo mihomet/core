@@ -28247,3 +28247,119 @@ index 0000000..f109ed6
 +		t.Fatal("empty answer matched")
 +	}
 +}
+diff --git a/adapter/adapter.go b/adapter/adapter.go
+index fbcfb5b..8bda119 100644
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -223,6 +223,14 @@ func (p *Proxy) URLTestRaw(ctx context.Context, url string, expectedStatus utils
+ 	return duration, err
+ }
+ 
++type getProbeKey struct{}
++
++// WithGETProbe is scoped to one manual controller measurement. Background
++// checks and observatories continue using HEAD, even on the same proxy.
++func WithGETProbe(ctx context.Context) context.Context {
++	return context.WithValue(ctx, getProbeKey{}, true)
++}
++
+ func (p *Proxy) urlTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16], unifiedDelay bool, clientTimeout time.Duration) (duration time.Duration, satisfied bool, err error) {
+ 	addr, err := urlToMetadata(url)
+ 	if err != nil {
+@@ -247,7 +255,11 @@ func (p *Proxy) urlTest(ctx context.Context, url string, expectedStatus utils.In
+ 		}
+ 	}()
+ 
+-	req, err := http.NewRequest(http.MethodHead, url, nil)
++	method := http.MethodHead
++	if clientTimeout != 0 && ctx.Value(getProbeKey{}) == true {
++		method = http.MethodGet
++	}
++	req, err := http.NewRequest(method, url, nil)
+ 	if err != nil {
+ 		return
+ 	}
+@@ -291,7 +303,8 @@ func (p *Proxy) urlTest(ctx context.Context, url string, expectedStatus utils.In
+ 
+ 	_ = resp.Body.Close()
+ 
+-	if unifiedDelay {
++	// Do not drain an arbitrary GET body or reuse a closed one-shot connection.
++	if unifiedDelay && (method == http.MethodHead || resp.ContentLength == 0 && !resp.Close) {
+ 		second := time.Now()
+ 		var ignoredErr error
+ 		var secondResp *http.Response
+diff --git a/adapter/healthcheck_raw_test.go b/adapter/healthcheck_raw_test.go
+index 3f8667e..39aed2e 100644
+--- a/adapter/healthcheck_raw_test.go
++++ b/adapter/healthcheck_raw_test.go
+@@ -208,3 +208,40 @@ func TestHealthCheckRawCancellationDuringProxyDial(t *testing.T) {
+ 		t.Fatal("canceled dial polluted legacy history")
+ 	}
+ }
++
++func TestManualGETProbe(t *testing.T) {
++	var gets, heads atomic.Int32
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.Method {
++		case http.MethodHead:
++			heads.Add(1)
++			panic(http.ErrAbortHandler)
++		case http.MethodGet:
++			gets.Add(1)
++			w.WriteHeader(http.StatusNoContent)
++		default:
++			t.Errorf("unexpected method %s", r.Method)
++		}
++	}))
++	defer server.Close()
++	proxy := adapter.NewProxy(outbound.NewDirect())
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	expected, _ := utils.NewUnsignedRanges[uint16]("204")
++	if _, err := proxy.URLTest(ctx, server.URL, expected); err == nil {
++		t.Fatal("HEAD unexpectedly succeeded")
++	}
++	manual := adapter.WithGETProbe(ctx)
++	if ms, err := proxy.URLTest(manual, server.URL, expected); err != nil || ms == 0 {
++		t.Fatalf("GET: %d %v", ms, err)
++	}
++	if _, err := proxy.URLTestRaw(manual, server.URL, expected); err == nil {
++		t.Fatal("raw probe changed method")
++	}
++	if _, err := proxy.URLTest(ctx, server.URL, expected); err == nil {
++		t.Fatal("GET leaked to next probe")
++	}
++	if gets.Load() < 1 || heads.Load() != 3 {
++		t.Fatalf("GET %d HEAD %d", gets.Load(), heads.Load())
++	}
++}
+diff --git a/hub/route/proxies.go b/hub/route/proxies.go
+index e8623b5..f9d6836 100644
+--- a/hub/route/proxies.go
++++ b/hub/route/proxies.go
+@@ -6,6 +6,7 @@ import (
+ 	"strconv"
+ 	"time"
+ 
++	"github.com/metacubex/mihomo/adapter"
+ 	"github.com/metacubex/mihomo/adapter/outboundgroup"
+ 	"github.com/metacubex/mihomo/common/utils"
+ 	"github.com/metacubex/mihomo/component/profile/cachefile"
+@@ -125,6 +126,16 @@ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
+ 	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
+ 	defer cancel()
+ 
++	switch query.Get("method") {
++	case "", http.MethodHead:
++	case http.MethodGet:
++		ctx = adapter.WithGETProbe(ctx)
++	default:
++		render.Status(r, http.StatusBadRequest)
++		render.JSON(w, r, ErrBadRequest)
++		return
++	}
++
+ 	delay, err := proxy.URLTest(ctx, url, expectedStatus)
+ 	if ctx.Err() != nil {
+ 		render.Status(r, http.StatusGatewayTimeout)
