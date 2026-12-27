@@ -27737,3 +27737,254 @@ index 0000000..5ee7944
 +		}
 +	}
 +}
+diff --git a/adapter/outbound/trojan.go b/adapter/outbound/trojan.go
+index cc0e538..5f5dcd5 100644
+--- a/adapter/outbound/trojan.go
++++ b/adapter/outbound/trojan.go
+@@ -45,7 +45,8 @@ type Trojan struct {
+ }
+ 
+ type TrojanOption struct {
+-	XrayFragment string `proxy:"xray-fragment,omitempty"`
++	XrayKeepAlive string `proxy:"xray-keep-alive,omitempty"`
++	XrayFragment  string `proxy:"xray-fragment,omitempty"`
+ 	BasicOption
+ 	Name              string           `proxy:"name"`
+ 	Server            string           `proxy:"server"`
+@@ -309,7 +310,11 @@ func NewTrojan(option TrojanOption) (*Trojan, error) {
+ 		option:      &option,
+ 		hexPassword: trojan.Key(option.Password),
+ 	}
+-	t.dialer = option.NewDialer(t.DialOptions())
++	outboundDialer, dialErr := option.BasicOption.xrayDialer(option.XrayKeepAlive, option.Network, t.DialOptions())
++	if dialErr != nil {
++		return nil, dialErr
++	}
++	t.dialer = outboundDialer
+ 
+ 	var err error
+ 	t.fragment, err = xrayfragment.Parse(option.XrayFragment, option.Network, true)
+diff --git a/adapter/outbound/vless.go b/adapter/outbound/vless.go
+index f8def13..ab04cc8 100644
+--- a/adapter/outbound/vless.go
++++ b/adapter/outbound/vless.go
+@@ -61,8 +61,9 @@ type Vless struct {
+ }
+ 
+ type VlessOption struct {
+-	XrayFragment string `proxy:"xray-fragment,omitempty"`
+-	XrayMux      string `proxy:"xray-mux,omitempty"`
++	XrayKeepAlive string `proxy:"xray-keep-alive,omitempty"`
++	XrayFragment  string `proxy:"xray-fragment,omitempty"`
++	XrayMux       string `proxy:"xray-mux,omitempty"`
+ 	BasicOption
+ 	Name              string            `proxy:"name"`
+ 	Server            string            `proxy:"server"`
+@@ -575,7 +576,11 @@ func NewVless(option VlessOption) (*Vless, error) {
+ 		client: client,
+ 		option: &option,
+ 	}
+-	v.dialer = option.NewDialer(v.DialOptions())
++	outboundDialer, dialErr := option.BasicOption.xrayDialer(option.XrayKeepAlive, option.Network, v.DialOptions())
++	if dialErr != nil {
++		return nil, dialErr
++	}
++	v.dialer = outboundDialer
+ 
+ 	v.fragment, err = xrayfragment.Parse(option.XrayFragment, option.Network, option.TLS)
+ 	if err != nil {
+diff --git a/adapter/outbound/xray_keepalive.go b/adapter/outbound/xray_keepalive.go
+new file mode 100644
+index 0000000..55deca0
+--- /dev/null
++++ b/adapter/outbound/xray_keepalive.go
+@@ -0,0 +1,21 @@
++package outbound
++
++import (
++	"errors"
++	"github.com/metacubex/mihomo/component/dialer"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++func (b *BasicOption) xrayDialer(value, network string, opts []dialer.Option) (C.Dialer, error) {
++	if value == "" {
++		return b.NewDialer(opts), nil
++	}
++	if b.DialerProxy != "" || b.DialerForAPI != nil || !(network == "" || network == "tcp" || network == "ws" || network == "grpc") {
++		return nil, errors.New("Xray TCP keepalive requires an unchained TCP dialer")
++	}
++	timer, err := dialer.XrayKeepAlive(value)
++	if err != nil {
++		return nil, err
++	}
++	return b.NewDialer(append(opts, timer)), nil
++}
+diff --git a/component/dialer/dialer.go b/component/dialer/dialer.go
+index 6a05c8b..7aeea3f 100644
+--- a/component/dialer/dialer.go
++++ b/component/dialer/dialer.go
+@@ -154,7 +154,11 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
+ 	}
+ 
+ 	dialer := netDialer.(*net.Dialer)
+-	keepalive.SetNetDialer(dialer)
++	if opt.xrayTimers != nil && (network == "tcp" || network == "tcp4" || network == "tcp6") {
++		opt.xrayTimers.apply(dialer)
++	} else {
++		keepalive.SetNetDialer(dialer)
++	}
+ 	mptcp.SetNetDialer(dialer, opt.mpTcp)
+ 
+ 	if DefaultSocketHook != nil { // ignore interfaceName, routingMark and tfo when DefaultSocketHook not null (in CMFA)
+diff --git a/component/dialer/options.go b/component/dialer/options.go
+index c1c622d..50b60ec 100644
+--- a/component/dialer/options.go
++++ b/component/dialer/options.go
+@@ -31,6 +31,7 @@ func (f NetDialerFunc) DialContext(ctx context.Context, network, address string)
+ }
+ 
+ type option struct {
++	xrayTimers    *tcpTimers
+ 	interfaceName string
+ 	fallbackBind  bool
+ 	addrReuse     bool
+diff --git a/component/dialer/xray_keepalive.go b/component/dialer/xray_keepalive.go
+new file mode 100644
+index 0000000..58c8088
+--- /dev/null
++++ b/component/dialer/xray_keepalive.go
+@@ -0,0 +1,40 @@
++//go:build go1.23
++
++package dialer
++
++import (
++	"errors"
++	"net"
++	"strconv"
++	"strings"
++	"time"
++)
++
++// Xray uses 45 seconds for an unspecified timer. A negative timer disables
++// probes unless the other timer is positive, which Xray refuses.
++func XrayKeepAlive(value string) (Option, error) {
++	left, right, ok := strings.Cut(value, ":")
++	a, e := strconv.ParseInt(left, 10, 32)
++	b, f := strconv.ParseInt(right, 10, 32)
++	if !ok || e != nil || f != nil || strconv.FormatInt(a, 10) != left || strconv.FormatInt(b, 10) != right || a > 32767 || b > 32767 || a*b < 0 {
++		return nil, errors.New("invalid Xray TCP keepalive timers")
++	}
++	config := net.KeepAliveConfig{Enable: a >= 0 && b >= 0, Idle: 45 * time.Second, Interval: 45 * time.Second, Count: -1}
++	if a > 0 {
++		config.Idle = time.Duration(a) * time.Second
++	}
++	if b > 0 {
++		config.Interval = time.Duration(b) * time.Second
++	}
++	return func(opt *option) { opt.xrayTimers = &tcpTimers{config} }, nil
++}
++
++type tcpTimers struct{ config net.KeepAliveConfig }
++
++func (t *tcpTimers) apply(d *net.Dialer) {
++	d.KeepAliveConfig = t.config
++	d.KeepAlive = 0
++	if !t.config.Enable {
++		d.KeepAlive = -1
++	}
++}
+diff --git a/component/dialer/xray_keepalive_linux_test.go b/component/dialer/xray_keepalive_linux_test.go
+new file mode 100644
+index 0000000..1716318
+--- /dev/null
++++ b/component/dialer/xray_keepalive_linux_test.go
+@@ -0,0 +1,67 @@
++package dialer
++
++import (
++	"context"
++	"golang.org/x/sys/unix"
++	"net"
++	"testing"
++	"time"
++)
++
++func TestXrayKeepAlive(t *testing.T) {
++	listener, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	read := func(options ...Option) [3]int {
++		c, err := DialContext(ctx, "tcp4", listener.Addr().String(), options...)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer c.Close()
++		raw, err := c.(*net.TCPConn).SyscallConn()
++		if err != nil {
++			t.Fatal(err)
++		}
++		var got [3]int
++		err = raw.Control(func(fd uintptr) {
++			for i, key := range []int{unix.SO_KEEPALIVE, unix.TCP_KEEPIDLE, unix.TCP_KEEPINTVL} {
++				level := unix.IPPROTO_TCP
++				if i == 0 {
++					level = unix.SOL_SOCKET
++				}
++				n, e := unix.GetsockoptInt(int(fd), level, key)
++				if e != nil {
++					t.Error(e)
++				}
++				got[i] = n
++			}
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return got
++	}
++	before := read()
++	for value, want := range map[string][3]int{"30:10": {1, 30, 10}, "0:8": {1, 45, 8}, "9:0": {1, 9, 45}, "0:0": {1, 45, 45}, "-1:0": {0, 0, 0}} {
++		option, e := XrayKeepAlive(value)
++		if e != nil {
++			t.Fatal(e)
++		}
++		got := read(option)
++		if got[0] != want[0] || want[0] == 1 && got != want {
++			t.Fatal(value, got)
++		}
++		if read() != before {
++			t.Fatal("global keepalive changed")
++		}
++	}
++	for _, value := range []string{"1:-1", "-1:10", "32768:0", "0:01", "0:", "1:2:3"} {
++		if _, e := XrayKeepAlive(value); e == nil {
++			t.Fatal(value)
++		}
++	}
++}
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index 30837b5..fc9199c 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -8,6 +8,7 @@ import (
+ const (
+ 	// Linux also implements the same local transport for standalone clients/tests.
+ 	SupportsAndroidUIDSocket        = runtime.GOOS == "android" || runtime.GOOS == "linux"
++	CapabilityXrayKeepAlive         = "mihomet.tcp.xray-keep-alive"
+ 	CapabilityXrayFragment          = "mihomet.tls.xray-fragment"
+ 	CapabilityXrayMux               = "mihomet.vless.xray-mux"
+ 	CapabilityRealitySpiderPath     = "mihomet.reality.spider-path"
+@@ -43,6 +44,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityXrayBitTorrent, 1},
+ 		{CapabilityRealitySpiderPath, 1},
+ 		{CapabilityXrayMux, 1},
++		{CapabilityXrayKeepAlive, 1},
+ 		{CapabilityXrayFragment, 1},
+ 		{CapabilityRealityMLDSA65, 1},
+ 		{CapabilityXrayObservatoryFinite, 1},

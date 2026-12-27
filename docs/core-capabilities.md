@@ -1,7 +1,6 @@
 # Executable capability contract, schema 1
 
-For the [current integration](xray-runtime-compatibility-plan.md), Android and
-Linux report five revision-1 IDs. The initial two, finite observatories,
+The [initial integration](xray-runtime-compatibility-plan.md) reported five revision-1 IDs on Android and Linux. The initial two, finite observatories,
 scoped subjects and Android UID matching are documented in order below.
 The example reports and test matrices are specific to their named stages.
 
@@ -11,6 +10,20 @@ are separate gates. Accepted parent: `84085003dfbec903e0b5f275aa49233cb7b0f06d`;
 its 289,580-byte canonical patch is an exact prefix of the stage 4 patch (SHA-256
 `a4c7cce005ba1c297486ae7ccf50a1c4e46e8cc9844b1041e5f6615996748083`).
 Stage 4 Mihomo source: `0455d0d28c4526937380505153e65a843d8612e8` / v1.19.34.
+
+## Additional protocol branch capabilities
+
+These IDs each use revision 1. Check the selected executable before using a
+setting. Older cores can ignore unknown proxy keys, so a client should also
+write the corresponding `required-capabilities` entries.
+
+| ID | Supported subset |
+|---|---|
+| `mihomet.routing.xray-bittorrent` | Xray BitTorrent protocol rule |
+| `mihomet.reality.spider-path` | Simple REALITY `spider-path` without query parameters |
+| `mihomet.vless.xray-mux` | VLESS TCP or WebSocket, `xray-mux: "8:16:reject"` for TCP and XUDP concurrency and UDP/443 policy. Zero TCP selects eight streams. Zero XUDP shares the TCP pool. |
+| `mihomet.tls.xray-fragment` | VLESS with TLS or Trojan on TCP, WebSocket or gRPC. `xray-fragment: "tlshello:10-20,20:0:4"` specifies length ranges, delays in milliseconds and maximum splits. Reuse the last range for subsequent segments. A single zero delay combines records into one write. |
+| `mihomet.tcp.xray-keep-alive` | VLESS and Trojan on TCP, WebSocket or gRPC without a dialer proxy. `xray-keep-alive: "30:10"` sets idle and interval in seconds on this outbound only. Zero selects 45 seconds. Negative disables probes. Opposite signs are invalid. |
 
 ## Discovery schema and source of truth
 
