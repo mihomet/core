@@ -26084,3 +26084,181 @@ index 0000000..c30f58c
 +		b[idx] = old
 +	}
 +}
+diff --git a/adapter/outbound/reality.go b/adapter/outbound/reality.go
+index 29a116f..417303c 100644
+--- a/adapter/outbound/reality.go
++++ b/adapter/outbound/reality.go
+@@ -14,6 +14,7 @@ import (
+ var ErrInvalidMLDSA65Key = errors.New("invalid REALITY ML-DSA-65 verification key")
+ 
+ type RealityOptions struct {
++	SpiderPath    string `proxy:"spider-path,omitempty"`
+ 	PublicKey     string `proxy:"public-key"`
+ 	ShortID       string `proxy:"short-id,omitempty"`
+ 	Mldsa65Verify string `proxy:"mldsa65-verify,omitempty"`
+@@ -22,11 +23,14 @@ type RealityOptions struct {
+ }
+ 
+ func (o RealityOptions) Parse() (*tlsC.RealityConfig, error) {
++	if o.SpiderPath != "" && (o.PublicKey == "" || !tlsC.ValidRealitySpiderPath(o.SpiderPath)) {
++		return nil, errors.New("invalid REALITY fallback path")
++	}
+ 	if o.Mldsa65Verify != "" && o.PublicKey == "" {
+ 		return nil, errors.New("REALITY ML-DSA-65 verification requires public-key")
+ 	}
+ 	if o.PublicKey != "" {
+-		config := new(tlsC.RealityConfig)
++		config := &tlsC.RealityConfig{SpiderPath: o.SpiderPath}
+ 		// Modern Xray servers with ML-DSA require the hybrid ClientHello share.
+ 		config.SupportX25519MLKEM768 = o.SupportX25519MLKEM768 || o.Mldsa65Verify != ""
+ 
+diff --git a/adapter/outbound/reality_spider_test.go b/adapter/outbound/reality_spider_test.go
+new file mode 100644
+index 0000000..c9b7be0
+--- /dev/null
++++ b/adapter/outbound/reality_spider_test.go
+@@ -0,0 +1,23 @@
++package outbound
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestRealitySpiderOptions(t *testing.T) {
++	opts := RealityOptions{PublicKey: strings.Repeat("A", 43), SpiderPath: "/example"}
++	cfg, err := opts.Parse()
++	if err != nil || cfg == nil || cfg.SpiderPath != "/example" {
++		t.Fatal("missing fallback path")
++	}
++	opts.SpiderPath = "//other.invalid"
++	if _, err := opts.Parse(); err == nil || strings.Contains(err.Error(), "other.invalid") {
++		t.Fatal("unsafe fallback path or diagnostic")
++	}
++	opts.SpiderPath = "/example"
++	opts.PublicKey = ""
++	if _, err := opts.Parse(); err == nil {
++		t.Fatal("accepted path without REALITY")
++	}
++}
+diff --git a/component/tls/reality.go b/component/tls/reality.go
+index 0df4cfc..13c19fa 100644
+--- a/component/tls/reality.go
++++ b/component/tls/reality.go
+@@ -30,8 +30,9 @@ import (
+ const RealityMaxShortIDLen = 8
+ 
+ type RealityConfig struct {
+-	PublicKey *ecdh.PublicKey
+-	ShortID   [RealityMaxShortIDLen]byte
++	SpiderPath string
++	PublicKey  *ecdh.PublicKey
++	ShortID    [RealityMaxShortIDLen]byte
+ 
+ 	// Mldsa65Verify enables the optional Xray REALITY ML-DSA-65
+ 	// certificate-extension verification (mldsa65Verify).
+@@ -129,7 +130,7 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
+ 		log.Debugln("REALITY Authentication: %v, AEAD: %T", verifier.verified, aeadCipher)
+ 
+ 		if !verifier.verified {
+-			go realityClientFallback(uConn, uConfig.ServerName, fingerprint)
++			go realityClientFallback(uConn, uConfig.ServerName, fingerprint, realityConfig.SpiderPath)
+ 			return nil, errors.New("REALITY authentication failed")
+ 		}
+ 
+@@ -137,7 +138,33 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
+ 	}
+ }
+ 
+-func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.ClientHelloID) {
++// ValidRealitySpiderPath accepts only a same-origin literal path. Query options
++// that control Xray's subsequent requests are not ordinary URL parameters.
++func ValidRealitySpiderPath(path string) bool {
++	if len(path) == 0 || len(path) > 2048 || path[0] != '/' || strings.HasPrefix(path, "//") {
++		return false
++	}
++	for _, r := range path {
++		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("/._~-", r)) {
++			return false
++		}
++	}
++	return true
++}
++
++func realityFallbackRequest(serverName, path string) (*http.Request, error) {
++	if path != "" && !ValidRealitySpiderPath(path) {
++		return nil, errors.New("invalid REALITY fallback path")
++	}
++	req, err := http.NewRequest("GET", "https://"+serverName, nil)
++	if err != nil {
++		return nil, err
++	}
++	req.URL.Path = path
++	return req, nil
++}
++
++func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.ClientHelloID, path string) {
+ 	defer uConn.Close()
+ 	// use h2c mode to disallow the net/http fallback to http1.1
+ 	//
+@@ -154,7 +181,10 @@ func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.C
+ 			Protocols: protocols,
+ 		},
+ 	}
+-	request, err := http.NewRequest("GET", "https://"+serverName, nil)
++	if path != "" {
++		client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
++	}
++	request, err := realityFallbackRequest(serverName, path)
+ 	if err != nil {
+ 		return
+ 	}
+diff --git a/component/tls/reality_spider_test.go b/component/tls/reality_spider_test.go
+new file mode 100644
+index 0000000..4b88710
+--- /dev/null
++++ b/component/tls/reality_spider_test.go
+@@ -0,0 +1,23 @@
++package tls
++
++import "testing"
++
++func TestRealitySpiderRequest(t *testing.T) {
++	for _, path := range []string{"", "/", "/example/a-b_c.1~"} {
++		req, err := realityFallbackRequest("example.invalid", path)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if path == "" {
++			path = "/"
++		}
++		if req.URL.Host != "example.invalid" || req.URL.RequestURI() != path || req.Method != "GET" {
++			t.Fatal("wrong fallback request")
++		}
++	}
++	for _, path := range []string{"https://other.invalid", "//other.invalid", "/x?c=1", "/x#fragment", "/a%20b", "/a\\b", "/x\r\n"} {
++		if _, err := realityFallbackRequest("example.invalid", path); err == nil {
++			t.Error("accepted invalid path")
++		}
++	}
++}
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index 2df055c..ae894f8 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -8,6 +8,7 @@ import (
+ const (
+ 	// Linux also implements the same local transport for standalone clients/tests.
+ 	SupportsAndroidUIDSocket        = runtime.GOOS == "android" || runtime.GOOS == "linux"
++	CapabilityRealitySpiderPath     = "mihomet.reality.spider-path"
+ 	CapabilityXrayBitTorrent        = "mihomet.routing.xray-bittorrent"
+ 	CapabilityAndroidUID            = "mihomet.android.connection-owner-uid"
+ 	CapabilityXrayScopedSubjects    = "mihomet.least-load.scoped-subjects"
+@@ -38,6 +39,7 @@ func CoreCapabilities() CapabilityReport {
+ 	report := CapabilityReport{Meta, Version, 1, "mihomet-core", []Capability{
+ 		{CapabilityNativeLeastLoad, 1},
+ 		{CapabilityXrayBitTorrent, 1},
++		{CapabilityRealitySpiderPath, 1},
+ 		{CapabilityRealityMLDSA65, 1},
+ 		{CapabilityXrayObservatoryFinite, 1},
+ 		{CapabilityXrayScopedSubjects, 1},
