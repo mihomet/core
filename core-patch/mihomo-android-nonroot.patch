@@ -29887,3 +29887,251 @@ index f8caa6a..13c28ab 100644
  }
  
  func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
+diff --git a/config/config.go b/config/config.go
+index 8ecc40a..b324da1 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -161,6 +161,7 @@ type DNS struct {
+ 	FallbackLazyQuery     bool
+ 	XrayScopes            *dns.ScopeConfig
+ 	XrayDefaultIndex      *int
++	XraySkipFallback      []bool
+ 	Listen                string
+ 	ListenRoutingMark     int
+ 	EnhancedMode          C.DNSMode
+@@ -237,6 +238,7 @@ type RawDNS struct {
+ 	FallbackFilter               RawFallbackFilter                   `yaml:"fallback-filter" json:"fallback-filter"`
+ 	IPv4Only                     bool                                `yaml:"xray-ipv4-only" json:"xray-ipv4-only"`
+ 	XrayBranches                 map[string]RawDNSBranch             `yaml:"xray-scopes" json:"xray-scopes"`
++	XraySkipFallback             []bool                              `yaml:"xray-skip-fallback" json:"xray-skip-fallback"`
+ 	XrayDefaultIndex             *int                                `yaml:"xray-default-index" json:"xray-default-index"`
+ 	FallbackLazyQuery            bool                                `yaml:"fallback-lazy-query" json:"fallback-lazy-query"`
+ 	Listen                       string                              `yaml:"listen" json:"listen"`
+@@ -1591,6 +1593,12 @@ func parseDNS(rawCfg *RawConfig, ruleProviders map[string]P.RuleProvider) (*DNS,
+ 		return nil, err
+ 	}
+ 
++	if cfg.XraySkipFallback != nil {
++		if cfg.XrayDefaultIndex == nil || len(cfg.XraySkipFallback) != len(dnsCfg.NameServer)+len(dnsCfg.NameServerPolicy) {
++			return nil, fmt.Errorf("invalid Xray DNS fallback flags")
++		}
++		dnsCfg.XraySkipFallback = cfg.XraySkipFallback
++	}
+ 	if idx := cfg.XrayDefaultIndex; idx != nil {
+ 		policies := dnsCfg.NameServerPolicy
+ 		if len(dnsCfg.NameServer) == 0 || len(dnsCfg.Fallback) != 0 || len(policies) < 1 || len(policies)+len(dnsCfg.NameServer) > 32 || *idx < 0 || *idx > len(policies) {
+diff --git a/config/xray_dns_scope.go b/config/xray_dns_scope.go
+index cc46d93..4bd771c 100644
+--- a/config/xray_dns_scope.go
++++ b/config/xray_dns_scope.go
+@@ -14,7 +14,8 @@ import (
+ )
+ 
+ type RawDNSBranch struct {
+-	IPv4Only bool `yaml:"xray-ipv4-only" json:"xray-ipv4-only"`
++	XraySkipFallback []bool `yaml:"xray-skip-fallback" json:"xray-skip-fallback"`
++	IPv4Only         bool   `yaml:"xray-ipv4-only" json:"xray-ipv4-only"`
+ 
+ 	Hosts  map[string][]string                 `yaml:"hosts" json:"hosts"`
+ 	Main   []string                            `yaml:"nameserver" json:"nameserver"`
+@@ -57,6 +58,9 @@ func bindDNSBranches(raw RawDNS, cfg *DNS, rules []C.Rule, providers map[string]
+ 		if err != nil {
+ 			return err
+ 		}
++		if branch.XraySkipFallback != nil && len(branch.XraySkipFallback) != len(main)+len(policy) {
++			return fmt.Errorf("invalid Xray DNS branch fallback flags")
++		}
+ 		if len(main) == 0 || len(policy) == 0 || len(policy)+len(main) > 32 || *branch.Index < 0 || *branch.Index > len(policy) {
+ 			return fmt.Errorf("invalid Xray DNS branch order")
+ 		}
+@@ -92,7 +96,7 @@ func bindDNSBranches(raw RawDNS, cfg *DNS, rules []C.Rule, providers map[string]
+ 			}
+ 			scopes.Hosts[name] = tree
+ 		}
+-		scopes.Branches[name] = dns.ScopeServers{IPv4Only: branch.IPv4Only, Main: main, Policy: policy, Index: branch.Index}
++		scopes.Branches[name] = dns.ScopeServers{SkipFallback: branch.XraySkipFallback, IPv4Only: branch.IPv4Only, Main: main, Policy: policy, Index: branch.Index}
+ 	}
+ 	cfg.XrayScopes = scopes
+ 	return nil
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index e0d4d39..4ffefe6 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -9,6 +9,7 @@ const (
+ 	// Linux also implements the same local transport for standalone clients/tests.
+ 	SupportsAndroidUIDSocket        = runtime.GOOS == "android" || runtime.GOOS == "linux"
+ 	CapabilityXrayUseIP             = "mihomet.direct.xray-use-ip"
++	CapabilityXraySkipFallback      = "mihomet.dns.xray-skip-fallback"
+ 	CapabilityXrayScopedHosts       = "mihomet.dns.xray-scoped-hosts"
+ 	CapabilityXrayDNSScopes         = "mihomet.dns.xray-scopes"
+ 	CapabilityXrayDNSOrder          = "mihomet.dns.xray-order"
+@@ -52,6 +53,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityXrayMux, 1},
+ 		{CapabilityXrayUseIP, 1},
+ 		{CapabilityXrayScopedHosts, 1},
++		{CapabilityXraySkipFallback, 1},
+ 		{CapabilityXrayDNSScopes, 1},
+ 		{CapabilityXrayDNSOrder, 1},
+ 		{CapabilityXrayRoutingScopes, 1},
+diff --git a/dns/resolver.go b/dns/resolver.go
+index 1acf3ef..65b783a 100644
+--- a/dns/resolver.go
++++ b/dns/resolver.go
+@@ -47,6 +47,7 @@ type Resolver struct {
+ 	fallbackDomainFilters []C.DomainMatcher
+ 	fallbackIPFilters     []C.IpMatcher
+ 	fallbackLazyQuery     bool
++	xraySkipFallback      []bool
+ 	xrayDefaultIndex      *int
+ 	cacheMu               sync.Mutex
+ 	group                 *singleflight.Group[*D.Msg]
+@@ -558,6 +559,7 @@ type Config struct {
+ 	FallbackDomainFilter []C.DomainMatcher
+ 	FallbackLazyQuery    bool
+ 	XrayScopes           *ScopeConfig
++	XraySkipFallback     []bool
+ 	XrayDefaultIndex     *int
+ 	Policy               []Policy
+ 	ProxyServerPolicy    []Policy
+@@ -680,6 +682,7 @@ func NewResolver(config Config) (rs Resolvers) {
+ 		cache:            config.newCache(),
+ 		ipv6Timeout:      time.Duration(config.IPv6Timeout) * time.Millisecond,
+ 		policy:           makePolicy(config.Policy),
++		xraySkipFallback: config.XraySkipFallback,
+ 		xrayDefaultIndex: config.XrayDefaultIndex,
+ 	}
+ 	r.defaultResolver = defaultResolver
+diff --git a/dns/xray_order.go b/dns/xray_order.go
+index 43bad1d..960119d 100644
+--- a/dns/xray_order.go
++++ b/dns/xray_order.go
+@@ -9,7 +9,7 @@ import (
+ 	D "github.com/miekg/dns"
+ )
+ 
+-// Xray queries matching servers first, then all unused servers in source
++// Xray queries matching servers first, then eligible unused servers in source
+ // order. Unqualified servers keep their original consecutive positions.
+ func (r *Resolver) xrayExchange(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+ 	domain := strings.ToLower(msgToDomain(m))
+@@ -17,9 +17,27 @@ func (r *Resolver) xrayExchange(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+ 	if len(r.main) == 0 || *r.xrayDefaultIndex < 0 || *r.xrayDefaultIndex > len(r.policy) {
+ 		return nil, errors.New("invalid Xray DNS default")
+ 	}
++	if r.xraySkipFallback != nil && len(r.xraySkipFallback) != len(r.main)+len(r.policy) {
++		return nil, errors.New("invalid Xray DNS fallback flags")
++	}
++	var first dnsClient
++	position := 0
++	visit := func(client dnsClient, matched bool) {
++		if position == 0 {
++			first = client
++		}
++		if matched {
++			preferred = append(preferred, client)
++		} else if r.xraySkipFallback == nil || !r.xraySkipFallback[position] {
++			rest = append(rest, client)
++		}
++		position++
++	}
+ 	for i := 0; i <= len(r.policy); i++ {
+ 		if i == *r.xrayDefaultIndex {
+-			rest = append(rest, r.main...)
++			for _, client := range r.main {
++				visit(client, false)
++			}
+ 		}
+ 		if i == len(r.policy) {
+ 			break
+@@ -28,11 +46,11 @@ func (r *Resolver) xrayExchange(ctx context.Context, m *D.Msg) (*D.Msg, error) {
+ 		if !ok || len(p.dnsClients) != 1 {
+ 			return nil, errors.New("invalid Xray DNS policy")
+ 		}
+-		if p.matcher.MatchDomain(domain) {
+-			preferred = append(preferred, p.dnsClients[0])
+-		} else {
+-			rest = append(rest, p.dnsClients[0])
+-		}
++		visit(p.dnsClients[0], p.matcher.MatchDomain(domain))
++	}
++	// Xray uses the first configured server if every server was excluded.
++	if len(preferred)+len(rest) == 0 {
++		rest = append(rest, first)
+ 	}
+ 	var negative *D.Msg
+ 	last := errors.New("no usable Xray DNS response")
+diff --git a/dns/xray_order_test.go b/dns/xray_order_test.go
+index fea7b74..d9a0839 100644
+--- a/dns/xray_order_test.go
++++ b/dns/xray_order_test.go
+@@ -89,3 +89,29 @@ func TestXrayOrderConsecutiveDefaults(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestXraySkipFallback(t *testing.T) {
++	for _, tc := range []struct {
++		domain, want string
++		flags        []bool
++	}{
++		{"match.test.", "dbc", []bool{true, false, false, true}},
++		{"other.test.", "bc", []bool{true, false, false, true}},
++		{"other.test.", "ac", []bool{false, true, false, true}},
++		{"other.test.", "a", []bool{true, true, true, true}},
++		{"match.test.", "d", []bool{true, true, true, true}},
++		{"match.test.", "", []bool{true}},
++	} {
++		var calls string
++		client := func(id string) dnsClient { return orderClient{id, &calls, "empty"} }
++		index := 1
++		r := Resolver{xrayDefaultIndex: &index, xraySkipFallback: tc.flags, main: []dnsClient{client("b"), client("c")}, policy: []dnsPolicy{
++			domainMatcherPolicy{orderMatcher("none.test"), []dnsClient{client("a")}},
++			domainMatcherPolicy{orderMatcher("match.test"), []dnsClient{client("d")}},
++		}}
++		_, err := r.ipExchange(context.Background(), new(D.Msg).SetQuestion(tc.domain, D.TypeA))
++		if calls != tc.want || (err != nil) != (tc.want == "") {
++			t.Fatalf("calls=%s want=%s err=%v", calls, tc.want, err)
++		}
++	}
++}
+diff --git a/dns/xray_scope.go b/dns/xray_scope.go
+index c766918..454a513 100644
+--- a/dns/xray_scope.go
++++ b/dns/xray_scope.go
+@@ -6,10 +6,11 @@ import (
+ )
+ 
+ type ScopeServers struct {
+-	IPv4Only bool
+-	Main     []NameServer
+-	Policy   []Policy
+-	Index    *int
++	SkipFallback []bool
++	IPv4Only     bool
++	Main         []NameServer
++	Policy       []Policy
++	Index        *int
+ }
+ 
+ type ScopeConfig struct {
+@@ -42,7 +43,7 @@ func scopedResolver(cfg Config, primary *Resolver) *Resolver {
+ 	primary.scopedIPv4Only = scopes.IPv4Only || !cfg.IPv6
+ 	s := &resolverScopes{scopes.Now, primary, make(map[string]*Resolver)}
+ 	for name, branch := range scopes.Branches {
+-		child := Config{Main: branch.Main, Policy: branch.Policy, XrayDefaultIndex: branch.Index, Default: cfg.Default, IPv6: cfg.IPv6, IPv6Timeout: cfg.IPv6Timeout, CacheMaxSize: 128}
++		child := Config{XraySkipFallback: branch.SkipFallback, Main: branch.Main, Policy: branch.Policy, XrayDefaultIndex: branch.Index, Default: cfg.Default, IPv6: cfg.IPv6, IPv6Timeout: cfg.IPv6Timeout, CacheMaxSize: 128}
+ 		s.children[name] = NewResolver(child).Resolver
+ 		s.children[name].scopedIPv4Only = branch.IPv4Only || !cfg.IPv6
+ 	}
+diff --git a/hub/executor/executor.go b/hub/executor/executor.go
+index 13c28ab..251b74a 100644
+--- a/hub/executor/executor.go
++++ b/hub/executor/executor.go
+@@ -256,6 +256,7 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
+ 		FallbackDomainFilter: c.FallbackDomainFilter,
+ 		FallbackLazyQuery:    c.FallbackLazyQuery,
+ 		XrayScopes:           c.XrayScopes,
++		XraySkipFallback:     c.XraySkipFallback,
+ 		XrayDefaultIndex:     c.XrayDefaultIndex,
+ 		Default:              c.DefaultNameserver,
+ 		Policy:               c.NameServerPolicy,
