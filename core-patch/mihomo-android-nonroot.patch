@@ -30955,3 +30955,291 @@ index c71ef3f..825f598 100644
  		if localAddr == nil {
  			err = ErrAddressNotSupported
  		} else {
+diff --git a/component/sniffer/dispatcher.go b/component/sniffer/dispatcher.go
+index 6ac70bc..f0c8b22 100644
+--- a/component/sniffer/dispatcher.go
++++ b/component/sniffer/dispatcher.go
+@@ -4,6 +4,7 @@ import (
+ 	"bufio"
+ 	"context"
+ 	"errors"
++	"github.com/metacubex/mihomo/common/utils"
+ 	"io"
+ 	"net/netip"
+ 	"time"
+@@ -30,6 +31,9 @@ var (
+ const maxSniffBufferSize = 64 * 1024
+ 
+ type Dispatcher struct {
++	local           func(*C.Metadata) string
++	variants        map[string]*Dispatcher
++	forceLocal      bool
+ 	enable          bool
+ 	sniffers        []configuredSniffer
+ 	forceDomain     []C.DomainMatcher
+@@ -73,7 +77,19 @@ func (sd *Dispatcher) shouldOverride(metadata *C.Metadata) bool {
+ 	return sd.forceSniff(metadata)
+ }
+ 
++func (sd *Dispatcher) forFlow(metadata *C.Metadata) *Dispatcher {
++	if sd.local != nil {
++		if local := sd.variants[sd.local(metadata)]; local != nil {
++			return local
++		}
++	}
++	return sd
++}
++
+ func (sd *Dispatcher) forceSniff(metadata *C.Metadata) bool {
++	if sd.forceLocal {
++		return true
++	}
+ 	for _, matcher := range sd.forceDomain {
+ 		if matcher.MatchDomain(metadata.Host) {
+ 			return true
+@@ -87,6 +103,7 @@ func (sd *Dispatcher) forceSniff(metadata *C.Metadata) bool {
+ // This function must be non-blocking, and any blocking operations should be done in the wrapped packetSender.
+ func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSender) C.PacketSender {
+ 	metadata := packet.Metadata()
++	sd = sd.forFlow(metadata)
+ 	if sd.shouldOverride(metadata) {
+ 		for _, current := range sd.sniffers {
+ 			if current.supportsNetwork(C.UDP) {
+@@ -125,6 +142,7 @@ func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSend
+ 
+ // TCPSniff returns true if the connection is sniffed to have a domain
+ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool {
++	sd = sd.forFlow(metadata)
+ 	if sd.shouldOverride(metadata) {
+ 		inWhitelist := false
+ 		for _, current := range sd.sniffers {
+@@ -338,6 +356,7 @@ func (sd *Dispatcher) cacheSniffFailed(metadata *C.Metadata) {
+ }
+ 
+ type Config struct {
++	Local           func(*C.Metadata) string `json:"-" yaml:"-"`
+ 	Enable          bool
+ 	Sniffers        map[sniffer.Type]SnifferConfig
+ 	ForceDomain     []C.DomainMatcher
+@@ -393,6 +412,19 @@ func NewDispatcher(snifferConfig *Config) (*Dispatcher, error) {
+ 		}
+ 	}
+ 
++	if snifferConfig.Local != nil {
++		dispatcher.local = snifferConfig.Local
++		dispatcher.variants = make(map[string]*Dispatcher, 2)
++		for _, mode := range []string{"route", "replace"} {
++			opts := SnifferConfig{Ports: utils.IntRanges[uint16]{utils.NewRange[uint16](1, 65535)}, OverrideDest: mode == "replace"}
++			sub, err := NewDispatcher(&Config{Enable: true, Sniffers: map[sniffer.Type]SnifferConfig{sniffer.TLS: opts, sniffer.HTTP: opts, sniffer.QUIC: opts}})
++			if err != nil {
++				return nil, err
++			}
++			sub.forceLocal = true
++			dispatcher.variants[mode] = sub
++		}
++	}
+ 	return &dispatcher, nil
+ }
+ 
+diff --git a/config/config.go b/config/config.go
+index c690b0b..cc04cfc 100644
+--- a/config/config.go
++++ b/config/config.go
+@@ -387,16 +387,17 @@ type RawGeoXUrl struct {
+ }
+ 
+ type RawSniffer struct {
+-	Enable          bool     `yaml:"enable" json:"enable"`
+-	OverrideDest    bool     `yaml:"override-destination" json:"override-destination"`
+-	Sniffing        []string `yaml:"sniffing" json:"sniffing"`
+-	ForceDomain     []string `yaml:"force-domain" json:"force-domain"`
+-	SkipSrcAddress  []string `yaml:"skip-src-address" json:"skip-src-address"`
+-	SkipDstAddress  []string `yaml:"skip-dst-address" json:"skip-dst-address"`
+-	SkipDomain      []string `yaml:"skip-domain" json:"skip-domain"`
+-	Ports           []string `yaml:"port-whitelist" json:"port-whitelist"`
+-	ForceDnsMapping bool     `yaml:"force-dns-mapping" json:"force-dns-mapping"`
+-	ParsePureIp     bool     `yaml:"parse-pure-ip" json:"parse-pure-ip"`
++	Local           *localSniffConfig `yaml:"xray-local" json:"xray-local"`
++	Enable          bool              `yaml:"enable" json:"enable"`
++	OverrideDest    bool              `yaml:"override-destination" json:"override-destination"`
++	Sniffing        []string          `yaml:"sniffing" json:"sniffing"`
++	ForceDomain     []string          `yaml:"force-domain" json:"force-domain"`
++	SkipSrcAddress  []string          `yaml:"skip-src-address" json:"skip-src-address"`
++	SkipDstAddress  []string          `yaml:"skip-dst-address" json:"skip-dst-address"`
++	SkipDomain      []string          `yaml:"skip-domain" json:"skip-domain"`
++	Ports           []string          `yaml:"port-whitelist" json:"port-whitelist"`
++	ForceDnsMapping bool              `yaml:"force-dns-mapping" json:"force-dns-mapping"`
++	ParsePureIp     bool              `yaml:"parse-pure-ip" json:"parse-pure-ip"`
+ 
+ 	Sniff map[string]RawSniffingConfig `yaml:"sniff" json:"sniff"`
+ }
+@@ -800,6 +801,9 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
+ 		return nil, err
+ 	}
+ 
++	if err := bindLocalSniff(rawCfg, config); err != nil {
++		return nil, err
++	}
+ 	elapsedTime := time.Since(startTime) / time.Millisecond                     // duration in ms
+ 	log.Infoln("Initial configuration complete, total time: %dms", elapsedTime) //Segment finished in xxm
+ 
+diff --git a/config/local_sniff.go b/config/local_sniff.go
+new file mode 100644
+index 0000000..0c5e00c
+--- /dev/null
++++ b/config/local_sniff.go
+@@ -0,0 +1,84 @@
++package config
++
++import (
++	"fmt"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/listener/inbound"
++)
++
++type localModes struct {
++	Socks string `yaml:"socks" json:"socks"`
++	HTTP  string `yaml:"http" json:"http"`
++}
++
++func (m localModes) valid() bool {
++	return (m.Socks == "route" || m.Socks == "replace") && (m.HTTP == "route" || m.HTTP == "replace")
++}
++
++type localSniffConfig struct {
++	Listener string                `yaml:"listener" json:"listener"`
++	Default  localModes            `yaml:"default" json:"default"`
++	Branches map[string]localModes `yaml:"branches" json:"branches"`
++}
++
++// Only the app-owned authenticated mixed socket may opt into replacing
++// destinations. Global sniffing for TUN or transparent traffic is unchanged.
++func bindLocalSniff(raw *RawConfig, cfg *Config) error {
++	s := raw.Sniffer.Local
++	if s == nil {
++		return nil
++	}
++	reject := fmt.Errorf("invalid Xray local sniffer policy")
++	if !cfg.Sniffer.Enable || s.Listener == "" || !s.Default.valid() || !hasRequiredCapability(raw.RequiredCapabilities, C.CapabilityLocalSniff) {
++		return reject
++	}
++	l := cfg.Listeners[s.Listener]
++	if l == nil {
++		return reject
++	}
++	mixed, ok := l.Config().(*inbound.MixedOption)
++	if !ok || !mixed.AuthAssociate {
++		return reject
++	}
++	var scope *scopeRule
++	for _, r := range cfg.Rules {
++		if w, ok := r.(C.RuleWrapper); ok {
++			r = w.Unwrap()
++		}
++		if b, ok := r.(*scopeRule); ok {
++			if scope != nil {
++				return reject
++			}
++			scope = b
++		}
++	}
++	if scope == nil && len(s.Branches) > 0 || scope != nil && len(scope.branches) != len(s.Branches) {
++		return reject
++	}
++	for k, mode := range s.Branches {
++		if _, ok := scope.branches[k]; !ok || !mode.valid() {
++			return reject
++		}
++	}
++	cfg.Sniffer.Local = func(m *C.Metadata) string {
++		if m.InName != s.Listener || m.InUser == "" || !m.SrcIP.IsLoopback() {
++			return ""
++		}
++		mode := s.Default
++		if scope != nil {
++			m.XrayLocalScope = scope
++			m.XrayLocalMember = scope.selector.Now()
++			if b, ok := s.Branches[m.XrayLocalMember]; ok {
++				mode = b
++			}
++		}
++		switch m.Type {
++		case C.SOCKS5:
++			return mode.Socks
++		case C.HTTP, C.HTTPS:
++			return mode.HTTP
++		}
++		return ""
++	}
++	return nil
++}
+diff --git a/config/xray_scope.go b/config/xray_scope.go
+index bf9745f..e0dcbd6 100644
+--- a/config/xray_scope.go
++++ b/config/xray_scope.go
+@@ -19,7 +19,14 @@ func (s *scopeRule) Adapter() string         { return "REJECT" }
+ func (s *scopeRule) Payload() string         { return s.selector.Name() }
+ func (s *scopeRule) ProviderNames() []string { return nil }
+ func (s *scopeRule) Match(m *C.Metadata, h C.RuleMatchHelper) (bool, string) {
+-	branch, ok := s.branches[s.selector.Now()]
++	member := s.selector.Now()
++	if m.XrayLocalScope != nil {
++		if m.XrayLocalScope != s {
++			return true, "REJECT"
++		}
++		member = m.XrayLocalMember
++	}
++	branch, ok := s.branches[member]
+ 	if !ok {
+ 		return false, ""
+ 	}
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index e347eeb..1782ae0 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -16,6 +16,7 @@ const (
+ 	CapabilityXrayDNSOrder          = "mihomet.dns.xray-order"
+ 	CapabilityXrayRoutingScopes     = "mihomet.routing.xray-scopes"
+ 	CapabilityXrayRoutingIPs        = "mihomet.routing.xray-ips"
++	CapabilityLocalSniff            = "mihomet.local.xray-sniff"
+ 	CapabilityLocalAuth             = "mihomet.local.auth-associate"
+ 	CapabilityXrayWsHeartbeat       = "mihomet.ws.xray-heartbeat"
+ 	CapabilityXrayKeepAlive         = "mihomet.tcp.xray-keep-alive"
+@@ -63,6 +64,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityXrayRoutingScopes, 1},
+ 		{CapabilityXrayRoutingIPs, 1},
+ 		{CapabilityXrayKeepAlive, 1},
++		{CapabilityLocalSniff, 1},
+ 		{CapabilityLocalAuth, 1},
+ 		{CapabilityXrayWsHeartbeat, 1},
+ 		{CapabilityXrayFragment, 1},
+diff --git a/constant/metadata.go b/constant/metadata.go
+index c4d4e72..5642f85 100644
+--- a/constant/metadata.go
++++ b/constant/metadata.go
+@@ -224,8 +224,10 @@ type Metadata struct {
+ 	SniffHost string `json:"sniffHost"`
+ 
+ 	// Keep diagnostics private even when owner lookup misses or the rules change.
+-	XrayBitTorrent bool `json:"-"`
+-	PrivateUID     bool `json:"-"`
++	XrayBitTorrent  bool   `json:"-"`
++	XrayLocalScope  Rule   `json:"-"`
++	XrayLocalMember string `json:"-"`
++	PrivateUID      bool   `json:"-"`
+ }
+ 
+ func (m *Metadata) RemoteAddress() string {
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index b6cd585..b655cac 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -634,7 +634,7 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 	if sniffingEnable && snifferDispatcher.Enable() {
+ 		// Try to sniff a domain when `preHandleMetadata` failed, this is usually
+ 		// caused by a "Fake DNS record missing" error when enhanced-mode is fake-ip.
+-		if snifferDispatcher.TCPSniff(conn, metadata) {
++		if snifferDispatcher.TCPSniff(conn, metadata) && (metadata.XrayLocalScope == nil || metadata.Host != "") {
+ 			// we now have a domain name
+ 			preHandleFailed = false
+ 		}
