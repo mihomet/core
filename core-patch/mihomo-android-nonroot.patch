@@ -30387,3 +30387,296 @@ index 251b74a..9fb839b 100644
  		XraySkipFallback:     c.XraySkipFallback,
  		XrayDefaultIndex:     c.XrayDefaultIndex,
  		Default:              c.DefaultNameserver,
+diff --git a/adapter/outbound/trojan.go b/adapter/outbound/trojan.go
+index 5f5dcd5..74e5220 100644
+--- a/adapter/outbound/trojan.go
++++ b/adapter/outbound/trojan.go
+@@ -91,6 +91,7 @@ func (t *Trojan) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.
+ 			Host:                     host,
+ 			Port:                     port,
+ 			Path:                     t.option.WSOpts.Path,
++			XrayHeartbeat:            t.option.WSOpts.XrayHeartbeat,
+ 			MaxEarlyData:             t.option.WSOpts.MaxEarlyData,
+ 			EarlyDataHeaderName:      t.option.WSOpts.EarlyDataHeaderName,
+ 			V2rayHttpUpgrade:         t.option.WSOpts.V2rayHttpUpgrade,
+diff --git a/adapter/outbound/vless.go b/adapter/outbound/vless.go
+index ab04cc8..3777c0f 100644
+--- a/adapter/outbound/vless.go
++++ b/adapter/outbound/vless.go
+@@ -189,6 +189,7 @@ func (v *Vless) openStream(ctx context.Context, c net.Conn, metadata *C.Metadata
+ 			Host:                     host,
+ 			Port:                     port,
+ 			Path:                     v.option.WSOpts.Path,
++			XrayHeartbeat:            v.option.WSOpts.XrayHeartbeat,
+ 			MaxEarlyData:             v.option.WSOpts.MaxEarlyData,
+ 			EarlyDataHeaderName:      v.option.WSOpts.EarlyDataHeaderName,
+ 			V2rayHttpUpgrade:         v.option.WSOpts.V2rayHttpUpgrade,
+diff --git a/adapter/outbound/vmess.go b/adapter/outbound/vmess.go
+index 7a4845c..ec5c4a9 100644
+--- a/adapter/outbound/vmess.go
++++ b/adapter/outbound/vmess.go
+@@ -163,6 +163,7 @@ type GrpcOptions struct {
+ }
+ 
+ type WSOptions struct {
++	XrayHeartbeat            uint32            `proxy:"xray-heartbeat,omitempty"`
+ 	Path                     string            `proxy:"path,omitempty"`
+ 	Headers                  map[string]string `proxy:"headers,omitempty"`
+ 	MaxEarlyData             int               `proxy:"max-early-data,omitempty"`
+@@ -179,6 +180,7 @@ func (v *Vmess) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
+ 			Host:                     host,
+ 			Port:                     port,
+ 			Path:                     v.option.WSOpts.Path,
++			XrayHeartbeat:            v.option.WSOpts.XrayHeartbeat,
+ 			MaxEarlyData:             v.option.WSOpts.MaxEarlyData,
+ 			EarlyDataHeaderName:      v.option.WSOpts.EarlyDataHeaderName,
+ 			V2rayHttpUpgrade:         v.option.WSOpts.V2rayHttpUpgrade,
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index 6fba9c4..fc07605 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -16,6 +16,7 @@ const (
+ 	CapabilityXrayDNSOrder          = "mihomet.dns.xray-order"
+ 	CapabilityXrayRoutingScopes     = "mihomet.routing.xray-scopes"
+ 	CapabilityXrayRoutingIPs        = "mihomet.routing.xray-ips"
++	CapabilityXrayWsHeartbeat       = "mihomet.ws.xray-heartbeat"
+ 	CapabilityXrayKeepAlive         = "mihomet.tcp.xray-keep-alive"
+ 	CapabilityXrayFragment          = "mihomet.tls.xray-fragment"
+ 	CapabilityXrayMux               = "mihomet.vless.xray-mux"
+@@ -61,6 +62,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityXrayRoutingScopes, 1},
+ 		{CapabilityXrayRoutingIPs, 1},
+ 		{CapabilityXrayKeepAlive, 1},
++		{CapabilityXrayWsHeartbeat, 1},
+ 		{CapabilityXrayFragment, 1},
+ 		{CapabilityRealityMLDSA65, 1},
+ 		{CapabilityXrayObservatoryFinite, 1},
+diff --git a/transport/vmess/websocket.go b/transport/vmess/websocket.go
+index 3e8c3ee..c5f9f9a 100644
+--- a/transport/vmess/websocket.go
++++ b/transport/vmess/websocket.go
+@@ -14,6 +14,7 @@ import (
+ 	"net/url"
+ 	"strconv"
+ 	"strings"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/buf"
+@@ -30,6 +31,9 @@ import (
+ )
+ 
+ type websocketConn struct {
++	writeMu   sync.Mutex
++	closed    chan struct{}
++	closeOnce sync.Once
+ 	net.Conn
+ 	state          ws.State
+ 	reader         *wsutil.Reader
+@@ -48,6 +52,7 @@ type websocketWithEarlyDataConn struct {
+ }
+ 
+ type WebsocketConfig struct {
++	XrayHeartbeat            uint32
+ 	Host                     string
+ 	Port                     string
+ 	Path                     string
+@@ -102,8 +107,47 @@ func (wsc *websocketConn) Read(b []byte) (n int, err error) {
+ 	}
+ }
+ 
++// Serialize complete frames, including buffered writes and automatic control replies.
++type controlWriter struct{ c *websocketConn }
++
++func (w controlWriter) Write(b []byte) (int, error) {
++	w.c.writeMu.Lock()
++	defer w.c.writeMu.Unlock()
++	return w.c.Conn.Write(b)
++}
++
++func (wsc *websocketConn) startHeartbeat(period time.Duration) {
++	wsc.closed = make(chan struct{})
++	go func() {
++		timer := time.NewTimer(period)
++		defer timer.Stop()
++		for {
++			select {
++			case <-wsc.closed:
++				return
++			case <-timer.C:
++				wsc.writeMu.Lock()
++				select {
++				case <-wsc.closed:
++					wsc.writeMu.Unlock()
++					return
++				default:
++				}
++				err := wsutil.WriteMessage(wsc.Conn, wsc.state, ws.OpPing, nil)
++				wsc.writeMu.Unlock()
++				if err != nil {
++					return
++				}
++				timer.Reset(period)
++			}
++		}
++	}()
++}
++
+ // Write implements io.Writer.
+ func (wsc *websocketConn) Write(b []byte) (n int, err error) {
++	wsc.writeMu.Lock()
++	defer wsc.writeMu.Unlock()
+ 	err = wsutil.WriteMessage(wsc.Conn, wsc.state, ws.OpBinary, b)
+ 	if err != nil {
+ 		return
+@@ -155,6 +199,8 @@ func (wsc *websocketConn) WriteBuffer(buffer *buf.Buffer) error {
+ 		N.MaskWebSocket(maskKey, data)
+ 	}
+ 
++	wsc.writeMu.Lock()
++	defer wsc.writeMu.Unlock()
+ 	return wsc.rawWriter.WriteBuffer(buffer)
+ }
+ 
+@@ -167,9 +213,21 @@ func (wsc *websocketConn) Upstream() any {
+ }
+ 
+ func (wsc *websocketConn) Close() error {
+-	_ = wsc.Conn.SetWriteDeadline(time.Now().Add(time.Second * 5))
+-	_ = wsutil.WriteMessage(wsc.Conn, wsc.state, ws.OpClose, ws.NewCloseFrameBody(ws.StatusNormalClosure, ""))
+-	_ = wsc.Conn.Close()
++	wsc.closeOnce.Do(func() {
++		if wsc.closed != nil {
++			close(wsc.closed)
++		}
++		_ = wsc.Conn.SetWriteDeadline(time.Now().Add(time.Second * 5))
++		if !wsc.writeMu.TryLock() {
++			// An in-flight ping may be blocked on a peer that stopped reading.
++			abort := time.AfterFunc(250*time.Millisecond, func() { _ = wsc.Conn.Close() })
++			defer abort.Stop()
++			wsc.writeMu.Lock()
++		}
++		defer wsc.writeMu.Unlock()
++		_ = wsutil.WriteMessage(wsc.Conn, wsc.state, ws.OpClose, ws.NewCloseFrameBody(ws.StatusNormalClosure, ""))
++		_ = wsc.Conn.Close()
++	})
+ 	return nil
+ }
+ 
+@@ -483,7 +541,11 @@ func streamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig,
+ 		}
+ 	}
+ 
+-	conn = newWebsocketConn(bufferedConn, ws.StateClientSide)
++	client := newWebsocketConn(bufferedConn, ws.StateClientSide)
++	if c.XrayHeartbeat > 0 {
++		client.startHeartbeat(time.Duration(c.XrayHeartbeat) * time.Second)
++	}
++	conn = client
+ 	// websocketConn can't correct handle ReadDeadline
+ 	// so call N.NewDeadlineConn to add a safe wrapper
+ 	return N.NewDeadlineConn(conn), nil
+@@ -510,20 +572,10 @@ func StreamWebsocketConn(ctx context.Context, conn net.Conn, c *WebsocketConfig)
+ }
+ 
+ func newWebsocketConn(conn net.Conn, state ws.State) *websocketConn {
+-	controlHandler := wsutil.ControlFrameHandler(conn, state)
+-	return &websocketConn{
+-		Conn:  conn,
+-		state: state,
+-		reader: &wsutil.Reader{
+-			Source:          conn,
+-			State:           state,
+-			SkipHeaderCheck: true,
+-			CheckUTF8:       false,
+-			OnIntermediate:  controlHandler,
+-		},
+-		controlHandler: controlHandler,
+-		rawWriter:      N.NewExtendedWriter(conn),
+-	}
++	c := &websocketConn{Conn: conn, state: state, rawWriter: N.NewExtendedWriter(conn)}
++	c.controlHandler = wsutil.ControlFrameHandler(controlWriter{c}, state)
++	c.reader = &wsutil.Reader{Source: conn, State: state, SkipHeaderCheck: true, OnIntermediate: c.controlHandler}
++	return c
+ }
+ 
+ var replacer = strings.NewReplacer("+", "-", "/", "_", "=", "")
+diff --git a/transport/vmess/xray_heartbeat_test.go b/transport/vmess/xray_heartbeat_test.go
+new file mode 100644
+index 0000000..17187fe
+--- /dev/null
++++ b/transport/vmess/xray_heartbeat_test.go
+@@ -0,0 +1,73 @@
++package vmess
++
++import (
++	"bufio"
++	"context"
++	"fmt"
++	"net"
++	"net/http"
++	"testing"
++	"time"
++
++	"github.com/gobwas/ws"
++	N "github.com/metacubex/mihomo/common/net"
++)
++
++func TestXrayHeartbeatWire(t *testing.T) {
++	client, server := net.Pipe()
++	defer client.Close()
++	defer server.Close()
++	server.SetDeadline(time.Now().Add(5 * time.Second))
++	go func() {
++		req, err := http.ReadRequest(bufio.NewReader(server))
++		if err != nil {
++			server.Close()
++			return
++		}
++		fmt.Fprintf(server, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\n\r\n", N.GetWebSocketSecAccept(req.Header.Get("Sec-WebSocket-Key")))
++	}()
++	c, err := StreamWebsocketConn(context.Background(), client, &WebsocketConfig{Host: "example.invalid", Port: "80", Path: "/", Headers: make(map[string][]string), XrayHeartbeat: 1})
++	if err != nil {
++		t.Fatal(err)
++	}
++	start := time.Now()
++	for i := 0; i < 2; i++ {
++		f, err := ws.ReadFrame(server)
++		if err != nil || !f.Header.Masked || f.Header.OpCode != ws.OpPing || !f.Header.Fin || len(f.Payload) != 0 || time.Since(start) < 900*time.Millisecond {
++			t.Fatalf("invalid ping %v %v", f.Header, err)
++		}
++		start = time.Now()
++	}
++	done := make(chan error, 1)
++	go func() { done <- c.Close() }()
++	f, err := ws.ReadFrame(server)
++	if err != nil || f.Header.OpCode != ws.OpClose {
++		t.Fatalf("expected close %v %v", f.Header, err)
++	}
++	select {
++	case <-done:
++	case <-time.After(time.Second):
++		t.Fatal("close stalled")
++	}
++}
++
++func TestXrayHeartbeatBlockedClose(t *testing.T) {
++	client, server := net.Pipe()
++	defer server.Close()
++	c := newWebsocketConn(client, ws.StateClientSide)
++	if c.closed != nil {
++		t.Fatal("heartbeat enabled by default")
++	}
++	c.startHeartbeat(time.Millisecond)
++	server.SetReadDeadline(time.Now().Add(time.Second))
++	if _, err := server.Read(make([]byte, 1)); err != nil {
++		t.Fatal(err)
++	}
++	done := make(chan error, 1)
++	go func() { done <- c.Close() }()
++	select {
++	case <-done:
++	case <-time.After(time.Second):
++		t.Fatal("blocked ping prevented close")
++	}
++}
