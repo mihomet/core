@@ -30680,3 +30680,278 @@ index 0000000..17187fe
 +		t.Fatal("blocked ping prevented close")
 +	}
 +}
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index fc07605..e347eeb 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -16,6 +16,7 @@ const (
+ 	CapabilityXrayDNSOrder          = "mihomet.dns.xray-order"
+ 	CapabilityXrayRoutingScopes     = "mihomet.routing.xray-scopes"
+ 	CapabilityXrayRoutingIPs        = "mihomet.routing.xray-ips"
++	CapabilityLocalAuth             = "mihomet.local.auth-associate"
+ 	CapabilityXrayWsHeartbeat       = "mihomet.ws.xray-heartbeat"
+ 	CapabilityXrayKeepAlive         = "mihomet.tcp.xray-keep-alive"
+ 	CapabilityXrayFragment          = "mihomet.tls.xray-fragment"
+@@ -62,6 +63,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityXrayRoutingScopes, 1},
+ 		{CapabilityXrayRoutingIPs, 1},
+ 		{CapabilityXrayKeepAlive, 1},
++		{CapabilityLocalAuth, 1},
+ 		{CapabilityXrayWsHeartbeat, 1},
+ 		{CapabilityXrayFragment, 1},
+ 		{CapabilityRealityMLDSA65, 1},
+diff --git a/listener/config/auth.go b/listener/config/auth.go
+index 60f8ac4..cbb74c2 100644
+--- a/listener/config/auth.go
++++ b/listener/config/auth.go
+@@ -7,6 +7,7 @@ import (
+ 
+ // AuthServer for http/socks/mixed server
+ type AuthServer struct {
++	AuthAssociate  bool
+ 	Enable         bool
+ 	Listen         string
+ 	AuthStore      auth.AuthStore
+diff --git a/listener/inbound/mixed.go b/listener/inbound/mixed.go
+index 4508774..d9f498d 100644
+--- a/listener/inbound/mixed.go
++++ b/listener/inbound/mixed.go
+@@ -13,6 +13,7 @@ import (
+ )
+ 
+ type MixedOption struct {
++	AuthAssociate bool `inbound:"auth-associate,omitempty"`
+ 	BaseOption
+ 	Users          AuthUsers     `inbound:"users,omitempty"`
+ 	UDP            bool          `inbound:"udp,omitempty"`
+@@ -41,6 +42,11 @@ func NewMixed(options *MixedOption) (*Mixed, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if options.AuthAssociate {
++		if options.Listen != "127.0.0.1" || options.UDP || len(options.Users) != 1 || options.Users[0].Username == "" || options.Users[0].Password == "" {
++			return nil, errors.New("authenticated association requires loopback, one credential and no shared UDP listener")
++		}
++	}
+ 	return &Mixed{
+ 		Base:   base,
+ 		config: options,
+@@ -67,7 +73,7 @@ func (m *Mixed) Listen(tunnel C.Tunnel) error {
+ 	lc := m.ListenConfig()
+ 	for _, addr := range strings.Split(m.RawAddress(), ",") {
+ 		config := LC.AuthServer{
+-			Enable:         true,
++			Enable: true, AuthAssociate: m.config.AuthAssociate,
+ 			Listen:         addr,
+ 			AuthStore:      m.config.Users.GetAuthStore(),
+ 			Certificate:    m.config.Certificate,
+diff --git a/listener/mixed/mixed.go b/listener/mixed/mixed.go
+index 18a260e..b1d4040 100644
+--- a/listener/mixed/mixed.go
++++ b/listener/mixed/mixed.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"net"
++	"sync/atomic"
+ 
+ 	"github.com/metacubex/mihomo/adapter/inbound"
+ 	N "github.com/metacubex/mihomo/common/net"
+@@ -24,9 +25,10 @@ import (
+ )
+ 
+ type Listener struct {
++	cancel   context.CancelFunc
+ 	listener net.Listener
+ 	addr     string
+-	closed   bool
++	closed   atomic.Bool
+ }
+ 
+ // RawAddress implements C.Listener
+@@ -41,7 +43,10 @@ func (l *Listener) Address() string {
+ 
+ // Close implements C.Listener
+ func (l *Listener) Close() error {
+-	l.closed = true
++	if l.cancel != nil {
++		l.cancel()
++	}
++	l.closed.Store(true)
+ 	return l.listener.Close()
+ }
+ 
+@@ -119,11 +124,15 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
+ 		listener: l,
+ 		addr:     config.Listen,
+ 	}
++	var scoped context.Context
++	if config.AuthAssociate {
++		scoped, ml.cancel = context.WithCancel(context.Background())
++	}
+ 	go func() {
+ 		for {
+ 			c, err := ml.listener.Accept()
+ 			if err != nil {
+-				if ml.closed {
++				if ml.closed.Load() {
+ 					break
+ 				}
+ 				continue
+@@ -138,14 +147,22 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
+ 					store = authStore.Nil
+ 				}
+ 			}
+-			go handleConn(c, tunnel, store, additions...)
++			go handleConn(scoped, c, tunnel, store, additions...)
+ 		}
+ 	}()
+ 
+ 	return ml, nil
+ }
+ 
+-func handleConn(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
++func handleConn(scoped context.Context, conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
++	if scoped != nil {
++		if store == nil || store.Authenticator() == nil {
++			conn.Close()
++			return
++		}
++		stop := context.AfterFunc(scoped, func() { conn.Close() })
++		defer stop()
++	}
+ 	bufConn := N.NewBufferedConn(conn)
+ 	head, err := bufConn.Peek(1)
+ 	if err != nil {
+@@ -155,9 +172,17 @@ func handleConn(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions
+ 
+ 	switch head[0] {
+ 	case socks4.Version:
++		if scoped != nil {
++			conn.Close()
++			return
++		}
+ 		socks.HandleSocks4(bufConn, tunnel, store, additions...)
+ 	case socks5.Version:
+-		socks.HandleSocks5(bufConn, tunnel, store, additions...)
++		if scoped != nil {
++			socks.HandleAuthenticatedSocks5(bufConn, tunnel, store, additions...)
++		} else {
++			socks.HandleSocks5(bufConn, tunnel, store, additions...)
++		}
+ 	default:
+ 		http.HandleConn(bufConn, tunnel, store, additions...)
+ 	}
+diff --git a/listener/socks/associate.go b/listener/socks/associate.go
+new file mode 100644
+index 0000000..009d043
+--- /dev/null
++++ b/listener/socks/associate.go
+@@ -0,0 +1,62 @@
++package socks
++
++import (
++	"errors"
++	"io"
++	"net"
++
++	"github.com/metacubex/mihomo/adapter/inbound"
++	"github.com/metacubex/mihomo/component/auth"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/transport/socks5"
++)
++
++// Loopback clients share an IP. A wildcard port would allow an unrelated
++// process to claim the association by winning a first-packet race.
++func HandleAuthenticatedSocks5(conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
++	var relay *net.UDPConn
++	var peer *net.UDPAddr
++	defer func() {
++		if relay != nil {
++			relay.Close()
++		}
++	}()
++	target, cmd, user, err := socks5.ServerHandshakeWithRelay(conn, store.Authenticator(), func(addr socks5.Addr) (net.Addr, error) {
++		tcp, ok := conn.RemoteAddr().(*net.TCPAddr)
++		peer = addr.UDPAddr()
++		if !ok || !tcp.IP.Equal(net.IPv4(127, 0, 0, 1)) || peer == nil || peer.Port == 0 || (!peer.IP.IsUnspecified() && !peer.IP.Equal(tcp.IP)) {
++			return nil, errors.New("UDP association requires a bound client port on loopback")
++		}
++		peer.IP = tcp.IP
++		var err error
++		relay, err = net.ListenUDP("udp4", &net.UDPAddr{IP: tcp.IP})
++		if err != nil {
++			return nil, err
++		}
++		return relay.LocalAddr(), nil
++	})
++	if err != nil {
++		conn.Close()
++		return
++	}
++	additions = append(additions, inbound.WithInUser(user))
++	if cmd != socks5.CmdUDPAssociate {
++		tunnel.HandleTCPConn(inbound.NewSocket(target, conn, C.SOCKS5, additions...))
++		return
++	}
++	defer conn.Close()
++	go func() {
++		data := make([]byte, 65535)
++		for {
++			n, src, err := relay.ReadFromUDP(data)
++			if err != nil {
++				return
++			}
++			if !src.IP.Equal(peer.IP) || src.Port != peer.Port {
++				continue
++			}
++			handleSocksUDP(relay, tunnel, append([]byte(nil), data[:n]...), nil, src, additions...)
++		}
++	}()
++	io.Copy(io.Discard, conn)
++}
+diff --git a/transport/socks5/socks5.go b/transport/socks5/socks5.go
+index c71ef3f..825f598 100644
+--- a/transport/socks5/socks5.go
++++ b/transport/socks5/socks5.go
+@@ -107,6 +107,11 @@ type User struct {
+ 
+ // ServerHandshake fast-tracks SOCKS initialization to get target address to connect on server side.
+ func ServerHandshake(rw net.Conn, authenticator auth.Authenticator) (addr Addr, command Command, user string, err error) {
++	return ServerHandshakeWithRelay(rw, authenticator, nil)
++}
++
++// ServerHandshakeWithRelay allocates a private UDP relay only after password verification.
++func ServerHandshakeWithRelay(rw net.Conn, authenticator auth.Authenticator, relay func(Addr) (net.Addr, error)) (addr Addr, command Command, user string, err error) {
+ 	// Read RFC 1928 for request and reply structure and sizes.
+ 	buf := make([]byte, MaxAddrLen)
+ 	// read VER, NMETHODS, METHODS
+@@ -118,6 +123,11 @@ func ServerHandshake(rw net.Conn, authenticator auth.Authenticator) (addr Addr,
+ 		return
+ 	}
+ 
++	if relay != nil && (authenticator == nil || !bytes.Contains(buf[:nmethods], []byte{2})) {
++		rw.Write([]byte{5, 255})
++		err = errors.New("password authentication required")
++		return
++	}
+ 	if nmethods == 1 && buf[0] == 0x02 /* will use password */ && authenticator == nil {
+ 		authenticator = auth.AlwaysValid
+ 	}
+@@ -193,7 +203,15 @@ func ServerHandshake(rw net.Conn, authenticator auth.Authenticator) (addr Addr,
+ 	switch command {
+ 	case CmdConnect, CmdUDPAssociate:
+ 		// Acquire server listened address info
+-		localAddr := ParseAddrToSocksAddr(rw.LocalAddr())
++		bound := rw.LocalAddr()
++		if command == CmdUDPAssociate && relay != nil {
++			bound, err = relay(addr)
++			if err != nil {
++				rw.Write([]byte{5, 2, 0, 1, 0, 0, 0, 0, 0, 0})
++				return
++			}
++		}
++		localAddr := ParseAddrToSocksAddr(bound)
+ 		if localAddr == nil {
+ 			err = ErrAddressNotSupported
+ 		} else {
