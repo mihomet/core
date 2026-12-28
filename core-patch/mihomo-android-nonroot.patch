@@ -31243,3 +31243,205 @@ index b6cd585..b655cac 100644
  			// we now have a domain name
  			preHandleFailed = false
  		}
+diff --git a/config/local_sniff.go b/config/local_sniff.go
+index 0c5e00c..61c2671 100644
+--- a/config/local_sniff.go
++++ b/config/local_sniff.go
+@@ -24,6 +24,12 @@ type localSniffConfig struct {
+ // Only the app-owned authenticated mixed socket may opt into replacing
+ // destinations. Global sniffing for TUN or transparent traffic is unchanged.
+ func bindLocalSniff(raw *RawConfig, cfg *Config) error {
++	for _, l := range cfg.Listeners {
++		if m, ok := l.Config().(*inbound.MixedOption); ok && m.AuthHTTPPort != "" &&
++			(!hasRequiredCapability(raw.RequiredCapabilities, C.CapabilityLocalSplit) || !hasRequiredCapability(raw.RequiredCapabilities, C.CapabilityLocalAuth)) {
++			return fmt.Errorf("split local listener requires both local capabilities")
++		}
++	}
+ 	s := raw.Sniffer.Local
+ 	if s == nil {
+ 		return nil
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index 1782ae0..9a49242 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -17,6 +17,7 @@ const (
+ 	CapabilityXrayRoutingScopes     = "mihomet.routing.xray-scopes"
+ 	CapabilityXrayRoutingIPs        = "mihomet.routing.xray-ips"
+ 	CapabilityLocalSniff            = "mihomet.local.xray-sniff"
++	CapabilityLocalSplit            = "mihomet.local.split-ports"
+ 	CapabilityLocalAuth             = "mihomet.local.auth-associate"
+ 	CapabilityXrayWsHeartbeat       = "mihomet.ws.xray-heartbeat"
+ 	CapabilityXrayKeepAlive         = "mihomet.tcp.xray-keep-alive"
+@@ -66,6 +67,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityXrayKeepAlive, 1},
+ 		{CapabilityLocalSniff, 1},
+ 		{CapabilityLocalAuth, 1},
++		{CapabilityLocalSplit, 1},
+ 		{CapabilityXrayWsHeartbeat, 1},
+ 		{CapabilityXrayFragment, 1},
+ 		{CapabilityRealityMLDSA65, 1},
+diff --git a/listener/config/auth.go b/listener/config/auth.go
+index cbb74c2..1055396 100644
+--- a/listener/config/auth.go
++++ b/listener/config/auth.go
+@@ -8,6 +8,7 @@ import (
+ // AuthServer for http/socks/mixed server
+ type AuthServer struct {
+ 	AuthAssociate  bool
++	AuthProtocol   string
+ 	Enable         bool
+ 	Listen         string
+ 	AuthStore      auth.AuthStore
+diff --git a/listener/inbound/mixed.go b/listener/inbound/mixed.go
+index d9f498d..0aacf5b 100644
+--- a/listener/inbound/mixed.go
++++ b/listener/inbound/mixed.go
+@@ -3,6 +3,7 @@ package inbound
+ import (
+ 	"errors"
+ 	"fmt"
++	"strconv"
+ 	"strings"
+ 
+ 	C "github.com/metacubex/mihomo/constant"
+@@ -13,7 +14,8 @@ import (
+ )
+ 
+ type MixedOption struct {
+-	AuthAssociate bool `inbound:"auth-associate,omitempty"`
++	AuthHTTPPort  string `inbound:"auth-http-port,omitempty"`
++	AuthAssociate bool   `inbound:"auth-associate,omitempty"`
+ 	BaseOption
+ 	Users          AuthUsers     `inbound:"users,omitempty"`
+ 	UDP            bool          `inbound:"udp,omitempty"`
+@@ -47,6 +49,15 @@ func NewMixed(options *MixedOption) (*Mixed, error) {
+ 			return nil, errors.New("authenticated association requires loopback, one credential and no shared UDP listener")
+ 		}
+ 	}
++	if options.AuthHTTPPort != "" {
++		valid := func(s string) bool {
++			port, err := strconv.ParseUint(s, 10, 16)
++			return err == nil && port >= 1024 && strconv.FormatUint(port, 10) == s
++		}
++		if !options.AuthAssociate || !valid(options.Port) || !valid(options.AuthHTTPPort) || options.Port == options.AuthHTTPPort {
++			return nil, errors.New("separate HTTP port requires an authenticated local listener and two distinct unprivileged ports")
++		}
++	}
+ 	return &Mixed{
+ 		Base:   base,
+ 		config: options,
+@@ -71,7 +82,11 @@ func (m *Mixed) Address() string {
+ // Listen implements constant.InboundListener
+ func (m *Mixed) Listen(tunnel C.Tunnel) error {
+ 	lc := m.ListenConfig()
+-	for _, addr := range strings.Split(m.RawAddress(), ",") {
++	addresses := strings.Split(m.RawAddress(), ",")
++	if m.config.AuthHTTPPort != "" {
++		addresses = append(addresses, "127.0.0.1:"+m.config.AuthHTTPPort)
++	}
++	for i, addr := range addresses {
+ 		config := LC.AuthServer{
+ 			Enable: true, AuthAssociate: m.config.AuthAssociate,
+ 			Listen:         addr,
+@@ -83,8 +98,15 @@ func (m *Mixed) Listen(tunnel C.Tunnel) error {
+ 			EchKey:         m.config.EchKey,
+ 			RealityConfig:  m.config.RealityConfig.Build(),
+ 		}
++		if m.config.AuthHTTPPort != "" {
++			config.AuthProtocol = []string{"socks", "http"}[i]
++		}
+ 		l, err := mixed.NewWithConfig(config, lc, tunnel, m.Additions()...)
+ 		if err != nil {
++			if m.config.AuthHTTPPort != "" {
++				err = errors.Join(err, m.Close())
++				m.l = nil
++			}
+ 			return err
+ 		}
+ 		m.l = append(m.l, l)
+diff --git a/listener/inbound/mixed_split_test.go b/listener/inbound/mixed_split_test.go
+new file mode 100644
+index 0000000..a128ff5
+--- /dev/null
++++ b/listener/inbound/mixed_split_test.go
+@@ -0,0 +1,47 @@
++package inbound
++
++import (
++	"net"
++	"testing"
++)
++
++func TestSplitAuthPorts(t *testing.T) {
++	o := MixedOption{BaseOption: BaseOption{Listen: "127.0.0.1", Port: "22000"}, AuthAssociate: true, Users: AuthUsers{{Username: "user", Password: "pass"}}}
++	for _, port := range []string{"22000", "01234", "1023", "65536", "2000,3000", "3000-3001"} {
++		o.AuthHTTPPort = port
++		if _, err := NewMixed(&o); err == nil {
++			t.Errorf("accepted %q", port)
++		}
++	}
++	o.AuthHTTPPort = "22001"
++	o.AuthAssociate = false
++	if _, err := NewMixed(&o); err == nil {
++		t.Fatal("accepted unauthenticated split")
++	}
++	o.AuthAssociate = true
++	bind := func() net.Listener {
++		l, err := net.Listen("tcp4", "127.0.0.1:0")
++		if err != nil {
++			t.Fatal(err)
++		}
++		return l
++	}
++	first, second := bind(), bind()
++	defer second.Close()
++	_, o.Port, _ = net.SplitHostPort(first.Addr().String())
++	_, o.AuthHTTPPort, _ = net.SplitHostPort(second.Addr().String())
++	first.Close()
++	m, err := NewMixed(&o)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer m.Close()
++	if err = m.Listen(nil); err == nil {
++		t.Fatal("occupied HTTP socket accepted")
++	}
++	again, err := net.Listen("tcp4", first.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	again.Close()
++}
+diff --git a/listener/mixed/mixed.go b/listener/mixed/mixed.go
+index b1d4040..efd4316 100644
+--- a/listener/mixed/mixed.go
++++ b/listener/mixed/mixed.go
+@@ -147,14 +147,14 @@ func NewWithConfig(config LC.AuthServer, lc C.InboundListenConfig, tunnel C.Tunn
+ 					store = authStore.Nil
+ 				}
+ 			}
+-			go handleConn(scoped, c, tunnel, store, additions...)
++			go handleConn(scoped, config.AuthProtocol, c, tunnel, store, additions...)
+ 		}
+ 	}()
+ 
+ 	return ml, nil
+ }
+ 
+-func handleConn(scoped context.Context, conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
++func handleConn(scoped context.Context, protocol string, conn net.Conn, tunnel C.Tunnel, store auth.AuthStore, additions ...inbound.Addition) {
+ 	if scoped != nil {
+ 		if store == nil || store.Authenticator() == nil {
+ 			conn.Close()
+@@ -170,6 +170,11 @@ func handleConn(scoped context.Context, conn net.Conn, tunnel C.Tunnel, store au
+ 		return
+ 	}
+ 
++	// Both ports share a single listener identity for scoped sniffing.
++	if protocol != "" && (scoped == nil || protocol == "http" && head[0] == socks5.Version || protocol == "socks" && head[0] != socks5.Version) {
++		conn.Close()
++		return
++	}
+ 	switch head[0] {
+ 	case socks4.Version:
+ 		if scoped != nil {
