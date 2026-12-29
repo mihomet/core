@@ -31445,3 +31445,270 @@ index b1d4040..efd4316 100644
  	switch head[0] {
  	case socks4.Version:
  		if scoped != nil {
+diff --git a/adapter/outbound/dns.go b/adapter/outbound/dns.go
+index 2a2d07e..fe3fefe 100644
+--- a/adapter/outbound/dns.go
++++ b/adapter/outbound/dns.go
+@@ -2,6 +2,7 @@ package outbound
+ 
+ import (
+ 	"context"
++	"github.com/metacubex/mihomo/component/dialer"
+ 	"net"
+ 	"net/netip"
+ 	"time"
+@@ -15,17 +16,27 @@ import (
+ 
+ type Dns struct {
+ 	*Base
++	skip bool
+ }
+ 
+ type DnsOption struct {
+ 	BasicOption
++	Skip bool   `proxy:"xray-local-skip,omitempty"`
+ 	Name string `proxy:"name"`
+ }
+ 
++func (d *Dns) relayContext(md *C.Metadata, network string) context.Context {
++	ctx := context.Background()
++	if d.skip && md.AllowLocalDNS && md.InUser != "" && md.Host == "" && md.SrcIP.Unmap().IsLoopback() {
++		return resolver.WithOriginalDNS(ctx, network, md.AddrPort(), func(ctx context.Context, n, a string) (net.Conn, error) { return dialer.DialContext(ctx, n, a) })
++	}
++	return ctx
++}
++
+ // DialContext implements C.ProxyAdapter
+ func (d *Dns) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+ 	left, right := N.Pipe()
+-	go resolver.RelayDnsConn(context.Background(), right, 0)
++	go resolver.RelayDnsConn(d.relayContext(metadata, "tcp"), right, 0)
+ 	return NewConn(left, d), nil
+ }
+ 
+@@ -40,6 +51,8 @@ func (d *Dns) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.
+ 
+ 	return NewPacketConn(&dnsPacketConn{
+ 		response: make(chan dnsPacket, 1),
++		original: metadata.AddrPort(),
++		relay:    d.relayContext(metadata, "udp"),
+ 		ctx:      ctx,
+ 		cancel:   cancel,
+ 	}, d), nil
+@@ -61,6 +74,8 @@ type dnsPacket struct {
+ // dnsPacketConn implements net.PacketConn
+ type dnsPacketConn struct {
+ 	response chan dnsPacket
++	original netip.AddrPort
++	relay    context.Context
+ 	ctx      context.Context
+ 	cancel   context.CancelFunc
+ }
+@@ -104,7 +119,15 @@ func (d *dnsPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+ 	copy(buf, p) // avoid p be changed after WriteTo returned
+ 
+ 	go func() { // don't block the WriteTo function
+-		ctx, cancel := context.WithTimeout(d.ctx, resolver.DefaultDnsRelayTimeout)
++		// A packet connection may be reused. Never send another target's
++		// questions to the first resolver.
++		parent := d.ctx
++		if udp, ok := addr.(*net.UDPAddr); ok && udp.AddrPort().Addr().Unmap() == d.original.Addr() && udp.AddrPort().Port() == d.original.Port() {
++			parent = d.relay
++		}
++		ctx, cancel := context.WithTimeout(parent, resolver.DefaultDnsRelayTimeout)
++		stop := context.AfterFunc(d.ctx, cancel)
++		defer stop()
+ 		defer cancel()
+ 
+ 		buf, err := resolver.RelayDnsPacket(ctx, buf[:len(p)], buf)
+@@ -154,7 +177,7 @@ func (*dnsPacketConn) SetWriteDeadline(t time.Time) error {
+ }
+ 
+ func NewDnsWithOption(option DnsOption) *Dns {
+-	return &Dns{
++	return &Dns{skip: option.Skip,
+ 		Base: NewBase(BaseOption{
+ 			Name:         option.Name,
+ 			Type:         C.Dns,
+diff --git a/component/resolver/original_dns.go b/component/resolver/original_dns.go
+new file mode 100644
+index 0000000..ec25567
+--- /dev/null
++++ b/component/resolver/original_dns.go
+@@ -0,0 +1,53 @@
++package resolver
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++
++	D "github.com/miekg/dns"
++)
++
++type originalKey struct{}
++type originalDNS struct {
++	dial    func(context.Context, string, string) (net.Conn, error)
++	network string
++	addr    netip.AddrPort
++}
++
++// Only the authenticated listener supplies a real destination. Never guess one
++// from Android's virtual DNS endpoint or NAT-redirected traffic.
++func WithOriginalDNS(ctx context.Context, network string, addr netip.AddrPort, dial func(context.Context, string, string) (net.Conn, error)) context.Context {
++	ip := addr.Addr().Unmap()
++	if (network != "tcp" && network != "udp") || addr.Port() != 53 || !ip.IsGlobalUnicast() || ip.Zone() != "" || ip.IsPrivate() || IsFakeIP(ip) {
++		return ctx
++	}
++	return context.WithValue(ctx, originalKey{}, originalDNS{dial, network, addr})
++}
++func serveRelay(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
++	dst, ok := ctx.Value(originalKey{}).(originalDNS)
++	if !ok || len(msg.Question) != 1 || msg.Response || msg.Opcode != D.OpcodeQuery {
++		return ServeMsg(ctx, msg)
++	}
++	q := msg.Question[0]
++	if q.Qclass != D.ClassINET || q.Qtype == D.TypeA || q.Qtype == D.TypeAAAA {
++		return ServeMsg(ctx, msg)
++	}
++	conn, err := dst.dial(ctx, dst.network, dst.addr.String())
++	if err != nil {
++		return nil, err
++	}
++	defer conn.Close()
++	stop := context.AfterFunc(ctx, func() { conn.Close() })
++	defer stop()
++	client := D.Client{Net: dst.network, Timeout: DefaultDnsRelayTimeout, UDPSize: SafeDnsPacketSize}
++	reply, _, err := client.ExchangeWithConnContext(ctx, msg, &D.Conn{Conn: conn, UDPSize: SafeDnsPacketSize})
++	if err != nil {
++		return nil, err
++	}
++	if !reply.Response || reply.Id != msg.Id || len(reply.Question) != 1 || reply.Question[0] != q {
++		return nil, errors.New("mismatched original DNS response")
++	}
++	return reply, nil
++}
+diff --git a/component/resolver/original_dns_test.go b/component/resolver/original_dns_test.go
+new file mode 100644
+index 0000000..7023feb
+--- /dev/null
++++ b/component/resolver/original_dns_test.go
+@@ -0,0 +1,36 @@
++package resolver
++
++import (
++	"context"
++	D "github.com/miekg/dns"
++	"net"
++	"net/netip"
++	"testing"
++)
++
++func TestOriginalDNSScope(t *testing.T) {
++	for _, network := range []string{"tcp", "udp", "other"} {
++		for _, dest := range []string{"192.0.2.1:53", "127.0.0.1:53", "10.0.0.1:53", "192.0.2.1:54", "[::1]:53", "[fe80::1]:53"} {
++			var attempts int
++			ctx := WithOriginalDNS(context.Background(), network, netip.MustParseAddrPort(dest), func(_ context.Context, n, a string) (net.Conn, error) {
++				attempts++
++				if n != network || a != dest {
++					t.Fatal("destination mismatch")
++				}
++				return nil, net.ErrClosed
++			})
++			for _, q := range []uint16{D.TypeA, D.TypeAAAA, D.TypeHTTPS, D.TypeSVCB, D.TypeTXT} {
++				msg := new(D.Msg).SetQuestion("example.invalid.", q)
++				attempts = 0
++				_, _ = serveRelay(ctx, msg)
++				want := 0
++				if dest == "192.0.2.1:53" && network != "other" && q != D.TypeA && q != D.TypeAAAA {
++					want = 1
++				}
++				if attempts != want {
++					t.Fatalf("network %s dest %s type %d: attempts %d", network, dest, q, attempts)
++				}
++			}
++		}
++	}
++}
+diff --git a/component/resolver/relay.go b/component/resolver/relay.go
+index aef6046..de5a790 100644
+--- a/component/resolver/relay.go
++++ b/component/resolver/relay.go
+@@ -91,7 +91,7 @@ func relayDnsPacket(ctx context.Context, payload []byte, target []byte, maxSize
+ 		return nil, err
+ 	}
+ 
+-	r, err := ServeMsg(ctx, msg)
++	r, err := serveRelay(ctx, msg)
+ 	if err != nil {
+ 		m := new(D.Msg)
+ 		m.SetRcode(msg, D.RcodeServerFailure)
+diff --git a/constant/capabilities.go b/constant/capabilities.go
+index 9a49242..36531f3 100644
+--- a/constant/capabilities.go
++++ b/constant/capabilities.go
+@@ -17,6 +17,7 @@ const (
+ 	CapabilityXrayRoutingScopes     = "mihomet.routing.xray-scopes"
+ 	CapabilityXrayRoutingIPs        = "mihomet.routing.xray-ips"
+ 	CapabilityLocalSniff            = "mihomet.local.xray-sniff"
++	CapabilityLocalDNS              = "mihomet.local.original-dns"
+ 	CapabilityLocalSplit            = "mihomet.local.split-ports"
+ 	CapabilityLocalAuth             = "mihomet.local.auth-associate"
+ 	CapabilityXrayWsHeartbeat       = "mihomet.ws.xray-heartbeat"
+@@ -68,6 +69,7 @@ func CoreCapabilities() CapabilityReport {
+ 		{CapabilityLocalSniff, 1},
+ 		{CapabilityLocalAuth, 1},
+ 		{CapabilityLocalSplit, 1},
++		{CapabilityLocalDNS, 1},
+ 		{CapabilityXrayWsHeartbeat, 1},
+ 		{CapabilityXrayFragment, 1},
+ 		{CapabilityRealityMLDSA65, 1},
+diff --git a/constant/metadata.go b/constant/metadata.go
+index 5642f85..2926b7b 100644
+--- a/constant/metadata.go
++++ b/constant/metadata.go
+@@ -193,6 +193,8 @@ func (t Type) MarshalJSON() ([]byte, error) {
+ 
+ // Metadata is used to store connection address
+ type Metadata struct {
++	AllowLocalDNS bool `json:"-"`
++
+ 	NetWork      NetWork    `json:"network"`
+ 	Type         Type       `json:"type"`
+ 	SrcIP        netip.Addr `json:"sourceIP"`
+diff --git a/listener/inbound/mixed.go b/listener/inbound/mixed.go
+index 0aacf5b..264e43a 100644
+--- a/listener/inbound/mixed.go
++++ b/listener/inbound/mixed.go
+@@ -14,6 +14,7 @@ import (
+ )
+ 
+ type MixedOption struct {
++	AllowLocalDNS bool   `inbound:"allow-original-dns,omitempty"`
+ 	AuthHTTPPort  string `inbound:"auth-http-port,omitempty"`
+ 	AuthAssociate bool   `inbound:"auth-associate,omitempty"`
+ 	BaseOption
+@@ -44,6 +45,9 @@ func NewMixed(options *MixedOption) (*Mixed, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if options.AllowLocalDNS && !options.AuthAssociate {
++		return nil, errors.New("original DNS requires authenticated association")
++	}
+ 	if options.AuthAssociate {
+ 		if options.Listen != "127.0.0.1" || options.UDP || len(options.Users) != 1 || options.Users[0].Username == "" || options.Users[0].Password == "" {
+ 			return nil, errors.New("authenticated association requires loopback, one credential and no shared UDP listener")
+@@ -101,7 +105,11 @@ func (m *Mixed) Listen(tunnel C.Tunnel) error {
+ 		if m.config.AuthHTTPPort != "" {
+ 			config.AuthProtocol = []string{"socks", "http"}[i]
+ 		}
+-		l, err := mixed.NewWithConfig(config, lc, tunnel, m.Additions()...)
++		adds := m.Additions()
++		if m.config.AllowLocalDNS {
++			adds = append(adds, func(md *C.Metadata) { md.AllowLocalDNS = true })
++		}
++		l, err := mixed.NewWithConfig(config, lc, tunnel, adds...)
+ 		if err != nil {
+ 			if m.config.AuthHTTPPort != "" {
+ 				err = errors.Join(err, m.Close())
