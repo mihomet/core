@@ -69,14 +69,17 @@ Patch idea credited to [Tropa](https://github.com/nvsbunny/tropa)
 ## Reproduce
 
 ```sh
-# Defaults: upstream v1.19.36, core-v1.19.36-mihomet.1, Android API 26.
+# Defaults: upstream v1.19.36, core-v1.19.36-mihomet.2 (candidate), Android API 26.
 ANDROID_NDK_HOME=/path/to/ndk ./core-build/build-core.sh
 # artifacts + SHA256SUMS in core-build/dist/
 ```
 
-The default stamp names a local candidate. The published `.1` build for
-this upstream tag predates these fork changes. A build becomes eligible for
-updates only after the client checks and manifest signature described below.
+The default stamp names the next local candidate (`.2`), not a published release.
+The [published `.1` build](https://github.com/mihomet/core/releases/tag/core-v1.19.36-mihomet.1)
+was produced from commit `479f5f73a0a3c69d8bb4b5424d26ac9724152407`.
+A new build becomes eligible for updates only after the client checks and
+manifest signature described below. The new candidate stamp alone neither
+changes the published release nor certifies the next build.
 
 The model, observer, runtime and REALITY runners use the current patch.
 `test-core-capabilities.sh` and `test-xray-observer.sh` reproduce the two- and
@@ -275,8 +278,8 @@ upstream version. The app's production `mihomo-core.properties`
 pin is unchanged: users obtain a published candidate through the existing signed
 core-update flow; bundling it in an APK remains a separate verified version bump.
 
-Dispatch Build core with `upstream_tag=v1.19.36`, `core_revision=1` and
-`publish=false` for a dry run of `core-v1.19.36-mihomet.1`. An empty revision
+Dispatch Build core with `upstream_tag=v1.19.36`, `core_revision=2` and
+`publish=false` for a dry run of the unpublished `core-v1.19.36-mihomet.2` candidate. An empty revision
 uses [the local candidate version](core-build/candidate-version.txt) when the
 upstream matches, or revision 1 for another upstream. Scheduled checks only
 request revision 1 of a new upstream. A dry run may rebuild an existing version.
